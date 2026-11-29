@@ -79,6 +79,11 @@ var artifactsOfficeMethods = map[string]bool{
 	"artifact.get":             true,
 	"artifact.get_content":     true,
 	"artifact.delete":          true,
+	// #748: artifact.list is session-scoped on the engine (unlike the
+	// tenant-wide list_all/list_recycle) and owner-enforced once the session
+	// claims are stamped in — same risk profile as list_by_source. Required
+	// by fusion-office#77's reconciliation sweep.
+	"artifact.list":            true,
 	"artifact.list_by_source":  true,
 	"artifact.create_snapshot": true,
 	"artifact.list_snapshots":  true,
