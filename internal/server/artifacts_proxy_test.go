@@ -153,6 +153,12 @@ func TestOfficeArtifacts_NonAdminOwnerScopedAllowed(t *testing.T) {
 	if w := dispatchOfficeArtifacts(s, bobToken, `{"jsonrpc":"2.0","id":1,"method":"artifact.list_recycle"}`); w.Code != http.StatusForbidden {
 		t.Fatalf("list_recycle on office plane code = %d, want 403", w.Code)
 	}
+	// #748: session-scoped artifact.list is allowlisted for the office
+	// plane (fusion-office#77 reconciliation sweep)
+	wList := dispatchOfficeArtifacts(s, bobToken, `{"jsonrpc":"2.0","id":1,"method":"artifact.list","params":{"session_id":"bob-sweep"}}`)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("list on office plane code = %d body=%s", wList.Code, wList.Body.String())
+	}
 	// anonymous rejected like the admin plane
 	if w := dispatchOfficeArtifacts(s, "", `{"jsonrpc":"2.0","id":1,"method":"artifact.create"}`); w.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous code = %d, want 401", w.Code)
