@@ -435,6 +435,10 @@ func run(configPath string) error {
 	if err := pool.BuildProviders(snap); err != nil {
 		return err
 	}
+	// #750: tell the router whether any cloud backend can serve embeddings /
+	// rerank, so capability-less diverts reject with 429 instead of failing
+	// inside an anthropic-protocol adapter.
+	routerEngine.SetCloudEmbeddingCapable(pool.EmbeddingCapable())
 
 	tokEngine := tokenizer.NewEngine(&snap.Config.Tokenizer, "http://127.0.0.1:11434")
 
@@ -755,6 +759,7 @@ func run(configPath string) error {
 			routerEngine.SetLocalModels(mlxProvider.ModelSet)
 			routerEngine.SetLocalReady(true)
 		}
+		routerEngine.SetCloudEmbeddingCapable(pool.EmbeddingCapable())
 		// Stream D: rebuild the adapter index if the fusion-mlx backend config
 		// changed (base_url/api_key/socket_path are pinned at construction), and
 		// trigger an immediate refresh so newly published LoRA adapters are
