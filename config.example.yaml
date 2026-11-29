@@ -791,6 +791,20 @@ web_shell:
     #        label_en: Factory Orders
     #        endpoint: /shell/fusion-site/api/factory/orders/notifications
     #        kind: runs
+    # #199 (fusion-web-shell): cowork engine manifest — service_routes.cowork +
+    # web_shell.modules carry the proxy, but without a manifests entry the TX
+    # canvas has no same-origin tile for the engine. Static fallback entry per
+    # the #444 pattern (a live self-registration overrides these fields):
+    #  - id: fusion-cowork
+    #    title: 工作流引擎
+    #    title_en: Workflow Engine
+    #    entry: /shell/fusion-cowork/
+    #    devices: [desktop]
+    #    category: core
+    #    icon: Workflow
+    #    health: http://127.0.0.1:11461/health
+    #    sort: 48
+    #    version: 0.5.153
     # #296: static proxy wiring for a self-keyed module (e.g. fusion-security).
     # The upstream validates the injected Bearer credential itself — the key
     # must be one of the UPSTREAM's API keys (with whatever tenant/role the
