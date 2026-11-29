@@ -1418,6 +1418,13 @@ type ShellConfig struct {
 	// clear 403. When enabled, a colliding service_routes prefix mount on
 	// the same path is skipped (the bridge supersedes it).
 	IdentityBridge ShellIdentityBridgeConfig `mapstructure:"identity_bridge"`
+	// IdentityToken (#199): fusion-identity RS256 verification for the
+	// module proxy plane — a Bearer JWT on /shell/<mod>/api/* is verified
+	// against identity's JWKS and forwarded upstream as the caller
+	// credential (the module re-verifies + role-scopes it). Env overrides:
+	// FUSION_SHELL_IDENTITY_JWKS_URL / _ISSUER / _AUDIENCE. Inactive when
+	// jwks_url is empty (session + service-key planes unchanged).
+	IdentityToken ShellIdentityTokenConfig `mapstructure:"identity_token"`
 }
 
 // ShellIdentityBridgeConfig (#715) configures the session-authed identity
@@ -1428,6 +1435,23 @@ type ShellIdentityBridgeConfig struct {
 	// Enabled turns the /api/messaging/ session mount + vault on. Off =
 	// no bridge route, no vault (SSO logins discard refresh tokens as before).
 	Enabled bool `mapstructure:"enabled"`
+}
+
+// ShellIdentityTokenConfig (#199) verifies fusion-identity RS256 bearer
+// tokens on the /shell/<mod>/api/* proxy plane. Audience is REQUIRED for
+// the verifier to activate: PyJWT-verified upstreams reject audience-bearing
+// tokens unless the verifier checks aud, so a lax gateway gate would pass
+// tokens the module then rejects. Issuer is checked when non-empty.
+type ShellIdentityTokenConfig struct {
+	// JWKSURL is fusion-identity's JWKS endpoint (default
+	// http://127.0.0.1:11470/.well-known/jwks.json). Empty = plane inactive.
+	JWKSURL string `mapstructure:"jwks_url"`
+	// Issuer is the expected iss claim (identity default "fusion-identity").
+	// Empty = no issuer check.
+	Issuer string `mapstructure:"issuer"`
+	// Audience is the expected aud claim (identity default "fusion-cluster").
+	// REQUIRED — empty audience disables the whole identity-token plane.
+	Audience string `mapstructure:"audience"`
 }
 
 // ShellCaptchaConfig (#592) configures the login CAPTCHA plane. No external

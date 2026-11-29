@@ -211,6 +211,13 @@ func (s *Server) setupShell() {
 	s.setupShellUsers(&cfg)
 	s.setupShellAdminSurfaces(&cfg)
 	s.autoRegisterAdminModule()
+	// #199: identity RS256 bearer verification on the module proxy — active
+	// only when shell.identity_token.jwks_url + audience are configured
+	// (env overrides FUSION_SHELL_IDENTITY_*).
+	if s.identityTokens = newIdentityTokenVerifier(cfg.Shell.IdentityToken); s.identityTokens != nil {
+		slog.Info("shell proxy identity token verification enabled",
+			"jwks_url", s.identityTokens.jwksURL, "issuer", s.identityTokens.issuer)
+	}
 	// #679: validated shell sessions become signed identity headers on the
 	// module proxy hop (fusion-site#83) — the upstream auth gate can trust
 	// the caller without the session cookie, which is stripped (#222).
@@ -454,7 +461,7 @@ func (s *Server) registerShellRoutes(mux *http.ServeMux) {
 		"proxy", "/shell/{module_id}/")
 }
 
-// withShellProxyAuth guards /shell/<module_id>/* proxy requests on two
+// withShellProxyAuth guards /shell/<module_id>/* proxy requests on three
 // credential planes. Session plane (unchanged): a shell session token, with
 // the module-permission check. Service-key plane (#530): the module's own
 // gateway-issued fm- key — the backend modules accept that key direct, so
@@ -463,7 +470,10 @@ func (s *Server) registerShellRoutes(mux *http.ServeMux) {
 // entry that persists across restarts), so a previously-issued key keeps
 // working after a restart and a revoked key never authenticates. A key that
 // authenticates IS the module speaking for itself — the user permission
-// matrix does not apply.
+// matrix does not apply. Identity-token plane (#199): a fusion-identity
+// RS256 bearer verified against identity's JWKS is forwarded upstream AS the
+// caller credential (the module re-verifies + role-scopes it); inactive
+// unless shell.identity_token.audience is configured.
 func (s *Server) withShellProxyAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		moduleID, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/shell/"), "/")
@@ -482,6 +492,24 @@ func (s *Server) withShellProxyAuth(next http.HandlerFunc) http.HandlerFunc {
 			slog.Info("shell proxy denied: module service key rejected", "module", moduleID, "path", r.URL.Path)
 			shell.WriteEnvelope(w, http.StatusUnauthorized, "service_key_invalid",
 				"module service key rejected for this module", moduleID, false)
+			return
+		}
+		// #199: identity-token plane — a JWT bearer verified against
+		// fusion-identity's JWKS is forwarded upstream AS the caller
+		// credential (module re-verifies + role-scopes it). Only claimed
+		// when the token looks like a JWT, so session tokens and fm- keys
+		// keep taking their existing paths.
+		if looksLikeIdentityJWT(token) && s.identityTokens != nil {
+			if sub, ok := s.identityTokens.valid(token); ok {
+				slog.Debug("shell proxy request authenticated by identity token", "module", moduleID, "sub", sub)
+				next(w, r.WithContext(shell.WithBearerPassthrough(r.Context())))
+				return
+			}
+			// A malformed/expired JWT is a failed authentication — do not
+			// silently continue into the session plane with a credential
+			// that will be stripped anyway.
+			shell.WriteEnvelope(w, http.StatusUnauthorized, "identity_token_invalid",
+				"identity token rejected", moduleID, false)
 			return
 		}
 		s.withShellSession(s.withShellModuleAccess(next)).ServeHTTP(w, r)
