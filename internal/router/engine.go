@@ -149,6 +149,13 @@ type Engine struct {
     localReady      bool
     localInFlight   func() int64
     localModels     func() map[string]bool
+    // cloudEmbeddingCapable (#750): wired from the adapter pool — true when
+    // at least one cloud (non-local, non-anthropic-protocol) provider can
+    // serve /v1/embeddings + /v1/rerank. False (default) means a blind
+    // cloud divert for embedding/rerank is a guaranteed failure (observed:
+    // anthropic adapter "embeddings not supported"), so the engine rejects
+    // with 429 + Retry-After instead.
+    cloudEmbeddingCapable bool
     cluster         ClusterSelector
     sessionAffinity *SessionAffinity
     classifier      IntentClassifier
@@ -459,6 +466,24 @@ func (e *Engine) SetLocalReady(ready bool) {
     e.inFlightMu.Lock()
     defer e.inFlightMu.Unlock()
     e.localReady = ready
+}
+
+// SetCloudEmbeddingCapable wires the pool-reported cloud embedding/rerank
+// capability (#750). main.go calls this after BuildProviders and on reload;
+// false (engine default) = no cloud backend known to serve embeddings, so
+// embedding/rerank diverts reject with 429 instead of routing to an
+// anthropic-protocol adapter that errors.
+func (e *Engine) SetCloudEmbeddingCapable(capable bool) {
+    e.inFlightMu.Lock()
+    defer e.inFlightMu.Unlock()
+    e.cloudEmbeddingCapable = capable
+}
+
+// cloudEmbeddingOK reports the pool-wired cloud embedding/rerank capability.
+func (e *Engine) cloudEmbeddingOK() bool {
+    e.inFlightMu.RLock()
+    defer e.inFlightMu.RUnlock()
+    return e.cloudEmbeddingCapable
 }
 
 func (e *Engine) SetLocalInFlight(fn func() int64) {
@@ -939,6 +964,27 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
             }
             if d := e.tryClusterLocked(cfg, req.Model, snap); d != nil {
                 return d
+            }
+            // #750: cloud cannot rescue an embedding/rerank request when no
+            // cloud backend serves those capabilities — the weighted cloud
+            // strategy may pick an anthropic-protocol adapter that rejects
+            // the request ("embeddings not supported"). Reject with 429 +
+            // Retry-After so the caller backs off until the local breaker
+            // closes (same semantics as #708).
+            if (req.Type == RequestTypeEmbedding || req.Type == RequestTypeRerank) && !e.cloudEmbeddingOK() {
+                detail, _ := json.Marshal(map[string]any{
+                    "type":          "overloaded_error",
+                    "model":         req.Model,
+                    "breaker_state": snapBreaker.State.String(),
+                    "trip_reason":   snapBreaker.TripReason,
+                })
+                return &RouteDecision{
+                    Rejected:         true,
+                    RejectStatus:     http.StatusTooManyRequests,
+                    Reason:           "half_open_probe_busy_no_cloud_fallback",
+                    RejectDetail:     string(detail),
+                    RejectRetryAfter: e.breakers["local"].RetryAfterSeconds(),
+                }
             }
             return &RouteDecision{Backend: CloudBackend, Reason: "half_open_probe_busy"}
         }
@@ -1520,6 +1566,25 @@ func (e *Engine) decideEmbeddingLocked(ctx context.Context, cfg *config.ConfigSn
     if e.breakers["local"].State() == StateOpen || !snap.localReady {
         if decision := e.tryClusterLocked(cfg, model, snap); decision != nil {
             return decision
+        }
+        // #750: no cluster peer and the local plane is down. When no cloud
+        // backend serves /v1/embeddings (pool-reported capability), a blind
+        // cloud divert may pick an anthropic-protocol adapter that rejects
+        // the request — "embeddings not supported" instead of a backoff
+        // window (observed 2026-11-29 08:19, BGE-M3 x27). Reject with 429 +
+        // Retry-After; the caller retries once local recovers.
+        if !e.cloudEmbeddingOK() {
+            detail, _ := json.Marshal(map[string]any{
+                "type":  "overloaded_error",
+                "model": model,
+            })
+            return &RouteDecision{
+                Rejected:         true,
+                RejectStatus:     http.StatusTooManyRequests,
+                Reason:           "embedding_local_unavailable_no_cloud_fallback",
+                RejectDetail:     string(detail),
+                RejectRetryAfter: e.breakers["local"].RetryAfterSeconds(),
+            }
         }
         return &RouteDecision{Backend: CloudBackend, Reason: "embedding_local_unavailable"}
     }

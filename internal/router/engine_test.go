@@ -951,8 +951,17 @@ func TestDecide_Embedding_LocalUnavailable(t *testing.T) {
     ctx := config.WithSnapshot(context.Background(), cfg)
     req := &RouteRequest{Model: "text-embedding-ada-002", Type: RequestTypeEmbedding}
     dec := e.Decide(ctx, req)
-    if dec.Backend != CloudBackend {
-        t.Errorf("expected cloud for embedding when local unavailable, got %s: %s", dec.Backend, dec.Reason)
+    // #750: without a cluster peer the old cloud fallback could pick an
+    // anthropic-protocol adapter that rejects /v1/embeddings — reject with
+    // 429 + Retry-After instead.
+    if !dec.Rejected {
+        t.Errorf("expected rejection for embedding when local unavailable, got backend=%s reason=%s", dec.Backend, dec.Reason)
+    }
+    if dec.RejectStatus != 429 {
+        t.Errorf("reject status = %d, want 429", dec.RejectStatus)
+    }
+    if dec.Reason != "embedding_local_unavailable_no_cloud_fallback" {
+        t.Errorf("expected embedding_local_unavailable_no_cloud_fallback, got %s", dec.Reason)
     }
 }
 

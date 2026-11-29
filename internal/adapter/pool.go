@@ -112,6 +112,26 @@ func (p *Pool) GetFusionMLX() *FusionMLXProvider {
     return p.localEngine
 }
 
+// EmbeddingCapable (#750): true when at least one enabled provider can serve
+// /v1/embeddings + /v1/rerank as a cloud fallback. Anthropic-protocol
+// adapters (anthropic, bedrock, vertex, foundry) reject both capabilities,
+// and local-family providers are not cloud rescues, so they don't count.
+// Wired into the router via SetCloudEmbeddingCapable so embedding/rerank
+// diverts reject with 429 instead of failing mid-request.
+func (p *Pool) EmbeddingCapable() bool {
+    p.mu.RLock()
+    defer p.mu.RUnlock()
+    for _, prov := range p.providers {
+        switch prov.(type) {
+        case *AnthropicProvider, *BedrockProvider, *VertexProvider, *FoundryProvider,
+            *FusionMLXProvider, *FusionKBProvider, *FusionModelHubProvider:
+            continue
+        }
+        return true
+    }
+    return false
+}
+
 // FusionMLXName returns the config key under which the fusion-mlx provider is
 // registered (e.g. "fusion-mlx"), plus the typed provider. Returns "" and nil
 // when no fusion-mlx backend is configured. Callers need the key to render it

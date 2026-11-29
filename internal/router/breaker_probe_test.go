@@ -116,3 +116,58 @@ func TestDecide_ModeLocalSkipsProbeGate(t *testing.T) {
         t.Fatalf("mode=local must override tripped breaker, got %s: %s", dec.Backend, dec.Reason)
     }
 }
+
+// #750: an embedding request denied probe admission at dispatch must NOT
+// fall through to the cloud backend — the weighted cloud strategy may pick
+// an anthropic-protocol adapter that rejects the capability. Reject with
+// 429 + Retry-After instead.
+func TestDecide_HalfOpenEmbeddingRejectedNotCloudDiverted(t *testing.T) {
+    e, cfg := newProbeTestEngine(t, 50*time.Millisecond)
+
+    e.Trip("local", "test trip")
+    time.Sleep(80 * time.Millisecond)
+
+    // chat request carries the probe
+    dec := e.Decide(probeCtx(cfg, 10, 90), &RouteRequest{Model: "test-model"})
+    if dec.Backend != LocalBackend {
+        t.Fatalf("first half-open request must carry the probe, got %s: %s", dec.Backend, dec.Reason)
+    }
+
+    // concurrent embedding request: denied at dispatch, must be rejected
+    dec = e.Decide(probeCtx(cfg, 10, 90), &RouteRequest{Model: "bge-m3", Type: RequestTypeEmbedding})
+    if !dec.Rejected {
+        t.Fatalf("embedding during half-open probe must be rejected, got backend=%s reason=%s", dec.Backend, dec.Reason)
+    }
+    if dec.RejectStatus != 429 {
+        t.Fatalf("reject status = %d, want 429", dec.RejectStatus)
+    }
+    if dec.Reason != "half_open_probe_busy_no_cloud_fallback" {
+        t.Fatalf("reason = %q, want half_open_probe_busy_no_cloud_fallback", dec.Reason)
+    }
+    if dec.RejectRetryAfter <= 0 {
+        t.Fatalf("RejectRetryAfter = %d, want > 0", dec.RejectRetryAfter)
+    }
+}
+
+// #750: embedding with local breaker open and no cluster peer must be
+// rejected with 429 + Retry-After, never routed to a cloud adapter that
+// may not serve /v1/embeddings.
+func TestDecideEmbedding_LocalUnavailableRejected(t *testing.T) {
+    e, cfg := newProbeTestEngine(t, time.Hour) // stays open
+
+    e.Trip("local", "test trip")
+
+    dec := e.Decide(probeCtx(cfg, 10, 90), &RouteRequest{Model: "bge-m3", Type: RequestTypeEmbedding})
+    if !dec.Rejected {
+        t.Fatalf("embedding with open local breaker must be rejected, got backend=%s reason=%s", dec.Backend, dec.Reason)
+    }
+    if dec.RejectStatus != 429 {
+        t.Fatalf("reject status = %d, want 429", dec.RejectStatus)
+    }
+    if dec.Reason != "embedding_local_unavailable_no_cloud_fallback" {
+        t.Fatalf("reason = %q, want embedding_local_unavailable_no_cloud_fallback", dec.Reason)
+    }
+    if dec.RejectRetryAfter <= 0 {
+        t.Fatalf("RejectRetryAfter = %d, want > 0", dec.RejectRetryAfter)
+    }
+}

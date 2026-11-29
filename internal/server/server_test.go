@@ -174,6 +174,9 @@ func newTestServerWithProvider(name string, p *mockProvider) *Server {
         BaseURL: "http://localhost:0",
         Enabled: true,
     })
+    // #750: mirror main.go — the router needs the pool-reported cloud
+    // embedding capability for embedding/rerank divert decisions.
+    s.router.SetCloudEmbeddingCapable(s.pool.EmbeddingCapable())
     return s
 }
 
