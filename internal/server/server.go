@@ -280,6 +280,9 @@ type Server struct {
     claimedPrefixes map[string]bool
     shellRegistry *shell.Registry
     shellProxy    *shell.Proxy
+    // #199: identity RS256 verifier for the module-proxy bearer plane.
+    // nil when shell.identity_token is not configured — plane inactive.
+    identityTokens *identityTokenVerifier
     shellUsers    *shell.UserStore
     shellPoller   *lifecycle.Worker
     // #514: identity-keyed daily token quota meter (cloud-try Phase 1).

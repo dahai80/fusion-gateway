@@ -141,6 +141,30 @@ func (p *Proxy) moduleClient(moduleID, upstream string) (*http.Client, error) {
     return actual.(*http.Client), nil
 }
 
+// #199: bearer-passthrough plane. When the server-side auth wrap
+// authenticated the caller with a verified fusion-identity RS256 token, the
+// token — not the per-module api_key — is the upstream credential: the
+// module verifies the same JWT against its own identity JWKS (role-scoped).
+// The wrap stamps the request context; Rewrite checks it here.
+
+type bearerPassthroughKeyType struct{}
+
+var bearerPassthroughKey bearerPassthroughKeyType
+
+// WithBearerPassthrough marks the request as identity-token-authenticated so
+// the proxy forwards the caller's Authorization header upstream instead of
+// injecting the module api_key.
+func WithBearerPassthrough(ctx context.Context) context.Context {
+    return context.WithValue(ctx, bearerPassthroughKey, true)
+}
+
+// BearerPassthroughFrom reports whether the auth wrap marked this request as
+// identity-token-authenticated.
+func BearerPassthroughFrom(ctx context.Context) bool {
+    v, _ := ctx.Value(bearerPassthroughKey).(bool)
+    return v
+}
+
 // ServeHTTP handles one /shell/<module_id>/... request. Auth (session token)
 // is enforced by the server-side wrap before reaching here.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +240,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
             pr.Out.URL.Path = strings.TrimSuffix(target.Path, "/") + "/" + rest
             pr.Out.URL.RawPath = ""
             pr.Out.Host = target.Host
+            // #199: identity-token plane — the caller's verified JWT IS the
+            // upstream credential; the module re-verifies it against its own
+            // JWKS (role-scoped). No api_key injection: the module's auth
+            // middleware reads one Authorization header, and the caller
+            // token must win.
+            if BearerPassthroughFrom(r.Context()) {
+                // #222 still applies to ambient cookies; the bearer header
+                // is the verified credential, keep it.
+                pr.Out.Header.Del("Cookie")
+                pr.Out.Header.Del(ShellUserHeader)
+                pr.Out.Header.Del(ShellSigHeader)
+                pr.Out.Header.Del(ShellTsHeader)
+                if identity.User != "" {
+                    pr.Out.Header.Set(ShellUserHeader, identity.User)
+                    pr.Out.Header.Set(ShellTsHeader, identity.Ts)
+                    pr.Out.Header.Set(ShellSigHeader, identity.Sig)
+                }
+                return
+            }
             // #222: never forward the caller's shell session token (or any
             // ambient cookie) upstream — the upstream credential is the
             // per-module static api_key, not the user identity.
@@ -246,7 +289,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
             // (stateful, self-limiting: only the failed credential is ever
             // replaced, so a wrong guess cannot flip-flop) and pass the 401
             // through; the next request already carries the adopted key.
-            if resp.StatusCode == http.StatusUnauthorized && apiKey != "" && p.convergeFn != nil {
+            // #199: never converge on the identity-token plane — the 401 is
+            // the module rejecting the caller JWT, not a credential drift.
+            if resp.StatusCode == http.StatusUnauthorized && apiKey != "" && p.convergeFn != nil && !BearerPassthroughFrom(r.Context()) {
                 p.convergeFn(moduleID, apiKey)
             }
             return nil
