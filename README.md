@@ -1053,6 +1053,17 @@ dedicated read pool with a 10s `statement_timeout` and are window-guarded
 | GET | `/admin/api/insights/logs/{id}/chunks` | per-SSE-chunk timing rows from `fg_stream_chunks` (empty list = chunk capture was off, not an error) |
 | POST | `/admin/api/insights/logs/{id}/replay` | server-side replay: re-sends the stored request body through the gateway's own `/v1` endpoint (stream forced off, master-key auth, 300s bound) so the full production chain — auth → routing → adapter → logging — executes; the replay itself appears in the Explorer as a new row |
 | GET | `/admin/api/persistence/test` | 5s connectivity ping to the configured PG |
+| GET | `/admin/api/insights/spec` | speculative-decode telemetry (#752): latest `fg_hw_samples` rows carrying `dspark_serve_*`/`inkling2_serve_*` series scraped from fusion-mlx `/metrics`; `limit` (default 60, cap 720) |
+| GET | `/admin/api/insights/export` | joint traffic export (#752): `fg_request_logs` rows (usage + latency + traffic-shape features) streamed as JSONL for offline analysis; `window_hours` (default 24, cap 720), `limit` (default 10000, cap 100000) |
+
+Traffic-shape features (#752): every generation request stamps `prompt_sha256`
+(identity only — content retention stays on the opt-in payload-capture plane),
+a prompt length bucket (`<512`/`512-2k`/`2k-8k`/`8k-32k`/`32k+`), request
+params (`max_tokens`, `temperature`, `stream`, `tools_count`), a session
+anchor (`X-Fusion-Session-Id` header, falling back to the chat/space ids), and
+a prefix-overlap ratio (longest-common-prefix vs the session's previous
+prompt, 0..1, negative = no history) onto `fg_request_logs` and the usage
+records surfaced by `/v1/cost`.
 
 Generation rows are isolated with `ttft_ms > 0` — Go zero values persist as
 `0.0` (never NULL), so probes like `/v1/models` would otherwise drag TTFT
