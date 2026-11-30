@@ -22,6 +22,24 @@ type UsageRecord struct {
     // record time. Distinct from CostUSD (real per-model cost telemetry) —
     // governance reads the delta as margin. 0 while billing disabled.
     BillableUSD      float64   `json:"billable_usd,omitempty"`
+    // TrafficFeatures (#752): prompt-corpus + repetition signals for the
+    // local-first data flywheel. Populated by the chat planes; nil-safe —
+    // omitted for embedding/rerank records.
+    Traffic *TrafficFeatures `json:"traffic,omitempty"`
+}
+
+// TrafficFeatures (#752) mirrors the traffic-shape dimensions persisted on
+// fg_request_logs: prompt identity, length bucket, request params, session
+// anchor, and the prefix-overlap ratio (negative = no session history).
+type TrafficFeatures struct {
+    PromptSHA256  string  `json:"prompt_sha256,omitempty"`
+    LengthBucket  string  `json:"length_bucket,omitempty"`
+    MaxTokens     int     `json:"max_tokens,omitempty"`
+    Temperature   float64 `json:"temperature,omitempty"`
+    Stream        bool    `json:"stream,omitempty"`
+    ToolsCount    int     `json:"tools_count,omitempty"`
+    SessionID     string  `json:"session_id,omitempty"`
+    PrefixOverlap float64 `json:"prefix_overlap"`
 }
 
 type Tracker struct {
@@ -61,6 +79,13 @@ func (t *Tracker) Record(keyName, backend, model string, promptTokens, completio
 // window. The deduction is best-effort: a store error is logged, not surfaced,
 // because the inference response is already delivered.
 func (t *Tracker) RecordAndReturn(keyName, backend, model string, promptTokens, completionTokens int) float64 {
+    return t.RecordWithTraffic(keyName, backend, model, promptTokens, completionTokens, nil)
+}
+
+// RecordWithTraffic (#752) records usage with the traffic-shape feature set
+// attached to the in-memory record (surfaced via /v1/cost and the admin logs
+// plane). tf may be nil (embedding/rerank, or traffic features unavailable).
+func (t *Tracker) RecordWithTraffic(keyName, backend, model string, promptTokens, completionTokens int, tf *TrafficFeatures) float64 {
     baseCost := CalculateCost(model, promptTokens, completionTokens)
     billedCost := t.applyMarkup(keyName, baseCost)
     rec := UsageRecord{
@@ -72,6 +97,7 @@ func (t *Tracker) RecordAndReturn(keyName, backend, model string, promptTokens, 
         CompletionTokens: completionTokens,
         TotalTokens:      promptTokens + completionTokens,
         CostUSD:          billedCost,
+        Traffic:          tf,
     }
 
     t.mu.Lock()

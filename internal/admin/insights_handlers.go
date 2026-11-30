@@ -348,6 +348,62 @@ func (h *Handler) handleInsightsHWSamples(w http.ResponseWriter, r *http.Request
     writeJSON(w, http.StatusOK, map[string]any{"samples": samples, "total": len(samples)})
 }
 
+// handleInsightsSpecSamples — GET /admin/api/insights/spec (#752 R3)
+// Speculative-decode telemetry series (dspark_serve_/inkling2_serve_) from
+// the hardware sampler, so local-spec effectiveness is visible next to
+// cloud costs. Params: limit (default 60, cap 720).
+func (h *Handler) handleInsightsSpecSamples(w http.ResponseWriter, r *http.Request) {
+    if h.insights == nil {
+        h.insightsUnavailable(w)
+        return
+    }
+    limit := 0
+    if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
+        limit = v
+    }
+    samples, err := h.insights.SpecSamples(r.Context(), limit)
+    if err != nil {
+        slog.Warn("insights spec samples query failed", "error", err)
+        writeError(w, http.StatusBadRequest, err.Error())
+        return
+    }
+    writeJSON(w, http.StatusOK, map[string]any{"samples": samples, "total": len(samples)})
+}
+
+// handleInsightsExport — GET /admin/api/insights/export (#752 R4)
+// Joint traffic export: fg_request_logs rows (usage + latency + traffic
+// features) streamed as JSONL. Params: window_hours (default 24, cap 720),
+// limit (default 10000, cap 100000). Strict role — rows carry key names and
+// prompt hashes (never content).
+func (h *Handler) handleInsightsExport(w http.ResponseWriter, r *http.Request) {
+    if h.insights == nil {
+        h.insightsUnavailable(w)
+        return
+    }
+    q := r.URL.Query()
+    windowHours, limit := 0, 0
+    if v, err := strconv.Atoi(q.Get("window_hours")); err == nil {
+        windowHours = v
+    }
+    if v, err := strconv.Atoi(q.Get("limit")); err == nil {
+        limit = v
+    }
+    w.Header().Set("Content-Type", "application/x-ndjson")
+    w.Header().Set("Content-Disposition", "attachment; filename=fusion-traffic-export.jsonl")
+    flusher, _ := w.(http.Flusher)
+    if flusher != nil {
+        flusher.Flush()
+    }
+    n, err := h.insights.Export(r.Context(), w, windowHours, limit)
+    if err != nil {
+        // Headers are already sent — log and stop; the partial stream is the
+        // caller's signal to retry with a narrower window.
+        slog.Error("insights export stream failed", "rows", n, "error", err)
+        return
+    }
+    slog.Info("insights export completed", "rows", n, "window_hours", windowHours, "limit", limit)
+}
+
 // SetEventRecorder wires the fg_gateway_events audit sink for anomaly
 // lifecycle mutations (ack/mute must leave an operator trail, plan §15.5).
 // *pg.Sink satisfies insights.EventRecorder; nil (default) skips auditing.

@@ -157,6 +157,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
     textContent := extractTextContent(req.Messages)
 
+    // #752: stamp the traffic-shape features once at request start — prompt
+    // identity (sha256), length bucket, request params, session anchor,
+    // prefix overlap vs the session's previous prompt.
+    maxTokens, temperature, toolsCount := 0, 0.0, 0
+    if req.MaxTokens != nil {
+        maxTokens = *req.MaxTokens
+    }
+    if req.Temperature != nil {
+        temperature = *req.Temperature
+    }
+    if tools, ok := req.Tools.([]any); ok {
+        toolsCount = len(tools)
+    }
+    s.stampTrafficFeatures(ctx, r, textContent, maxTokens, temperature, req.Stream, toolsCount)
+
     // PII scanning (N4: shared gate — /v1/chat/completions, /v1/completions,
     // /v1/messages all call scanPIIOrDeny so a deny policy is enforced on
     // every inference path, not just this one).

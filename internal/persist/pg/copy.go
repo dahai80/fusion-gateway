@@ -191,6 +191,24 @@ ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS scenario text;
 -- cached_tokens / Anthropic cache_read_input_tokens). Nullable for rows
 -- written by older binaries.
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS cached_tokens int;
+
+-- #752: traffic-shape features for the local-first data flywheel — prompt
+-- identity (sha256 over the rendered prompt, never content), length bucket,
+-- request params, session anchor, prefix-overlap ratio vs the session's
+-- previous prompt (negative = no history). Nullable: rows written by older
+-- binaries have none of these.
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS prompt_sha256 text;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS prompt_len_bucket text;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS max_tokens int;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS temperature real;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS tools_count int;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS session_id text;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS prefix_overlap real;
+
+-- #752 R3: speculative-decode telemetry scraped from the fusion-mlx
+-- /metrics series (dspark_serve_* / inkling2_serve_*). jsonb map of
+-- metric-name -> summed value; NULL when spec decoding is inactive.
+ALTER TABLE fg_hw_samples ADD COLUMN IF NOT EXISTS spec_metrics jsonb;
 `
 
 // newCopyWriter connects the pool and provisions the schema.
@@ -314,6 +332,10 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
             e.Log.Latency * 1000, e.Log.TTFT, e.Log.TPotMS, e.Log.TPotP95,
             e.Log.ChunkCount, e.Log.TokensPerSec,
             e.ClientIP, e.UserAgent, e.Log.ContainsPII,
+            // #752 traffic-shape features.
+            e.Log.PromptSHA256, e.Log.PromptLenBucket,
+            e.Log.MaxTokens, e.Log.Temperature, e.Log.ToolsCount,
+            e.Log.SessionID, e.Log.PrefixOverlap,
         })
         if len(e.ReqBody) > 0 || len(e.RespBody) > 0 {
             reqJSON, reqRaw := splitBody(e.ReqBody)
@@ -391,6 +413,8 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
             "duration_ms", "ttft_ms", "tpot_ms", "tpot_p95_ms",
             "chunk_count", "tokens_per_sec",
             "client_ip", "user_agent", "contains_pii",
+            "prompt_sha256", "prompt_len_bucket", "max_tokens",
+            "temperature", "tools_count", "session_id", "prefix_overlap",
         },
         pgx.CopyFromRows(logRows)); err != nil {
         return fmt.Errorf("copy fg_request_logs: %w", err)

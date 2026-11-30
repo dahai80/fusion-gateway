@@ -94,6 +94,17 @@ func parsePrometheusMetrics(data string, m *HardwareMetrics) {
             m.MLXRequestsTotal += val
         case "fusion_mlx_inference_queue_depth":
             m.MLXInferenceQueueDepth += int(val)
+        default:
+            // #752 R3: speculative-decode telemetry (dspark_serve /
+            // inkling2_serve series — per-request accept counts, cycles).
+            // Summed across label sets and kept as a name->value map so a
+            // new series shows up in insights without a gateway change.
+            if strings.HasPrefix(name, "dspark_serve_") || strings.HasPrefix(name, "inkling2_serve_") {
+                if m.SpecMetrics == nil {
+                    m.SpecMetrics = make(map[string]float64)
+                }
+                m.SpecMetrics[name] += float64(val)
+            }
         }
     }
 

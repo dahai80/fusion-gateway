@@ -34,6 +34,9 @@ type HWSample struct {
     GpuUtil         float64
     LoadedModels    int
     CollectionError bool
+    // SpecMetrics (#752 R3): speculative-decode telemetry series (jsonb);
+    // nil when the local engine exposes none.
+    SpecMetrics map[string]float64
 }
 
 // hwSampleFromMetrics projects the collector's latest snapshot into a row.
@@ -51,20 +54,29 @@ func hwSampleFromMetrics(m hardware.HardwareMetrics, now time.Time) HWSample {
         GpuUtil:         m.GPUDeviceUtilization,
         LoadedModels:    m.MLXModelsLoaded,
         CollectionError: m.CollectionError != nil,
+        SpecMetrics:     m.SpecMetrics,
     }
 }
 
 // writeHWSample inserts one snapshot; a ts PK collision (restart within the
 // same second) is ignored.
 func (w *copyWriter) writeHWSample(ctx context.Context, s HWSample) error {
+    var specJSON []byte
+    if len(s.SpecMetrics) > 0 {
+        var err error
+        specJSON, err = json.Marshal(s.SpecMetrics)
+        if err != nil {
+            specJSON = nil
+        }
+    }
     _, err := w.pool.Exec(ctx,
         `INSERT INTO fg_hw_samples
              (ts, sys_mem_ratio, mlx_mem_ratio, swap_page_rate, gpu_util,
-              loaded_models, collection_error)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)
+              loaded_models, collection_error, spec_metrics)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT (ts) DO NOTHING`,
         s.TS, s.SysMemRatio, s.MlxMemRatio, s.SwapPageRate, s.GpuUtil,
-        s.LoadedModels, s.CollectionError)
+        s.LoadedModels, s.CollectionError, specJSON)
     return err
 }
 
