@@ -32,4 +32,10 @@ type HardwareMetrics struct {
     MLXModelsLoaded        int
     MLXRequestsTotal       uint64
     MLXInferenceQueueDepth int
+
+    // SpecMetrics (#752 R3): speculative-decode telemetry series scraped from
+    // fusion-mlx /metrics — every dspark_serve_* / inkling2_serve_* metric
+    // summed across label sets, name -> value. Nil/empty when spec decoding
+    // is inactive or the local engine does not expose the series.
+    SpecMetrics map[string]float64
 }

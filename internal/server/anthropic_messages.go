@@ -50,6 +50,14 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     // quota and long prompts never trigger token_budget_exceeded (issue #62).
     textContent := extractAnthropicTextContent(antReq.Messages)
 
+    // #752: stamp the traffic-shape features at request start (same contract
+    // as the /v1/chat/completions plane).
+    temperature := 0.0
+    if antReq.Temperature != nil {
+        temperature = *antReq.Temperature
+    }
+    s.stampTrafficFeatures(r.Context(), r, textContent, antReq.MaxTokens, temperature, antReq.Stream, len(antReq.Tools))
+
     // N4: PII scanning on the /v1/messages path (previously bypassed — only
     // /v1/chat/completions scanned). This is the path Claude Code uses, so a
     // deny policy MUST apply here too. Run before token counting + routing so

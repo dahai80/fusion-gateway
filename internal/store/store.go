@@ -91,6 +91,22 @@ type RequestLog struct {
     // the in-memory log API never serializes it — it is persistence-only
     // transport, not stored state.
     Chunks []ChunkTiming `json:"-"`
+
+    // Traffic-shape features (#752), computed once at request start from the
+    // rendered prompt and stamped here so both the persist path
+    // (fg_request_logs columns) and the cost record (UsageRecord.Traffic) can
+    // read them at finalize. PromptSHA256 is over the rendered prompt text —
+    // identity only, never content (content retention stays on the opt-in
+    // capture plane).
+    PromptSHA256   string  `json:"prompt_sha256,omitempty"`
+    PromptLenBucket string `json:"prompt_len_bucket,omitempty"`
+    MaxTokens      int     `json:"max_tokens,omitempty"`
+    Temperature    float64 `json:"temperature,omitempty"`
+    ToolsCount     int     `json:"tools_count,omitempty"`
+    SessionID      string  `json:"session_id,omitempty"`
+    // PrefixOverlap is the longest-common-prefix ratio vs the session's
+    // previous prompt (0..1); negative = no prior prompt for the session.
+    PrefixOverlap  float64 `json:"prefix_overlap"`
 }
 
 // ChunkTiming is one observed stream chunk for the fg_stream_chunks table

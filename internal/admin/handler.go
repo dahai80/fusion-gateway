@@ -78,6 +78,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
     // role: event detail can carry backend errors, samples expose the host.
     mux.HandleFunc("/admin/api/events", h.requireAdminRoleStrict(h.handleInsightsEvents))
     mux.HandleFunc("/admin/api/insights/hw-samples", h.requireAdminRoleStrict(h.handleInsightsHWSamples))
+    // #752 R3/R4: spec-decode telemetry + joint traffic export (JSONL).
+    mux.HandleFunc("/admin/api/insights/spec", h.requireAdminRoleStrict(h.handleInsightsSpecSamples))
+    mux.HandleFunc("/admin/api/insights/export", h.requireAdminRoleStrict(h.handleInsightsExport))
     // P3b-2 (plan §15.5): anomaly detections + ack/mute lifecycle. Strict role —
     // evidence carries backend errors and host-level traffic volume.
     mux.HandleFunc("/admin/api/anomalies", h.requireAdminRoleStrict(h.handleAnomaliesList))

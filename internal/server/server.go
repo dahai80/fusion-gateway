@@ -53,6 +53,7 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/store"
     memorystore "github.com/fusion-gateway/fusion-gateway/internal/store/memory"
     "github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
+    "github.com/fusion-gateway/fusion-gateway/internal/traffic"
     "github.com/fusion-gateway/fusion-gateway/internal/tryquota"
 
     "gopkg.in/natefinch/lumberjack.v2"
@@ -104,6 +105,9 @@ type Server struct {
     // fetch path skips coalescing when this is nil (e.g. cache disabled).
     fetchCoalescer  *coalescer
     costTracker     *cost.Tracker
+    // trafficSessions (#752): per-session previous-prompt heads for the
+    // prefix-overlap signal. Bounded in-package; always built (idle cost ≈ 0).
+    trafficSessions *traffic.Store
     // billingLedger (#633): prepaid token balances per key. Built
     // unconditionally in New (idle cost ≈ 0) so billing can be enabled via
     // hot reload without a restart — same boot-state rule as the try-quota
@@ -471,8 +475,53 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
     if p := middleware.PrincipalFromContext(ctx); p != nil && p.Team != nil {
         teamID = p.Team.ID
     }
-    billed := s.costTracker.RecordAndReturn(keyName, backend, model, promptTokens, completionTokens)
+    billed := s.costTracker.RecordWithTraffic(keyName, backend, model, promptTokens, completionTokens, trafficFeaturesFromLog(ctx))
     s.chargeQuota(keyName, teamID, billed)
+}
+
+// trafficFeaturesFromLog (#752) projects the request-log traffic features
+// (computed at request start, stamped by the chat planes) into the cost
+// record. Nil when the entry or its features are absent — embedding/rerank
+// and legacy paths record plain usage.
+func trafficFeaturesFromLog(ctx context.Context) *cost.TrafficFeatures {
+    entry := middleware.GetRequestLog(ctx)
+    if entry == nil || entry.PromptSHA256 == "" {
+        return nil
+    }
+    return &cost.TrafficFeatures{
+        PromptSHA256:  entry.PromptSHA256,
+        LengthBucket:  entry.PromptLenBucket,
+        MaxTokens:     entry.MaxTokens,
+        Temperature:   entry.Temperature,
+        Stream:        entry.IsStream,
+        ToolsCount:    entry.ToolsCount,
+        SessionID:     entry.SessionID,
+        PrefixOverlap: entry.PrefixOverlap,
+    }
+}
+
+// stampTrafficFeatures (#752) computes the traffic-shape features once per
+// generation request and stamps them on the request-log entry. sessionId
+// anchors on the X-Fusion-Session-Id header, falling back to the chat/space
+// ids the request-log middleware already stamped.
+func (s *Server) stampTrafficFeatures(ctx context.Context, r *http.Request, promptText string, maxTokens int, temperature float64, stream bool, toolsCount int) {
+    entry := middleware.GetRequestLog(ctx)
+    if entry == nil || s.trafficSessions == nil {
+        return
+    }
+    sessionID := traffic.NormalizeSessionID(
+        r.Header.Get("X-Fusion-Session-Id"), entry.ChatID, entry.SpaceID)
+    f := s.trafficSessions.Compute(promptText, traffic.RequestParams{
+        MaxTokens: maxTokens, Temperature: temperature,
+        Stream: stream, ToolsCount: toolsCount,
+    }, sessionID)
+    entry.PromptSHA256 = f.PromptSHA256
+    entry.PromptLenBucket = f.LengthBucket
+    entry.MaxTokens = f.MaxTokens
+    entry.Temperature = f.Temperature
+    entry.ToolsCount = f.ToolsCount
+    entry.SessionID = f.SessionID
+    entry.PrefixOverlap = f.PrefixOverlap
 }
 
 func (s *Server) Cache() *cache.Cache {
@@ -842,6 +891,7 @@ func New(
         cache:             cache.New(cfg.Config.Cache),
         fetchCoalescer:    newCoalescer(),
         costTracker:       cost.NewTracker(10000),
+        trafficSessions:   traffic.NewStore(),
         piiMiddleware:     middleware.NewPIIMiddleware(cfg.Config.PII),
         // G4: the guardrail chain activates only when guardrails: is
         // configured; nil keeps the legacy single-point PII behavior.
