@@ -18,6 +18,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/browser"
 	"github.com/fusion-gateway/fusion-gateway/internal/cluster"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
+	"github.com/fusion-gateway/fusion-gateway/internal/correlation"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
@@ -591,12 +592,63 @@ func run(configPath string) error {
 		}
 	}
 
-	stopCh := make(chan struct{})
-
 	// EI10: track long-lived background workers so Server.Shutdown can Stop
 	// (cancel + join) each before returning — prior safeGo-with-defer-cancel
 	// pattern raced a mid-write stop. These are stopped in shutdown order below.
 	var bgWorkers []*lifecycle.Worker
+
+	// #755 (flywheel correlation layer): opt-in transport-side request
+	// metadata logging keyed by correlation id. Default off = no store, no
+	// header echo, no schema touch. On: PG-backed when the persistence DSN
+	// resolves, otherwise a bounded in-memory ring (advisory tier — never
+	// fatal, unlike the persistence compliance plane).
+	var correlationStore correlation.Store
+	if snap.Config.Correlation.Enabled {
+		dsn := os.Getenv(snap.Config.Persistence.Postgres.DsnEnv)
+		if dsn != "" {
+			st, err := pg.NewCorrelationStore(dsn, 1024)
+			if err != nil {
+				slog.Warn("correlation PG store init failed — falling back to in-memory ring",
+					"error", err)
+			} else {
+				correlationStore = st
+			}
+		} else {
+			slog.Warn("correlation.enabled=true without a PG DSN — using bounded in-memory ring",
+				"dsn_env", snap.Config.Persistence.Postgres.DsnEnv)
+		}
+		if correlationStore == nil {
+			correlationStore = correlation.NewMemory(snap.Config.Correlation.MaxMemoryRecords)
+		}
+		srv.SetCorrelationStore(correlationStore)
+		// Retention purge: hourly pass deleting rows older than
+		// correlation.retention_days (default 30d).
+		retention := time.Duration(snap.Config.Correlation.RetentionDays) * 24 * time.Hour
+		purgeWorker := lifecycle.Start(context.Background(), "correlation_purge", func(ctx context.Context) {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					n, err := correlationStore.Purge(time.Now().Add(-retention))
+					if err != nil {
+						slog.Warn("correlation retention purge failed", "error", err)
+					} else if n > 0 {
+						slog.Info("correlation retention purge", "deleted", n,
+							"retention_days", snap.Config.Correlation.RetentionDays)
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+		})
+		bgWorkers = append(bgWorkers, purgeWorker)
+		slog.Info("correlation layer enabled",
+			"retention_days", snap.Config.Correlation.RetentionDays,
+			"backend", "pg_or_memory")
+	}
+
+	stopCh := make(chan struct{})
 
 	// Wire local provider to router
 	if mlxProvider := pool.GetFusionMLX(); mlxProvider != nil {
@@ -919,6 +971,11 @@ func run(configPath string) error {
 		// #689: drain remaining ops events (max latency = flush interval),
 		// then close the pool.
 		opsEmitter.Stop(5 * time.Second)
+	}
+	if correlationStore != nil {
+		// #755: drain queued correlation records (bounded 5s), stop the
+		// writer, release the pool.
+		correlationStore.Close()
 	}
 	if persistSink != nil {
 		// Sync variant: the async RecordEvent races the pool Close below and

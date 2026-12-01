@@ -1055,6 +1055,9 @@ dedicated read pool with a 10s `statement_timeout` and are window-guarded
 | GET | `/admin/api/persistence/test` | 5s connectivity ping to the configured PG |
 | GET | `/admin/api/insights/spec` | speculative-decode telemetry (#752): latest `fg_hw_samples` rows carrying `dspark_serve_*`/`inkling2_serve_*` series scraped from fusion-mlx `/metrics`; `limit` (default 60, cap 720) |
 | GET | `/admin/api/insights/export` | joint traffic export (#752): `fg_request_logs` rows (usage + latency + traffic-shape features) streamed as JSONL for offline analysis; `window_hours` (default 24, cap 720), `limit` (default 10000, cap 100000) |
+| GET | `/admin/api/correlation/aggregate` | flywheel correlation rollup (#755): requests/tokens/avg-latency/errors grouped per (day, model, tenant) over the opt-in correlation store; `window_hours` (default 168, cap 720) |
+| GET | `/admin/api/correlation/records` | recent correlation rows (#755), newest first — bulk feed for the mining-job consumers; `window_hours` (default 168, cap 720), `limit` (default 1000, cap 100000) |
+| GET | `/admin/api/correlation/records/{id}` | raw correlation rows carrying one correlation id (#755) — the join key for editor-surface outcome labels (fusion-bench weekly distiller) |
 
 Traffic-shape features (#752): every generation request stamps `prompt_sha256`
 (identity only — content retention stays on the opt-in payload-capture plane),
@@ -1069,6 +1072,19 @@ Generation rows are isolated with `ttft_ms > 0` — Go zero values persist as
 `0.0` (never NULL), so probes like `/v1/models` would otherwise drag TTFT
 percentiles to zero. Live-SQL integration tests (`internal/insights/
 sql_integration_test.go`) gate on `FUSION_GW_INSIGHTS_TEST_DSN` and skip in CI.
+
+Flywheel correlation layer (#755, fusion#17): the gateway is the correlation
+plane, not the data spine. Opt in via `correlation.enabled` — default OFF,
+byte-identical behavior (no header echo, no writes, no schema touch). When on,
+each `/v1/` request records a metadata-only row (model, backend, route reason,
+request type, tenant, status, latency, TTFT, token counts, business trace id)
+keyed by `X-Fusion-Correlation-Id` (client-supplied, gateway-minted uuid
+otherwise) and echoes the resolved id back on the response. Storage: the
+`fg_correlation_logs` table (created lazily, only when enabled) when the
+persistence DSN resolves, else a bounded in-memory ring; hourly purge enforces
+`correlation.retention_days` (default 30). The schema has no prompt/completion
+body field by construction (enforced by test) — redaction is structural, and
+outcome labels stay at the editor surface.
 
 ### Hardware Samples & Gateway Events (P3b)
 

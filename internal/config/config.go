@@ -1202,6 +1202,10 @@ type Config struct {
 	// emission of request-level ops events into fusion_ops.ops_events.
 	// Default off — zero behavior change.
 	Ops OpsConfig `mapstructure:"ops"`
+	// Correlation is the correlation.* namespace (#755, flywheel correlation
+	// layer): opt-in transport-side LLM request metadata logging keyed by a
+	// correlation id. Default off — zero behavior change, no schema touch.
+	Correlation CorrelationConfig `mapstructure:"correlation"`
 	// FileLog is the file_log.* namespace (G9): daily-rolled file logging.
 	FileLog FileLogConfig `mapstructure:"file_log"`
 	// UsageAlerts is the usage_alerts.* namespace (#326): periodic
@@ -2213,6 +2217,15 @@ func OnReload(fn func(old, new *ConfigSnapshot)) {
 	onReloadHandlers = append(onReloadHandlers, fn)
 }
 
+// SetGlobalSnapshotForTest swaps the process-global snapshot so request-path
+// tests can exercise config-gated planes (e.g. correlation #755) without a
+// Load round-trip. Returns a restore func putting the previous snapshot back.
+func SetGlobalSnapshotForTest(snap *ConfigSnapshot) (restore func()) {
+	prev := globalConfig.Load()
+	globalConfig.Store(snap)
+	return func() { globalConfig.Store(prev) }
+}
+
 func FireReload(old, newSnap *ConfigSnapshot) {
 	configMu.RLock()
 	handlers := make([]func(old, new *ConfigSnapshot), len(onReloadHandlers))
@@ -2537,6 +2550,11 @@ func validate(cfg *Config) error {
 
 	// #689: ops.* namespace. Same repair-in-place contract as persistence.
 	if err := validateOps(cfg); err != nil {
+		return err
+	}
+
+	// #755: correlation.* namespace. Same repair-in-place contract.
+	if err := validateCorrelation(cfg); err != nil {
 		return err
 	}
 
@@ -3616,6 +3634,7 @@ func DefaultConfig() Config {
 		},
 		Persistence: defaultPersistenceConfig(),
 		Ops:         defaultOpsConfig(),
+		Correlation: defaultCorrelationConfig(),
 		FileLog:     defaultFileLogConfig(),
 	}
 }
