@@ -306,7 +306,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     case router.LocalBackend:
         p, ok := s.pool.Get("fusion-mlx")
         if !ok {
-            http.Error(w, `{"error":{"message":"Local backend not available","type":"server_error"}}`, http.StatusServiceUnavailable)
+            warnLocalBackendUnavailable(r, req.Model)
+            http.Error(w, localBackendUnavailableBody(), http.StatusServiceUnavailable)
             return
         }
         provider = p
@@ -1707,7 +1708,8 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     case router.LocalBackend:
         p, ok := s.pool.Get("fusion-mlx")
         if !ok {
-            http.Error(w, `{"error":{"message":"Local backend not available","type":"server_error"}}`, http.StatusServiceUnavailable)
+            warnLocalBackendUnavailable(r, chatReq.Model)
+            http.Error(w, localBackendUnavailableBody(), http.StatusServiceUnavailable)
             return
         }
         provider = p
