@@ -10,6 +10,7 @@ import (
     "net/http"
     "net/http/httputil"
     "net/url"
+    "sort"
     "strings"
     "sync/atomic"
     "time"
@@ -205,10 +206,45 @@ func (p *FusionMLXProvider) RefreshModelSet(ctx context.Context) bool {
         }
         infos[model.ID] = model
     }
+    // #761: fusion-mlx's chat path serves bare alias ids that its listing
+    // omits (e.g. it lists mlx-community--Qwen3-32B-4bit but accepts
+    // Qwen3-32B-4bit). Register the terminal "--"-segment of every listing
+    // id as an alias so the router's membership checks (P0.15 doomed-route
+    // guard, P6 availability) stay consistent with what the backend actually
+    // serves — otherwise a backend restart that changes the listing shape
+    // hard-blocks clients using the previously-working alias. Sorted keys
+    // keep first-wins deterministic on alias collisions; ModelInfos is left
+    // keyed by listing ids only so routing candidates are not double-counted.
+    aliases := registerListingAliases(m)
     p.modelSet.Store(m)
     p.modelInfos.Store(infos)
-    slog.Info("refreshed local model set", "count", len(m), "loaded", len(loadedSet))
+    slog.Info("refreshed local model set", "count", len(m), "loaded", len(loadedSet), "aliases", aliases)
     return true
+}
+
+// registerListingAliases (#761) adds the terminal segment after the last "--"
+// of every listing id as an alias key when it is not already present.
+// Returns the number of aliases added.
+func registerListingAliases(m map[string]bool) int {
+    keys := make([]string, 0, len(m))
+    for k := range m {
+        keys = append(keys, k)
+    }
+    sort.Strings(keys)
+    added := 0
+    for _, id := range keys {
+        i := strings.LastIndex(id, "--")
+        if i < 0 {
+            continue
+        }
+        alias := id[i+2:]
+        if alias == "" || m[alias] {
+            continue
+        }
+        m[alias] = true
+        added++
+    }
+    return added
 }
 
 func (p *FusionMLXProvider) HealthCheck(ctx context.Context) error {
@@ -316,21 +352,38 @@ func (p *FusionMLXProvider) HealthDetail(ctx context.Context) MLXHealthDetail {
 // else (no slash, unknown id, no refreshed registry) passes through
 // untouched so exotic ids are never mangled.
 func (p *FusionMLXProvider) canonicalizeModelID(id string) string {
-    if !strings.Contains(id, "/") {
-        return id
-    }
     infos := p.ModelInfos()
     if infos == nil {
         return id
     }
-    normalized := strings.ReplaceAll(id, "/", "--")
-    if _, ok := infos[normalized]; !ok {
+    if _, ok := infos[id]; ok {
         return id
     }
-    if normalized != id {
+    if strings.Contains(id, "/") {
+        normalized := strings.ReplaceAll(id, "/", "--")
+        if _, ok := infos[normalized]; !ok {
+            return id
+        }
         slog.Info("model id normalized to engine-canonical form", "requested", id, "canonical", normalized)
+        return normalized
     }
-    return normalized
+    // #761: a bare alias that misses the registry resolves to the single
+    // listing id whose terminal "--"-segment matches it, so the engine keys
+    // the request by its canonical id instead of registering a second copy
+    // of already-resident weights (same double-load hazard as #501).
+    matches := make([]string, 0, 2)
+    for canonical := range infos {
+        if strings.HasSuffix(canonical, "--"+id) {
+            matches = append(matches, canonical)
+        }
+    }
+    if len(matches) != 1 {
+        // zero matches = unknown id passes through; multiple matches =
+        // ambiguous alias, let the engine decide rather than guess.
+        return id
+    }
+    slog.Info("model alias resolved to engine-canonical form", "requested", id, "canonical", matches[0])
+    return matches[0]
 }
 
 func (p *FusionMLXProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatResponse, error) {
