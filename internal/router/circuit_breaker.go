@@ -198,6 +198,33 @@ func (cb *CircuitBreaker) ReleaseProbe() {
     }
 }
 
+// RecordProbeFirstByte (#763) closes a half-open breaker as soon as the
+// admitted probe demonstrates life. The half-open single-probe reservation is
+// held by a full user request; a long streaming generation records its
+// outcome only at completion, so minutes-long probes starved recovery and
+// every other caller sat in 429 denial (observed: 28 minutes of
+// local_exclusive_model_breaker_open while the backend was healthy). The
+// first forwarded chunk proves the backend is generating — closing then is
+// the recovery test succeeding. A mid-stream failure afterwards still
+// records a real RecordFailure (state closed, failure count fresh), so this
+// cannot mask a flapping backend, only stop starving it.
+func (cb *CircuitBreaker) RecordProbeFirstByte() {
+    cb.mu.Lock()
+    defer cb.mu.Unlock()
+    if cb.state != StateHalfOpen || !cb.probeInFlight {
+        return
+    }
+    cb.probeInFlight = false
+    cb.state = StateClosed
+    cb.failureCount = 0
+    cb.successCount = 0
+    cb.halfOpenSince = time.Time{}
+    slog.Info("circuit breaker closed on half-open probe first byte",
+        "backend", cb.backend,
+        "trip_reason", cb.tripReason,
+    )
+}
+
 func (cb *CircuitBreaker) RecordSuccess() {
     cb.mu.Lock()
     defer cb.mu.Unlock()

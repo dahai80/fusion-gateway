@@ -987,6 +987,11 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
             timing.observe(chunkNow, len(chunk.Raw))
             if firstChunkAt.IsZero() {
                 firstChunkAt = lastChunkAt
+                // #763: the first forwarded chunk proves the backend is
+                // generating — close a half-open probe now instead of at
+                // stream completion, so a minutes-long generation cannot
+                // starve recovery.
+                s.router.ProbeFirstByte(string(decision.Backend))
             }
             if !writeChunk(chunk) {
                 endReason = "write_failed"

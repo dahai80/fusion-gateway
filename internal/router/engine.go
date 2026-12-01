@@ -671,6 +671,26 @@ func (e *Engine) ReleaseProbe(backend string) {
     e.breakerMu.RUnlock()
 }
 
+// ProbeFirstByte (#763) notifies the backend breaker that the admitted
+// half-open probe produced its first forwarded stream chunk. Closing on first
+// byte (instead of at probe completion) stops long streaming generations from
+// starving recovery; no-op unless the breaker is half-open with a probe
+// in flight.
+func (e *Engine) ProbeFirstByte(backend string) {
+    var state CircuitBreakerState
+    found := false
+    e.breakerMu.RLock()
+    if b, ok := e.breakers[backend]; ok {
+        b.RecordProbeFirstByte()
+        state = b.State()
+        found = true
+    }
+    e.breakerMu.RUnlock()
+    if found {
+        observability.UpdateCircuitBreakerState(backend, int(state))
+    }
+}
+
 func (e *Engine) RecordFailure(backend string) {
     // B4 (audit): Record under breakerMu.RLock (see RecordSuccess).
     var state CircuitBreakerState
