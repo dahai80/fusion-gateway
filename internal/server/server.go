@@ -28,6 +28,7 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/cache"
     "github.com/fusion-gateway/fusion-gateway/internal/browser"
     "github.com/fusion-gateway/fusion-gateway/internal/cluster"
+"github.com/fusion-gateway/fusion-gateway/internal/correlation"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/billing"
     "github.com/fusion-gateway/fusion-gateway/internal/cost"
@@ -108,6 +109,11 @@ type Server struct {
     // trafficSessions (#752): per-session previous-prompt heads for the
     // prefix-overlap signal. Bounded in-package; always built (idle cost ≈ 0).
     trafficSessions *traffic.Store
+    // correlation (#755): opt-in flywheel correlation store (metadata-only
+    // rows keyed by correlation id). nil when the plane is disabled — every
+    // touchpoint is nil-safe, and disabled means byte-identical behavior
+    // (no response header, no write, no schema touch).
+    correlation correlation.Store
     // billingLedger (#633): prepaid token balances per key. Built
     // unconditionally in New (idle cost ≈ 0) so billing can be enabled via
     // hot reload without a restart — same boot-state rule as the try-quota
@@ -1304,6 +1310,9 @@ func (s *Server) Start() error {
         if s.eventRecorder != nil {
             adminHandler.SetEventRecorder(s.eventRecorder)
         }
+        if s.correlation != nil {
+            adminHandler.SetCorrelationStore(s.correlation)
+        }
         mux.HandleFunc("/admin/api/login", s.adminAuth.HandleLogin)
         mux.HandleFunc("/admin/api/logout", s.adminAuth.HandleLogout)
         // #471: one-click admin sign-in for the embedded console iframe —
@@ -1600,6 +1609,16 @@ func (s *Server) SetOpsEmitter(e ops.Sink) {
     s.opsEmitter = e
 }
 
+// SetCorrelationStore wires the flywheel correlation store (#755). Called by
+// main.go after New when correlation.enabled; nil (default) keeps the request
+// path byte-identical — no header echo, no record write.
+func (s *Server) SetCorrelationStore(st correlation.Store) {
+    s.correlation = st
+    if s.adminHandler != nil {
+        s.adminHandler.SetCorrelationStore(st)
+    }
+}
+
 // warnPersistNoSinkOnce (#344): a hot-reload can flip persistence.enabled on,
 // but the sink is built once at startup — until a restart the gateway serves
 // normally yet persists nothing. Fail visibly: one loud ERROR per process.
@@ -1739,6 +1758,20 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
         snap := config.GetSnapshot()
         snapMiddleware := middleware.ConfigSnapshot(snap)
 
+        // #755 correlation plane: opt-in only. Disabled = byte-identical
+        // proxy behavior (no header echo, no record, no schema touch). The
+        // id comes from the client's X-Fusion-Correlation-Id when present,
+        // else the gateway mints one; it is echoed so the caller can join
+        // its outcome labels to these transport-side rows. Restricted to
+        // the /v1/ proxy plane; high-frequency polls stay excluded.
+        corrOn := s.correlation != nil && snap.Config.Correlation.Enabled &&
+            strings.HasPrefix(r.URL.Path, "/v1/") && !isLogSkippedPoll(r)
+        corrID := ""
+        if corrOn {
+            corrID = correlation.ResolveID(r.Header.Get(correlation.HeaderName))
+            rec.Header().Set(correlation.HeaderName, corrID)
+        }
+
         // Plan §4.2: body capture (request TeeReader + response mirror) when
         // persistence is on. crw is nil when off — the ServeHTTP call below
         // keeps passing rec, zero behavior change.
@@ -1800,6 +1833,33 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
         }
         entry.StatusCode = rec.StatusCode
         middleware.FinalizeAndAppendLog(entry, s.store, start, keyName)
+        // #755: metadata-only correlation row. Written after finalize so
+        // latency/success are final; Append is async and never blocks the
+        // response path (PG impl drops on a full queue).
+        if corrOn {
+            tenant := entry.APIKeyName
+            if tenant == "" {
+                tenant = keyName
+            }
+            s.correlation.Append(correlation.Record{
+                CorrelationID: corrID,
+                Timestamp:     start,
+                Model:         entry.Model,
+                Backend:       entry.ChannelName,
+                RouteReason:   entry.RouteReason,
+                RequestType:   entry.RequestType,
+                Tenant:        tenant,
+                StatusCode:    rec.StatusCode,
+                Success:       entry.IsSuccess,
+                LatencyMS:     entry.Latency * 1000,
+                TTFTMS:        entry.TTFT,
+                InputTokens:   entry.InputTokens,
+                OutputTokens:  entry.OutputTokens,
+                TotalTokens:   entry.TotalTokens,
+                CachedTokens:  entry.CachedTokens,
+                TraceID:       entry.TraceID,
+            })
+        }
         // #514: account real usage against the identity-keyed daily quota
         // after finalize (entry carries the metering key stamped by the gate).
         middleware.TryQuotaFinalize(entry, s.tryQuotaMeter)

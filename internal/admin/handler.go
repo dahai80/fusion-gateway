@@ -19,7 +19,8 @@ import (
 
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
-    "github.com/fusion-gateway/fusion-gateway/internal/insights"
+    "github.com/fusion-gateway/fusion-gateway/internal/correlation"
+"github.com/fusion-gateway/fusion-gateway/internal/insights"
     "github.com/fusion-gateway/fusion-gateway/internal/store"
     "gopkg.in/yaml.v3"
 )
@@ -31,6 +32,9 @@ type Handler struct {
     configMutex   sync.Mutex
     insights      *insights.Service
     eventRecorder insights.EventRecorder
+    // correlation (#755): opt-in flywheel correlation store. nil = the
+    // /admin/api/correlation/* endpoints answer 503.
+    correlation correlation.Store
 }
 
 func NewHandler(st store.Store, auth *AdminAuth, configPath string) *Handler {
@@ -81,6 +85,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
     // #752 R3/R4: spec-decode telemetry + joint traffic export (JSONL).
     mux.HandleFunc("/admin/api/insights/spec", h.requireAdminRoleStrict(h.handleInsightsSpecSamples))
     mux.HandleFunc("/admin/api/insights/export", h.requireAdminRoleStrict(h.handleInsightsExport))
+    // #755 flywheel correlation layer: read-only surfaces over the opt-in
+    // correlation store. Strict role: cross-tenant metadata rows.
+    mux.HandleFunc("/admin/api/correlation/aggregate", h.requireAdminRoleStrict(h.handleCorrelationAggregate))
+    mux.HandleFunc("/admin/api/correlation/records/", h.requireAdminRoleStrict(h.handleCorrelationRecord))
+    mux.HandleFunc("/admin/api/correlation/records", h.requireAdminRoleStrict(h.handleCorrelationRecent))
     // P3b-2 (plan §15.5): anomaly detections + ack/mute lifecycle. Strict role —
     // evidence carries backend errors and host-level traffic volume.
     mux.HandleFunc("/admin/api/anomalies", h.requireAdminRoleStrict(h.handleAnomaliesList))
