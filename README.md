@@ -3039,6 +3039,14 @@ The proxy forwards `/admin/api/fine-tune/*` to fusion-mlx `:11434` 1:1 (method/p
 
 Known upstream limitation: `GET /admin/api/fine-tune/jobs/models` returns 404 (`Job not found: models`) because fusion-mlx's `/jobs/{id}` route shadows the static `/jobs/models` path — see fusion-mlx#397. This is a fusion-mlx routing bug, not a gateway issue; the gateway forwards the request correctly (confirmed: the same 404 occurs on a direct `:11434` call).
 
+### `503 Local backend not available` from some HTTP clients but not others (#759)
+
+If a client library (notably Python **httpx**) gets `503 {"error":{"message":"Local backend not available",...}}` while urllib/curl succeed with the identical request, the request is **not reaching this gateway**. httpx with `trust_env=True` (default) honors the OS system proxy and — unlike urllib — does **not** apply the loopback bypass list, so a `127.0.0.1:11432` request is sent to the system proxy. The proxy's exit node then connects to **its own** loopback and hits a *different* fusion-gateway node (one without a fusion-mlx backend), which answers with this exact 503.
+
+Fix on the client side: `NO_PROXY=127.0.0.1,localhost`, or construct the client with `httpx.Client(trust_env=False)`.
+
+To make this diagnosable, the 503 body from every LocalBackend-without-provider site names the node that produced it (`this node (<hostname>) has no fusion-mlx backend configured ...`), and the gateway logs a Warn (`local backend unavailable ... #759`) with the remote address. If the hostname in the error is not your machine, traffic was proxy-routed to another node.
+
 ## Fusion Ecosystem
 
 | Project | Role |

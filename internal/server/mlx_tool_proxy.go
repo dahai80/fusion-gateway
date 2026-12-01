@@ -82,7 +82,7 @@ func (s *Server) proxyLocalWithBody(w http.ResponseWriter, r *http.Request, body
     mlx := s.pool.GetFusionMLX()
     if mlx == nil {
         slog.Error("local media proxy: fusion-mlx backend not configured", "surface", surface, "path", r.URL.Path)
-        http.Error(w, `{"error":{"message":"Local backend not available","type":"server_error"}}`, http.StatusServiceUnavailable)
+        http.Error(w, localBackendUnavailableBody(), http.StatusServiceUnavailable)
         return
     }
     r.Body = io.NopCloser(bytes.NewReader(body))
