@@ -268,6 +268,32 @@ func TestDecide_CloudModelsAllowlist_UnknownModelRatioForcedLocal(t *testing.T) 
     }
 }
 
+// issue #761: fusion-mlx serves bare alias ids its listing omits. The local
+// model set carries registered alias keys (terminal "--"-segments), so an
+// allowlist-miss request spelling the alias must pin local like the canonical
+// id, not 404 as doomed — a backend restart changing the listing shape must
+// not silently invalidate working client model names.
+func TestDecide_CloudModelsAllowlist_AliasRegisteredSetStaysLocal(t *testing.T) {
+    cfg := defaultTestSnapshot()
+    cfg.Config.Routing.CloudModels = []string{"glm-5", "claude-*"}
+    hw := hardware.NewCollector(&cfg.Config.Hardware)
+    e := NewEngine(cfg, hw)
+    e.SetLocalReady(true)
+    e.SetLocalModels(func() map[string]bool {
+        // shape produced by RefreshModelSet + registerListingAliases
+        return map[string]bool{"mlx-community--Qwen3-32B-4bit": true, "Qwen3-32B-4bit": true}
+    })
+
+    budget := tokenizer.TokenBudget{InputTokens: 10, TotalBudget: 12}
+    ctx := tokenizer.WithTokenBudget(context.Background(), budget)
+    ctx = config.WithSnapshot(ctx, cfg)
+
+    dec := e.Decide(ctx, &RouteRequest{Model: "Qwen3-32B-4bit", Stream: false})
+    if dec.Backend != LocalBackend || dec.Reason != "cloud_models_allowlist_miss" {
+        t.Fatalf("alias-form allowlist miss must pin local, got backend=%s rejected=%v reason=%s", dec.Backend, dec.Rejected, dec.Reason)
+    }
+}
+
 // issue #265: allowlisted model still routes cloud via P6 when not in the
 // local set, and the claude-* prefix pattern matches client-facing aliases
 // (model_mapping is applied by the handler AFTER Decide).
