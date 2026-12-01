@@ -292,7 +292,7 @@ curl ... -d '{"model": "glm-5", ...}'
 | `models.aliases` | {} | Client-visible alias → target (bare or qualified). Max 3 hops; aliases appear in `/v1/models` with `owned_by: alias` |
 | `models.allow_cross_supply` | true | `false` makes `models.supply` exclusive: when no listed entry is eligible, the request is rejected instead of falling through to the routing chain |
 
-Resolution order: `models.aliases` → qualified pin → `routing.cloud_models` guard (outranks supply and cloud pins) → `models.supply` → historical chain (`local-first / token / ratio / fallback.model_mapping`).
+Resolution order: `models.aliases` → qualified pin → `routing.cloud_models` guard (outranks supply and cloud pins) → `models.supply` → historical chain (`local-first / token / ratio / fallback.model_mapping`). A `cloud_models` allowlist miss on a model that is also absent from a non-empty local model set fails fast with 404 (`cloud_models_allowlist_miss_model_unavailable`) instead of pinning a doomed local route — loaded models and empty/unknown model sets keep the historical local pin (#757).
 
 `models.supply`/`models.aliases` are loaded from the raw YAML with a plain yaml parse, not through viper: model-name keys contain dots and viper's flattened settings tree re-nests dotted keys, which broke reload. As a related hardening, every admin config write (PUT handlers, optimization-finding apply) is dry-run validated against the full load pipeline (`config.ProbeValidate`) before it touches `config.yaml` — a mutation that cannot load is rejected with the file left unchanged instead of leaving broken YAML on disk.
 

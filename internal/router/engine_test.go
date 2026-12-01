@@ -217,6 +217,9 @@ func TestDecide_LocalExclusiveModel_RatioNotCloudDiverted(t *testing.T) {
 
 // issue #265: routing.cloud_models allowlist — a model NOT matching any
 // entry is pinned local even when P4.5 ratio would divert it cloud.
+// #757: an allowlist-miss model that is also absent from a NON-EMPTY local
+// model set is a doomed local route — fail fast (404) instead of sending
+// fusion-mlx a fresh multi-GB load. Loaded models keep the local pin.
 func TestDecide_CloudModelsAllowlist_UnknownModelRatioForcedLocal(t *testing.T) {
     cfg := defaultTestSnapshot()
     cfg.Config.Routing.CloudModels = []string{"glm-5", "claude-*"}
@@ -232,13 +235,36 @@ func TestDecide_CloudModelsAllowlist_UnknownModelRatioForcedLocal(t *testing.T) 
     ctx := tokenizer.WithTokenBudget(context.Background(), budget)
     ctx = config.WithSnapshot(ctx, cfg)
 
-    req := &RouteRequest{Model: "gpt-4o", Stream: false}
-    dec := e.Decide(ctx, req)
-    if dec.Backend != LocalBackend {
-        t.Errorf("expected local for allowlist-miss model under high ratio, got %s: %s", dec.Backend, dec.Reason)
+    // Unloaded + allowlist miss: reject, never a doomed local pin.
+    dec := e.Decide(ctx, &RouteRequest{Model: "gpt-4o", Stream: false})
+    if !dec.Rejected || dec.RejectStatus != 404 {
+        t.Fatalf("expected 404 reject for unloaded allowlist-miss model, got backend=%s rejected=%v status=%d reason=%s",
+            dec.Backend, dec.Rejected, dec.RejectStatus, dec.Reason)
     }
-    if dec.Reason != "cloud_models_allowlist_miss" {
-        t.Errorf("expected cloud_models_allowlist_miss, got %s", dec.Reason)
+    if dec.Reason != "cloud_models_allowlist_miss_model_unavailable" {
+        t.Errorf("expected cloud_models_allowlist_miss_model_unavailable, got %s", dec.Reason)
+    }
+
+    // Loaded model: the historical local pin is unchanged.
+    dec2 := e.Decide(ctx, &RouteRequest{Model: "Qwen3.5-9B-4bit", Stream: false})
+    if dec2.Backend != LocalBackend || dec2.Reason != "cloud_models_allowlist_miss" {
+        t.Errorf("loaded allowlist-miss model must stay local, got %s: %s", dec2.Backend, dec2.Reason)
+    }
+
+    // Empty (unknown) model set: historical local pin preserved — cold start
+    // or a failed refresh must not 404 every allowlist-miss request.
+    e2 := NewEngine(cfg, hw)
+    e2.SetLocalReady(true)
+    e2.SetLocalModels(func() map[string]bool { return map[string]bool{} })
+    dec3 := e2.Decide(ctx, &RouteRequest{Model: "gpt-4o", Stream: false})
+    if dec3.Backend != LocalBackend || dec3.Reason != "cloud_models_allowlist_miss" {
+        t.Errorf("empty model set must keep the local pin, got %s: %s", dec3.Backend, dec3.Reason)
+    }
+
+    // Empty model id: default-model backfill stays local.
+    dec4 := e.Decide(ctx, &RouteRequest{Model: "", Stream: false})
+    if dec4.Backend != LocalBackend || dec4.Reason != "cloud_models_allowlist_miss" {
+        t.Errorf("empty model id must keep the local pin, got %s: %s", dec4.Backend, dec4.Reason)
     }
 }
 

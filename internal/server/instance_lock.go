@@ -13,6 +13,21 @@ import (
 // the data dir.
 var ErrInstanceLockHeld = fmt.Errorf("another gateway instance is using the data dir")
 
+// staleLockPid reads the pid a previous run left in the lock file; 0 when
+// absent or unparseable.
+func staleLockPid(f *os.File) int {
+	b := make([]byte, 32)
+	n, err := f.ReadAt(b, 0)
+	if err != nil && n == 0 {
+		return 0
+	}
+	var pid int
+	if _, err := fmt.Sscanf(string(b[:n]), "%d", &pid); err != nil {
+		return 0
+	}
+	return pid
+}
+
 // AcquireInstanceLock takes an exclusive, non-blocking flock on
 // <data_dir>/gateway.lock and returns its release function.
 //
@@ -44,6 +59,17 @@ func AcquireInstanceLock(dataDir string) (func(), error) {
 	if err := flockExclusiveNB(f); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("%w (lock %s): %v", ErrInstanceLockHeld, path, err)
+	}
+	// #757: a lock still carrying a dead pid means the previous run ended
+	// without graceful shutdown (SIGKILL-class: jetsam / memory pressure /
+	// external kill — Go fatal output would have landed in the launch log).
+	// Named loudly so post-mortems connect an abrupt-death gap in the log to
+	// a concrete termination class instead of "process just dies".
+	if prevPid := staleLockPid(f); prevPid > 0 && prevPid != os.Getpid() && !processAlive(prevPid) {
+		slog.Warn("previous gateway run exited without shutdown (stale instance lock pid)",
+			"previous_pid", prevPid,
+			"hint", "check launch logs for the death window; SIGKILL-class termination leaves no in-process trace",
+		)
 	}
 	if err := f.Truncate(0); err == nil {
 		_, _ = f.WriteString(fmt.Sprintf("%d\n", os.Getpid()))

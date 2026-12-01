@@ -1291,6 +1291,36 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
     // backend is a DOWN local, and cloud remains the least-bad fallback even
     // for an allowlist miss.
     if !modelAllowedByCloudList(req.Model, cfg.Config.Routing.CloudModels) {
+        // #757: an allowlist miss pins to local, but pinning an UNLOADED
+        // model to local is a doomed route — fusion-mlx would start a fresh
+        // multi-GB load on a possibly memory-pressured machine and the
+        // request still cannot succeed in time. Fail fast instead: try a
+        // cluster peer first (a peer's local set may carry the model), else
+        // reject 404. Empty model keeps the default-model backfill (local)
+        // exactly as before; an unwired or empty model set keeps the
+        // historical local pin because availability is then unknown (cold
+        // start / refresh failure must not 404 every allowlist-miss call).
+        if req.Model != "" {
+            if localModels := snap.localModels(); len(localModels) > 0 && !localModels[req.Model] {
+                if decision := e.tryClusterLocked(cfg, req.Model, snap); decision != nil {
+                    slog.Info("cloud_models allowlist miss, model unloaded locally, diverting to cluster peer",
+                        "model", req.Model,
+                        "config_version", cfg.Version,
+                    )
+                    return decision
+                }
+                slog.Warn("cloud_models allowlist miss on unloaded model, rejecting doomed local route",
+                    "model", req.Model,
+                    "config_version", cfg.Version,
+                )
+                return &RouteDecision{
+                    Rejected:     true,
+                    RejectStatus: http.StatusNotFound,
+                    Reason:       "cloud_models_allowlist_miss_model_unavailable",
+                    RejectDetail: fmt.Sprintf("model %q is not in the local model set and does not pass the cloud_models allowlist — load the model, clear the allowlist entry, or fix the requesting client's model id", req.Model),
+                }
+            }
+        }
         slog.Info("cloud_models allowlist miss, forcing local",
             "model", req.Model,
             "config_version", cfg.Version,
