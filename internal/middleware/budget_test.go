@@ -6,6 +6,7 @@ import (
     "log/slog"
     "net/http"
     "net/http/httptest"
+    "strings"
     "testing"
     "time"
 
@@ -194,9 +195,10 @@ func TestBudgetBlock_Exceeded(t *testing.T) {
     req = req.WithContext(ctx)
     rec := httptest.NewRecorder()
     handler.ServeHTTP(rec, req)
-    if rec.Code != http.StatusForbidden {
-        t.Fatalf("expected 403, got %d", rec.Code)
+    if rec.Code != http.StatusTooManyRequests {
+        t.Fatalf("expected 429 spend-limit denial (#765), got %d", rec.Code)
     }
+    assertSpendLimitBody(t, rec.Body.String())
 }
 
 func TestBudgetBlock_StoreError(t *testing.T) {
@@ -241,9 +243,10 @@ func TestBudgetBlock_TeamQuotaExceeded(t *testing.T) {
     req = req.WithContext(ctx)
     rec := httptest.NewRecorder()
     handler.ServeHTTP(rec, req)
-    if rec.Code != http.StatusForbidden {
-        t.Fatalf("expected 403 on tenant quota exceeded, got %d", rec.Code)
+    if rec.Code != http.StatusTooManyRequests {
+        t.Fatalf("expected 429 on tenant spend-limit denial (#765), got %d", rec.Code)
     }
+    assertSpendLimitBody(t, rec.Body.String())
 }
 
 // #159: per-tenant gate fail-closed. A tenant-quota store error refuses the
@@ -289,5 +292,16 @@ func TestBudgetBlock_TeamQuotaUnderLimit(t *testing.T) {
     }
     if st.teamCallCount != 1 {
         t.Fatalf("expected team quota checked once, got %d", st.teamCallCount)
+    }
+}
+
+// assertSpendLimitBody (#765) checks the structured denial contract: type
+// insufficient_quota + details.error_code spend_limit_reached.
+func assertSpendLimitBody(t *testing.T, body string) {
+    t.Helper()
+    for _, want := range []string{`"type":"insufficient_quota"`, `"error_code":"spend_limit_reached"`} {
+        if !strings.Contains(body, want) {
+            t.Fatalf("spend-limit body missing %s: %s", want, body)
+        }
     }
 }

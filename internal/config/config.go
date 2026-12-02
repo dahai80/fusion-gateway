@@ -942,6 +942,11 @@ type ModelPrice struct {
 // input: no request path, no billing side effect.
 type PricingConfig struct {
 	ModelPricing map[string]ModelPrice `mapstructure:"model_pricing"`
+	// Overrides (#765): pricing.overrides — per-prefix rates that WIN over
+	// model_pricing on the same key (spot/discount/cache-tier pricing without
+	// editing the base table). Same longest-prefix match semantics; merging
+	// happens where the insights table is built, so hot reload picks it up.
+	Overrides map[string]ModelPrice `mapstructure:"overrides"`
 }
 
 type BatchConfig struct {
@@ -2512,6 +2517,12 @@ func validate(cfg *Config) error {
 	for name, p := range cfg.Pricing.ModelPricing {
 		if p.InputPerMTok < 0 || p.OutputPerMTok < 0 {
 			return fmt.Errorf("pricing.model_pricing[%s] rates must be >= 0, got input=%v output=%v", name, p.InputPerMTok, p.OutputPerMTok)
+		}
+	}
+	// #765: overrides obey the same non-negativity rule.
+	for name, p := range cfg.Pricing.Overrides {
+		if p.InputPerMTok < 0 || p.OutputPerMTok < 0 {
+			return fmt.Errorf("pricing.overrides[%s] rates must be >= 0, got input=%v output=%v", name, p.InputPerMTok, p.OutputPerMTok)
 		}
 	}
 
