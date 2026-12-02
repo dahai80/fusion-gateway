@@ -178,6 +178,51 @@ func TestNonStreamChatSemanticMissServesEngine(t *testing.T) {
     }
 }
 
+func TestNonStreamChatSemanticSkipsExplicitTempAboveZero(t *testing.T) {
+	// #1817: an explicit temperature > 0 demands stochastic sampling —
+	// neither Search nor Store may run, or identical prompts replay one
+	// stored sample and replica variance collapses to 1.
+	s, provider := newSemanticTestServer(t, testEmbedFn)
+	temp := 0.7
+
+	req := semanticChatRequest()
+	req.Temperature = &temp
+	rec := runNonStreamChat(t, s, provider, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first call: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Semantic-Cache"); got != "" {
+		t.Fatalf("temp>0 request must not hit the semantic cache, got %q", got)
+	}
+	_, _, size := s.semanticCache.Stats()
+	if size != 0 {
+		t.Fatalf("temp>0 response must not be stored, size=%d", size)
+	}
+
+	// Second identical call: still an engine serve, never a replay.
+	rec = runNonStreamChat(t, s, provider, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second call: expected 200, got %d", rec.Code)
+	}
+	if got := rec.Header().Get("X-Semantic-Cache"); got != "" {
+		t.Fatalf("temp>0 second call must not hit, got %q", got)
+	}
+	hits, _, _ := s.semanticCache.Stats()
+	if hits != 0 {
+		t.Fatalf("expected 0 semantic hits at temp>0, got %d", hits)
+	}
+
+	// Nil-temperature request keeps the default-path cache behavior.
+	rec = runNonStreamChat(t, s, provider, semanticChatRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("nil-temp call: expected 200, got %d", rec.Code)
+	}
+	_, _, size = s.semanticCache.Stats()
+	if size != 1 {
+		t.Fatalf("nil-temp response must be stored, size=%d", size)
+	}
+}
+
 func TestNonStreamChatSemanticSkipsTools(t *testing.T) {
     s, provider := newSemanticTestServer(t, testEmbedFn)
     req := semanticChatRequest()

@@ -1272,12 +1272,18 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // system prompt is hash-matched exactly as a precondition. X-Cache:
     // no-store / Cache-Control: no-store bypasses the semantic cache for
     // both Search and Store.
-    semanticSkip := semanticCacheOptedOut(ctx)
+    // #1817: an explicit temperature > 0 demands stochastic sampling —
+    // serving a stored response (or storing this one for later replay)
+    // silently collapses replica variance to 1. Skip Search AND Store for
+    // such requests. Nil-temperature requests keep the cache so the
+    // default-path dedup behavior is unchanged.
+    semanticSkip := semanticCacheOptedOut(ctx) ||
+        (req.Temperature != nil && *req.Temperature > 0)
     semanticKey := semanticCacheKey{}
     if !semanticSkip {
         semanticKey = s.semanticCachePrompt(req)
     } else {
-        slog.Debug("semantic cache bypassed: client requested no-store", "model", req.Model)
+        slog.Debug("semantic cache bypassed: opted-out or explicit temperature > 0", "model", req.Model)
     }
     if semanticKey.Payload != "" {
         if cached, ok := s.semanticCache.Search(semanticKey.Payload, semanticKey.SystemHash, req.Model); ok {
