@@ -64,6 +64,14 @@ persistence:
         # 7-day retention). Off by default — one row per chunk is loud.
         stream_chunks: false
 
+# Correlation layer: opt-in request metadata (model/route/latency/tokens)
+# keyed by a correlation id echoed in the X-Fusion-Correlation-Id response
+# header. Metadata-only — no prompt/completion bodies. Default off; needs a
+# restart to take effect (the store is built at startup).
+correlation:
+    enabled: true
+    retention_days: 30
+
 # Daily-rolled JSON logs at ~/.fusion-gateway/logs/gateway-YYYY-MM-DD.log,
 # pruned after retain_days. stderr keeps its text format either way.
 file_log:
