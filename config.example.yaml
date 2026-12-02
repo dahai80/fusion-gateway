@@ -401,6 +401,19 @@ observability:
     otel_protocol: "grpc"                 # grpc | http
     otel_service_name: "fusion-gateway"   # Service name in traces
 
+# Flywheel correlation layer: opt-in transport-side request metadata
+# (model, route, latency, token counts, status) keyed by a correlation id,
+# echoed back as the X-Fusion-Correlation-Id response header so clients can
+# join their outcome labels to these rows. Default off — omit for
+# byte-identical proxy behavior. Records are metadata-only (no prompt or
+# completion bodies anywhere in the schema); PG-backed when the
+# persistence DSN resolves, else a bounded in-memory ring. Requires a
+# restart (the store is built once at startup, hot-reload does not apply).
+correlation:
+    enabled: true
+    retention_days: 30          # purge worker deletes rows older than this
+    max_memory_records: 10000   # in-memory fallback store bound (no-PG mode)
+
 cors:
     allowed_origins:
         - "*"
