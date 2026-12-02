@@ -16,6 +16,12 @@ type RequestLog struct {
     // log rows on it.
     TraceID      string    `json:"trace_id,omitempty"`
 
+    // CorrelationID (#765): the X-Fusion-Correlation-Id echo (#755). Stamped
+    // on the usage row so tenant spend per task is queryable by joining
+    // fg_request_logs to fg_correlation_logs on the id — metering economics
+    // become a first-class join, not a separate silo.
+    CorrelationID string `json:"correlation_id,omitempty"`
+
     APIKeyName   string `json:"api_key_name"`
     Model        string `json:"model"`
     // ModelMapped carries the client-facing qualified ("backend/model")

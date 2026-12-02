@@ -1770,6 +1770,9 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
         if corrOn {
             corrID = correlation.ResolveID(r.Header.Get(correlation.HeaderName))
             rec.Header().Set(correlation.HeaderName, corrID)
+            // #765: stamp the usage row so tenant spend per task is queryable
+            // by joining fg_request_logs to fg_correlation_logs.
+            entry.CorrelationID = corrID
         }
 
         // Plan §4.2: body capture (request TeeReader + response mirror) when

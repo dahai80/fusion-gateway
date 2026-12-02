@@ -1,11 +1,23 @@
 package middleware
 
 import (
+    "fmt"
     "log/slog"
     "net/http"
 
     "github.com/fusion-gateway/fusion-gateway/internal/store"
 )
+
+// writeSpendLimit429 (#765) emits the structured spend-limit denial: 429 with
+// `details.error_code: spend_limit_reached`, mirroring the Claude Code
+// gateway's per-user spend-limit contract. Retry-After is advisory — the
+// window that frees budget is the quota reset, not a fixed interval.
+func writeSpendLimit429(w http.ResponseWriter, msg string) {
+    w.Header().Set("Content-Type", "application/json")
+    w.Header().Set("Retry-After", "60")
+    w.WriteHeader(http.StatusTooManyRequests)
+    fmt.Fprintf(w, `{"error":{"message":%q,"type":"insufficient_quota","details":{"error_code":"spend_limit_reached"}}}`, msg)
+}
 
 func BudgetBlock(st store.Store) func(http.Handler) http.Handler {
     return func(next http.Handler) http.Handler {
@@ -47,11 +59,15 @@ func BudgetBlock(st store.Store) func(http.Handler) http.Handler {
             }
 
             if exceeded {
+                // #765: spend-limit denials are 429 rate-limit semantics with
+                // a structured error code (cc-gateway analog), not a bare 403 —
+                // clients key retry/backoff policy off the status class and
+                // the error_code, not the prose message.
                 slog.Warn("budget exceeded, blocking request",
                     "key", keyCfg.Name,
                     "used", used,
                 )
-                http.Error(w, `{"error":{"message":"Budget quota exceeded","type":"quota_error"}}`, http.StatusForbidden)
+                writeSpendLimit429(w, "Budget quota exceeded")
                 return
             }
 
@@ -72,7 +88,7 @@ func BudgetBlock(st store.Store) func(http.Handler) http.Handler {
                 if !teamOk {
                     slog.Warn("tenant budget exceeded, blocking request",
                         "team", p.Team.ID)
-                    http.Error(w, `{"error":{"message":"Tenant quota exceeded","type":"quota_error"}}`, http.StatusForbidden)
+                    writeSpendLimit429(w, "Tenant spend limit reached")
                     return
                 }
             }

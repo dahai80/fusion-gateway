@@ -1417,6 +1417,14 @@ Built-in cost tracking with per-model pricing:
 - JSON export via `Tracker.ExportJSON()`
 - **Budget blocking**: Per-key monthly spend limits (`budget_limit`) enforced before request execution
 
+### Spend-limit 429 semantics + pricing overrides (#765)
+
+Per-key and per-tenant budget denials (`budget.*` limits, `#159` team quotas) return **429** with a structured contract, not a bare 403: `{"error":{"type":"insufficient_quota","details":{"error_code":"spend_limit_reached"},...}}` plus an advisory `Retry-After`. Clients key retry/backoff policy off the status class and the error code; the fail-closed 503 for quota-store outages is unchanged.
+
+Read-time insights pricing gains `pricing.overrides`: per-prefix USD rates that win over `pricing.model_pricing` on the same key (spot/discount/cache-tier pricing without editing the base table). Both tables merge into one longest-prefix table at startup and hot reload; the same non-negative-rate validation applies.
+
+Usage rows now carry `correlation_id` (the `X-Fusion-Correlation-Id` echo, #755) — stamped on `fg_request_logs` (nullable ALTER migration) so tenant spend per task is queryable by joining to `fg_correlation_logs` on the id.
+
 ### Prepaid billing rate plan (`billing.*`, #633)
 
 Value-based prepaid billing, decoupled from real cost telemetry: balances are

@@ -96,6 +96,25 @@ func shutdownDrainTimeout(configuredSeconds int) time.Duration {
 	return time.Duration(configuredSeconds) * time.Second
 }
 
+// mergedPricingTable (#765) flattens pricing.model_pricing + pricing.overrides
+// into the single longest-prefix table the insights aggregations consume.
+// An override key colliding with a base key replaces it; distinct keys keep
+// the longest-prefix rule across both maps.
+func mergedPricingTable(p config.PricingConfig) map[string]config.ModelPrice {
+	if len(p.Overrides) == 0 {
+		return p.ModelPricing
+	}
+	merged := make(map[string]config.ModelPrice, len(p.ModelPricing)+len(p.Overrides))
+	for k, v := range p.ModelPricing {
+		merged[k] = v
+	}
+	for k, v := range p.Overrides {
+		merged[k] = v
+	}
+	slog.Info("pricing overrides applied", "overrides", len(p.Overrides), "total", len(merged))
+	return merged
+}
+
 // supervisorActive reports whether fusion-supervisor (fusion-sv) owns the
 // service lifecycle. When active, it starts fusion-mlx in its core layer on
 // `fusion-sv up` and is authoritative for stop on `fusion-sv down`. Gateway's
@@ -539,7 +558,7 @@ func run(configPath string) error {
 		srv.SetInsightsService(insightsSvc)
 		// #564: read-time pricing for the insights aggregations, hot-reload
 		// aware (557 lesson: startup-built config features need a reload path).
-		insightsSvc.SetPricing(snap.Config.Pricing.ModelPricing)
+		insightsSvc.SetPricing(mergedPricingTable(snap.Config.Pricing))
 		// P3b (plan §15.4): 30s hardware snapshots into fg_hw_samples, and
 		// the gateway lifecycle stamp into fg_gateway_events.
 		sink.StartHWSampler(context.Background(), hwCollector.Latest)
@@ -846,7 +865,7 @@ func run(configPath string) error {
 		srv.RebuildMiddlewareChain(newSnap)
 	// #564: re-apply insights pricing so price edits take effect on reload.
 	if insightsSvc != nil {
-		insightsSvc.SetPricing(newSnap.Config.Pricing.ModelPricing)
+		insightsSvc.SetPricing(mergedPricingTable(newSnap.Config.Pricing))
 	}
 		// #453: converge the shell manifest registry's static fallback list —
 		// without this a module added to web_shell.manifests at runtime was

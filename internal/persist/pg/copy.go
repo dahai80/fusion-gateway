@@ -192,6 +192,10 @@ ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS scenario text;
 -- written by older binaries.
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS cached_tokens int;
 
+-- #765: X-Fusion-Correlation-Id echo (#755) stamped on the usage row so
+-- tenant spend per task is queryable via the fg_correlation_logs join.
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS correlation_id text;
+
 -- #752: traffic-shape features for the local-first data flywheel — prompt
 -- identity (sha256 over the rendered prompt, never content), length bucket,
 -- request params, session anchor, prefix-overlap ratio vs the session's
@@ -318,7 +322,7 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
         }
         logRows = append(logRows, []any{
             id, ts, e.Log.RequestID, e.Log.APIKeyName,
-            e.Log.TraceID,
+            e.Log.TraceID, e.Log.CorrelationID,
             e.Log.ProjectID, e.Log.SpaceID, e.Log.ChatID, e.Log.Scenario,
             e.Endpoint, e.Log.RequestType, e.Log.IsStream,
             e.Log.Model, e.Log.ModelMapped,
@@ -403,7 +407,7 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
     if _, err := g.tx.CopyFrom(ctx,
         pgx.Identifier{"fg_request_logs"},
         []string{
-            "id", "ts", "request_id", "api_key_name", "trace_id",
+            "id", "ts", "request_id", "api_key_name", "trace_id", "correlation_id",
             "project_id", "space_id", "chat_id", "scenario",
             "endpoint", "request_type", "is_stream",
             "model", "model_mapped", "backend", "backend_type", "route_reason",
