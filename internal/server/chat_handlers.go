@@ -364,6 +364,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         s.router.RecordAffinity(spaceID, provider.Name())
     }
 
+    // #770: stamp model/route info on the request-log entry as soon as the
+    // route + provider are resolved — BEFORE any late early-exit (slot queue,
+    // stream cap, client cancel mid-stream, write_failed). Mirrors the
+    // /v1/messages early stamp (anthropic_messages.go): the chat plane only
+    // stamped deep inside the stream/non-stream handlers, so every exit
+    // before those stamps left model/backend blank on the request log and
+    // the derived correlation row.
+    if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+        logEntry.Model = req.Model
+        logEntry.ChannelName = provider.Name()
+        logEntry.ChannelType = string(decision.Backend)
+    }
+
     // #102 ADR-001 sub-task 3: opt-in local wait-queue. Engaged ONLY in
     // mode=local + queue_enabled — LocalQueue() returns nil otherwise, so the
     // default hybrid path is untouched. Gate BEFORE forwarding so the slot is

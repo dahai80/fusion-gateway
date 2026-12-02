@@ -5,6 +5,7 @@ import (
     "encoding/json"
     "errors"
     "fmt"
+    "io"
     "log/slog"
     "net/http"
     "strconv"
@@ -403,6 +404,12 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
 // reconnect re-cites the latest cursor.
 func (s *Server) handleStreamResume(w http.ResponseWriter, r *http.Request) {
     ctx := r.Context()
+    // #770: Anthropic clients POST /v1/messages/count_tokens, which this
+    // gateway does not implement — the request lands on the /v1/messages/
+    // prefix route and 404s below, leaving model empty on the request-log
+    // and correlation rows. Stamp the model from the body (best-effort)
+    // before the 404 so those rows stay groupable. Response is unchanged.
+    s.stampModelFromCountTokensBody(r)
     if s.streamBuffers == nil {
         http.NotFound(w, r)
         return
@@ -531,4 +538,34 @@ func parseStreamCursor(cursor string) (int, string, bool) {
         return 0, "", false
     }
     return seq, cursor[:idx], true
+}
+
+// stampModelFromCountTokensBody (#770): a POST /v1/messages/count_tokens
+// request falls through to the resume handler and 404s — the gateway has no
+// count_tokens endpoint. Parse the body's model field (best-effort, capped
+// read) and stamp it on the request-log entry so the request-log and
+// correlation rows are not blank. No-op for any other path and for requests
+// without a usable JSON body.
+func (s *Server) stampModelFromCountTokensBody(r *http.Request) {
+    if !strings.HasSuffix(r.URL.Path, "/count_tokens") {
+        return
+    }
+    entry := middleware.GetRequestLog(r.Context())
+    if entry == nil || r.Body == nil {
+        return
+    }
+    body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+    if err != nil {
+        slog.Debug("count_tokens model stamp: body read failed", "error", err)
+        return
+    }
+    var probe struct {
+        Model string `json:"model"`
+    }
+    if err := json.Unmarshal(body, &probe); err != nil || probe.Model == "" {
+        slog.Debug("count_tokens model stamp: no model in body")
+        return
+    }
+    entry.Model = probe.Model
+    slog.Debug("count_tokens model stamped on log entry", "model", probe.Model)
 }
