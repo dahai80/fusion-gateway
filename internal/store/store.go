@@ -59,6 +59,11 @@ type RequestLog struct {
     IdentityTenantID  string `json:"identity_tenant_id,omitempty"`
     TryQuotaEst  int    `json:"try_quota_est,omitempty"`
 
+    // TryQuotaPaid (gateway#779): the PAT user was past the daily free
+    // budget and admitted against their tenant wallet — real usage is
+    // charged to fusion-commerce at finalize/recordAndCharge.
+    TryQuotaPaid bool `json:"try_quota_paid,omitempty"`
+
     InputTokens  int `json:"input_tokens"`
     OutputTokens int `json:"output_tokens"`
     TotalTokens  int `json:"total_tokens"`
