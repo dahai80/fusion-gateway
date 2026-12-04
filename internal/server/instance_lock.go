@@ -1,14 +1,15 @@
 package server
 
 import (
-	"errors"
-	"fmt"
-	"log/slog"
-	"os"
-	"path/filepath"
-	"time"
+    "errors"
+    "fmt"
+    "log/slog"
+    "os"
+    "path/filepath"
+    "time"
 
-	"github.com/fusion-gateway/fusion-gateway/internal/config"
+    "github.com/fusion-gateway/fusion-gateway/internal/config"
+    "github.com/fusion-gateway/fusion-gateway/internal/safego"
 )
 
 // ErrInstanceLockHeld is returned when another gateway process already owns
@@ -103,21 +104,24 @@ func AcquireInstanceLockForHandover(dataDir string) (func(), error) {
 		return nil, err
 	}
 	slog.Info("handover boot: instance lock held by old process, takeover poll armed", "pid", os.Getpid())
-	go func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-		for range ticker.C {
-			rel, err := AcquireInstanceLock(dataDir)
-			if err == nil {
-				slog.Info("handover boot: instance lock taken over after old process exit", "pid", os.Getpid())
-				_ = rel // keep until process exit; explicit release would race the poll
-				return
-			}
-			if !errors.Is(err, ErrInstanceLockHeld) {
-				slog.Warn("handover lock takeover poll stopped on unexpected error", "error", err)
-				return
-			}
-		}
-	}()
-	return func() {}, nil
+    // CI bare-goroutine gate: background work goes through safego. GoRestart
+    // fits the poll loop — a panic restarts the poller, a normal return (lock
+    // taken over, or unexpected error logged) leaves it dead.
+    safego.GoRestart("handover-instance-lock-takeover", func() {
+        ticker := time.NewTicker(500 * time.Millisecond)
+        defer ticker.Stop()
+        for range ticker.C {
+            rel, err := AcquireInstanceLock(dataDir)
+            if err == nil {
+                slog.Info("handover boot: instance lock taken over after old process exit", "pid", os.Getpid())
+                _ = rel // keep until process exit; explicit release would race the poll
+                return
+            }
+            if !errors.Is(err, ErrInstanceLockHeld) {
+                slog.Warn("handover lock takeover poll stopped on unexpected error", "error", err)
+                return
+            }
+        }
+    })
+    return func() {}, nil
 }
