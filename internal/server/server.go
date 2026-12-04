@@ -1194,6 +1194,11 @@ func (s *Server) Start() error {
     // with FUSION_CLIENT_KEY. No-op when service_routes is unset.
     s.registerServiceRoutes(mux)
 
+    // #772: /gw/distributed/{peer}/ engine-to-engine activation-transfer
+    // proxy for pipeline-parallel clusters. No-op when distributed.peers is
+    // empty (fail-closed default — engines stay loopback-only, no routes).
+    s.registerDistributedRoutes(mux)
+
     // #506: unified auth portal — /auth SPA, public identity auth proxy
     // (allowlisted), and one-time code handoff. No-op when
     // auth_portal.enabled=false (fail-closed).

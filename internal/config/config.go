@@ -1228,6 +1228,12 @@ type Config struct {
 	// backend bindings), then these config values. Empty key = the proxy
 	// forwards unauthenticated and the engine answers Unauthorized.
 	ArtifactsEngine ArtifactsEngineConfig `mapstructure:"artifacts_engine"`
+	// Distributed is the distributed.* namespace (#772): the opt-in
+	// engine-to-engine activation-transfer proxy for pipeline-parallel
+	// clusters. Routes /gw/distributed/{peer}/{rest} to the peer engine's
+	// /distributed/{rest} — engines stay loopback-only (fusion-mlx#1492).
+	// Default empty peers = no routes registered (fail-closed, zero change).
+	Distributed DistributedConfig `mapstructure:"distributed"`
 }
 
 // ArtifactsEngineConfig points the /api/v1/artifacts JSON-RPC proxy at the
@@ -2566,6 +2572,11 @@ func validate(cfg *Config) error {
 
 	// #755: correlation.* namespace. Same repair-in-place contract.
 	if err := validateCorrelation(cfg); err != nil {
+		return err
+	}
+
+	// #772: distributed.* namespace. Same repair-in-place contract.
+	if err := validateDistributed(cfg); err != nil {
 		return err
 	}
 

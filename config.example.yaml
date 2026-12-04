@@ -933,6 +933,24 @@ service_routes:
     upstream_token_file: ~/.fusion-memory/api_key
     prefix: /v1/memory
 
+# Engine-to-engine activation-transfer proxy for pipeline-parallel (PP)
+# clusters (#772). Routes POST /gw/distributed/{peer}/{rest} to the peer
+# engine's /distributed/{rest} (pipeline_step / decode_step) so engines never
+# bind non-loopback — the gateway is the only network-facing hop. Fail-closed
+# default: omit the block (or leave peers empty) and no routes exist. The
+# peer credential is gateway-held: api_key_ref names an ENV VAR (never inline),
+# attached server-side; a missing env fails the request with 503. Gateway
+# auth (client keys) is the front door; the caller's Authorization is never
+# forwarded. Body cap 32 MiB (b64 tensors), upstream timeout 120s. Mounts are
+# boot-only: changing peers needs a gateway restart.
+# distributed:
+#     max_body_bytes: 33554432
+#     timeout: 120s
+#     peers:
+#         - name: node-b
+#           base_url: http://127.0.0.1:11434
+#           api_key_ref: FUSION_MLX_PEER_KEY
+
 # Unified auth portal (#506): /auth SPA + public identity auth proxy +
 # one-time code handoff for fusion-site / fusion-web-shell. Default off.
 auth_portal:
