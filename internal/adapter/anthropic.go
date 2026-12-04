@@ -901,6 +901,14 @@ func AnthropicToOpenAIChatRequest(antReq *AnthropicRequest) *ChatRequest {
                 switch b.Type {
                 case "text":
                     textParts = append(textParts, b.Text)
+                case "thinking", "redacted_thinking":
+                    // #774: extended-thinking history blocks have no OpenAI
+                    // equivalent content part. Forwarding them verbatim makes
+                    // OpenAI-compatible cloud backends reject the request with
+                    // 400 invalid_parameter ("Invalid value: thinking"). Drop
+                    // them; the response side maps reasoning_content back to
+                    // thinking blocks per #329.
+                    continue
                 case "tool_use":
                     toolCalls = append(toolCalls, map[string]interface{}{
                         "id":   b.ID,
