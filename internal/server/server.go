@@ -20,9 +20,7 @@ import (
     "net/http"
     "net/http/pprof"
     "runtime/debug"
-    "syscall"
 
-    "golang.org/x/sys/unix"
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/modelpolicy"
     "github.com/fusion-gateway/fusion-gateway/internal/admin"
@@ -1448,27 +1446,9 @@ func (s *Server) Start() error {
     return s.httpServer.ListenAndServe()
 }
 
-// listenReusePort binds addr with SO_REUSEPORT so two gateway processes can
-// hold the same port simultaneously (#776 blue-green restart): the handover
-// instance binds while the old process still serves; after the old listener
-// closes, the kernel hands its queued connections to the survivor. Non-Darwin
-// unix builds fall back to a plain bind — reuse_port stays an opt-in flag, so
-// the fallback surfaces as a bind error only when an operator enables it on an
-// unsupported platform.
-func listenReusePort(addr string) (net.Listener, error) {
-    var lc net.ListenConfig
-    lc.Control = func(network, address string, c syscall.RawConn) error {
-        var opErr error
-        err := c.Control(func(fd uintptr) {
-            opErr = unix.SetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_REUSEPORT, 1)
-        })
-        if err != nil {
-            return err
-        }
-        return opErr
-    }
-    return lc.Listen(context.Background(), "tcp", addr)
-}
+// listenReusePort lives in reuseport_unix.go / reuseport_windows.go: the
+// SO_REUSEPORT setsockopt is unix-only, and a single shared implementation
+// broke the windows/amd64 release build (undefined: unix.SetsockoptInt).
 
 // listenUnix creates the inbound UDS listener. A stale socket file from a
 // previous unclean shutdown is removed first (os.Remove ignores NotExist), then
