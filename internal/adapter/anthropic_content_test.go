@@ -620,3 +620,76 @@ func TestEmbeddingRequest_UnmarshalEmptyInput(t *testing.T) {
         t.Fatalf("expected empty input, got %+v", req.Input)
     }
 }
+
+func TestAnthropicToOpenAIChatRequest_DropsThinkingBlocks(t *testing.T) {
+    slog.Info("test TestAnthropicToOpenAIChatRequest_DropsThinkingBlocks")
+    body := `{"model":"glm-5","max_tokens":64,"messages":[
+        {"role":"user","content":"hello"},
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":"chain of thought","signature":"sig1"},
+            {"type":"redacted_thinking","data":"encrypted"},
+            {"type":"text","text":"the answer"}
+        ]},
+        {"role":"user","content":"next"}
+    ]}`
+    var antReq AnthropicRequest
+    if err := json.Unmarshal([]byte(body), &antReq); err != nil {
+        t.Fatalf("request must parse: %v", err)
+    }
+    chatReq := AnthropicToOpenAIChatRequest(&antReq)
+    for _, m := range chatReq.Messages {
+        parts, ok := m.Content.([]interface{})
+        if !ok {
+            continue
+        }
+        for _, p := range parts {
+            pm, _ := p.(map[string]interface{})
+            if pm == nil {
+                continue
+            }
+            if typ, _ := pm["type"].(string); typ == "thinking" || typ == "redacted_thinking" {
+                t.Fatalf("thinking block leaked into OpenAI content parts: %v", pm)
+            }
+        }
+    }
+    assistant := chatReq.Messages[1]
+    if assistant.Role != "assistant" {
+        t.Fatalf("expected assistant message at index 1, got %s", assistant.Role)
+    }
+    if text, ok := assistant.Content.(string); !ok || text != "the answer" {
+        t.Fatalf("assistant content must be plain text after dropping thinking blocks, got %#v", assistant.Content)
+    }
+}
+
+func TestAnthropicToOpenAIChatRequest_ThinkingOnlyAssistantKeepsToolCalls(t *testing.T) {
+    slog.Info("test TestAnthropicToOpenAIChatRequest_ThinkingOnlyAssistantKeepsToolCalls")
+    body := `{"model":"glm-5","max_tokens":64,"messages":[
+        {"role":"user","content":"run it"},
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":"need the tool","signature":"sig2"},
+            {"type":"tool_use","id":"toolu_1","name":"bash","input":{"command":"ls"}}
+        ]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"done"}]}
+    ]}`
+    var antReq AnthropicRequest
+    if err := json.Unmarshal([]byte(body), &antReq); err != nil {
+        t.Fatalf("request must parse: %v", err)
+    }
+    chatReq := AnthropicToOpenAIChatRequest(&antReq)
+    var assistant *ChatMessage
+    for i := range chatReq.Messages {
+        if chatReq.Messages[i].Role == "assistant" {
+            assistant = &chatReq.Messages[i]
+        }
+    }
+    if assistant == nil {
+        t.Fatalf("assistant message missing from converted request")
+    }
+    calls, _ := assistant.ToolCalls.([]interface{})
+    if len(calls) != 1 {
+        t.Fatalf("tool_use must survive thinking-drop, got %d tool calls", len(calls))
+    }
+    if content, ok := assistant.Content.(string); !ok || content != "" {
+        t.Fatalf("thinking-only assistant content must degrade to empty string, got %#v", assistant.Content)
+    }
+}
