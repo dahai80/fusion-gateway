@@ -557,7 +557,7 @@ func (s *Server) consumeWallet(ident *middleware.PATIdentity, entry *store.Reque
 			return
 		}
 		slog.Info("token economy: wallet charged", "sub", ident.Sub, "tenant", tenant, "tokens", tokens)
-	}()
+	})
 }
 
 // trafficFeaturesFromLog (#752) projects the request-log traffic features
