@@ -1,10 +1,12 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 )
@@ -81,4 +83,41 @@ func AcquireInstanceLock(dataDir string) (func(), error) {
 		}
 		_ = f.Close()
 	}, nil
+}
+
+// AcquireInstanceLockForHandover is the blue-green restart variant of
+// AcquireInstanceLock (#776): the handover instance boots while the old
+// process is still serving, so the exclusive flock is expected to be held.
+// It takes the lock immediately when free (fresh handover after a crash);
+// when held it does NOT fail-fast — a background poll takes over the lock as
+// soon as the old process releases it, preserving the "at most one lock
+// holder" invariant without blocking the boot or the port bind. The returned
+// release is a no-op in the deferred case (kernel releases flock at process
+// exit; the takeover goroutine's file handle dies with the process).
+func AcquireInstanceLockForHandover(dataDir string) (func(), error) {
+	release, err := AcquireInstanceLock(dataDir)
+	if err == nil {
+		return release, nil
+	}
+	if !errors.Is(err, ErrInstanceLockHeld) {
+		return nil, err
+	}
+	slog.Info("handover boot: instance lock held by old process, takeover poll armed", "pid", os.Getpid())
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			rel, err := AcquireInstanceLock(dataDir)
+			if err == nil {
+				slog.Info("handover boot: instance lock taken over after old process exit", "pid", os.Getpid())
+				_ = rel // keep until process exit; explicit release would race the poll
+				return
+			}
+			if !errors.Is(err, ErrInstanceLockHeld) {
+				slog.Warn("handover lock takeover poll stopped on unexpected error", "error", err)
+				return
+			}
+		}
+	}()
+	return func() {}, nil
 }

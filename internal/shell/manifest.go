@@ -460,7 +460,11 @@ func (r *Registry) save() error {
     if err != nil {
         return fmt.Errorf("marshal shell manifests: %w", err)
     }
-    tmp := path + ".tmp"
+    // #776: pid-suffixed temp name — during a blue-green handover overlap two
+    // gateway processes share the data_dir; a shared ".tmp" path made the
+    // losing rename fail with ENOENT (the #401 class). Pid suffix removes the
+    // collision; the store flock above still serializes the read-modify-write.
+    tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
     if err := os.WriteFile(tmp, raw, 0o600); err != nil {
         return fmt.Errorf("write shell manifest temp: %w", err)
     }
