@@ -136,3 +136,31 @@ func TestShellRateLimit_DailyTokensResetPerDay(t *testing.T) {
         t.Fatal("new day must start with a fresh window")
     }
 }
+
+// #779 Phase 1: the daily ledger must meter output too. record() adds
+// unconditionally after the response finishes (admission already charged the
+// estimated input), so a user riding small inputs with huge completions hits
+// the cap on the next admission instead of never.
+func TestShellRateLimit_DailyTokensCountOutput(t *testing.T) {
+    rl := newShellDailyTokens()
+    key := "user-1@local"
+    // 1 input token admitted against a 10/day cap, then the upstream reports
+    // 9 completion tokens — the ledger must now be full.
+    if !rl.allow(key, 10, 1) {
+        t.Fatal("first admission must pass")
+    }
+    rl.record(key, 9)
+    if rl.allow(key, 10, 1) {
+        t.Fatal("admission after output spend must be denied: ledger is input+output")
+    }
+    // record() alone never denies and never goes backwards.
+    rl2 := newShellDailyTokens()
+    rl2.record(key, 100)
+    if rl2.allow(key, 10, 1) {
+        t.Fatal("recorded spend must count against the cap")
+    }
+    rl2.rollDay("2099-01-02")
+    if !rl2.allow(key, 10, 1) {
+        t.Fatal("recorded spend must reset with the day window")
+    }
+}
