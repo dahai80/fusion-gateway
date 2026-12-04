@@ -545,7 +545,7 @@ func (s *Server) consumeWallet(ident *middleware.PATIdentity, entry *store.Reque
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Fusion-Tenant", tenant)
-	go func() {
+	safego.Go("token_economy_wallet_consume", func() {
 		resp, err := client.Do(req)
 		if err != nil {
 			slog.Warn("token economy: wallet consume unreachable (charge skipped)", "sub", ident.Sub, "tokens", tokens, "error", err)
