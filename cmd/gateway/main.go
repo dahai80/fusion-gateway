@@ -34,7 +34,9 @@ import (
 
 // R4 (audit): build-time version stamping. Defaults let a plain `go build` run
 // (version="dev"); the release workflow injects real values via ldflags:
-//   -ldflags "-X main.version=v0.8.46 -X main.commit=$(git rev-parse --short HEAD)"
+//
+//	-ldflags "-X main.version=v0.8.46 -X main.commit=$(git rev-parse --short HEAD)"
+//
 // Surfaced on /v1/status via server.SetVersion so the running binary reports
 // what it is, not just config_version.
 var (
@@ -132,13 +134,13 @@ func mergedPricingTable(p config.PricingConfig) map[string]config.ModelPrice {
 var supervisorSocketPath = "/tmp/fusion-sv.sock"
 
 func supervisorActive() bool {
-    if v := os.Getenv("FUSION_SV_ACTIVE"); v == "1" {
-        return true
-    }
-    if _, err := os.Stat(supervisorSocketPath); err == nil {
-        return true
-    }
-    return false
+	if v := os.Getenv("FUSION_SV_ACTIVE"); v == "1" {
+		return true
+	}
+	if _, err := os.Stat(supervisorSocketPath); err == nil {
+		return true
+	}
+	return false
 }
 
 // autoStartLocal launches the local inference backend and waits for it to
@@ -330,6 +332,17 @@ func (s adapterIndexRefresherShim) Refresh() error {
 	return s.idx.Refresh(context.Background())
 }
 
+// acquireInstanceLock routes to the handover variant (#776) when
+// FUSION_GW_HANDOVER=1: the blue-green replacement boots while the old
+// process still holds the exclusive flock, so fail-fast would kill the
+// replacement before it can bind. All other boots keep the strict lock.
+func acquireInstanceLock(dataDir string) (func(), error) {
+	if os.Getenv("FUSION_GW_HANDOVER") == "1" {
+		return server.AcquireInstanceLockForHandover(dataDir)
+	}
+	return server.AcquireInstanceLock(dataDir)
+}
+
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to config file")
 	checkConfig := flag.Bool("check-config", false, "validate the config file and exit (0 ok, 78 config-fatal)")
@@ -416,7 +429,7 @@ func run(configPath string) error {
 	// boots; both then write store.data_dir/shell_manifests.json through the
 	// same .tmp path (rename ENOENT) and one loses the port bind. Lock before
 	// any subsystem — auto_start included — does work.
-	releaseLock, err := server.AcquireInstanceLock(snap.Config.Store.DataDir)
+	releaseLock, err := acquireInstanceLock(snap.Config.Store.DataDir)
 	if err != nil {
 		return err
 	}
@@ -863,10 +876,10 @@ func run(configPath string) error {
 		}
 		// M1 fix: rebuild middleware chain on reload
 		srv.RebuildMiddlewareChain(newSnap)
-	// #564: re-apply insights pricing so price edits take effect on reload.
-	if insightsSvc != nil {
-		insightsSvc.SetPricing(mergedPricingTable(newSnap.Config.Pricing))
-	}
+		// #564: re-apply insights pricing so price edits take effect on reload.
+		if insightsSvc != nil {
+			insightsSvc.SetPricing(mergedPricingTable(newSnap.Config.Pricing))
+		}
 		// #453: converge the shell manifest registry's static fallback list —
 		// without this a module added to web_shell.manifests at runtime was
 		// proxy-reachable but absent from the sidebar until a restart.

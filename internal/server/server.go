@@ -20,6 +20,9 @@ import (
     "net/http"
     "net/http/pprof"
     "runtime/debug"
+    "syscall"
+
+    "golang.org/x/sys/unix"
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/modelpolicy"
     "github.com/fusion-gateway/fusion-gateway/internal/admin"
@@ -1424,11 +1427,47 @@ func (s *Server) Start() error {
 
     if s.cfg.Config.Server.TLS != nil && s.cfg.Config.Server.TLS.CertFile != "" && s.cfg.Config.Server.TLS.KeyFile != "" {
         slog.Info("server starting with TLS", "addr", addr, "cert", s.cfg.Config.Server.TLS.CertFile)
+        if s.cfg.Config.Server.ReusePort {
+            ln, err := listenReusePort(addr)
+            if err != nil {
+                return fmt.Errorf("listen %s (reuse_port): %w", addr, err)
+            }
+            return s.httpServer.ServeTLS(ln, s.cfg.Config.Server.TLS.CertFile, s.cfg.Config.Server.TLS.KeyFile)
+        }
         return s.httpServer.ListenAndServeTLS(s.cfg.Config.Server.TLS.CertFile, s.cfg.Config.Server.TLS.KeyFile)
     }
 
     slog.Info("server starting", "addr", addr)
+    if s.cfg.Config.Server.ReusePort {
+        ln, err := listenReusePort(addr)
+        if err != nil {
+            return fmt.Errorf("listen %s (reuse_port): %w", addr, err)
+        }
+        return s.httpServer.Serve(ln)
+    }
     return s.httpServer.ListenAndServe()
+}
+
+// listenReusePort binds addr with SO_REUSEPORT so two gateway processes can
+// hold the same port simultaneously (#776 blue-green restart): the handover
+// instance binds while the old process still serves; after the old listener
+// closes, the kernel hands its queued connections to the survivor. Non-Darwin
+// unix builds fall back to a plain bind — reuse_port stays an opt-in flag, so
+// the fallback surfaces as a bind error only when an operator enables it on an
+// unsupported platform.
+func listenReusePort(addr string) (net.Listener, error) {
+    var lc net.ListenConfig
+    lc.Control = func(network, address string, c syscall.RawConn) error {
+        var opErr error
+        err := c.Control(func(fd uintptr) {
+            opErr = unix.SetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+        })
+        if err != nil {
+            return err
+        }
+        return opErr
+    }
+    return lc.Listen(context.Background(), "tcp", addr)
 }
 
 // listenUnix creates the inbound UDS listener. A stale socket file from a

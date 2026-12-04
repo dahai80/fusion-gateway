@@ -70,6 +70,11 @@ type ServerConfig struct {
 	LogLevel                string `mapstructure:"log_level"`
 	GracefulShutdownTimeout int    `mapstructure:"graceful_shutdown_timeout"`
 	MaxRequestBodySize      int64  `mapstructure:"max_request_body_size"`
+	// ReusePort binds the main TCP listener with SO_REUSEPORT so a handover
+	// instance (#776) can hold the port alongside the draining old process —
+	// blue-green restart with zero client-visible outage. Default false:
+	// without it a second bind on the same port fails exactly as before.
+	ReusePort bool `mapstructure:"reuse_port"`
 	// ProxyMaxBodySize caps request bodies on reverse-proxy paths (model-hub,
 	// fusion-mlx admin/fine-tune, /stats, model load/unload). 0 = default
 	// (maxProxyBodySize, 256 MiB). E5 (audit): proxy paths forwarded r.Body to

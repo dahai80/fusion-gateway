@@ -347,12 +347,84 @@ log() {
     tail -n "${1:-50}" -f "$STDOUT_LOG"
 }
 
+# server.reuse_port from config.yaml — gates the blue-green restart path
+# (#776). Same awk block-parse shape as stop_wait_seconds.
+reuse_port_enabled() {
+    [ "$(awk '/^server:/{f=1;next} /^[^ ]/{f=0} f && /reuse_port:/{gsub(/[^a-z]/,"",$2); print $2; exit}' "$CONFIG" 2>/dev/null)" = "true" ]
+}
+
+# Blue-green restart (#776): boot the replacement while the old process still
+# serves (requires server.reuse_port: true — both processes hold the port via
+# SO_REUSEPORT), wait until the new pid owns a listener and /healthz answers,
+# then TERM the old pid so its graceful drain completes in-flight requests.
+# Any handover failure falls back to the classic stop;start flow — degraded to
+# the historical outage, never to a dead gateway.
+restart_bluegreen() {
+    ensure_binary || { echo "ERROR: build failed, no restart" >&2; exit 78; }
+    local old_pid new_pid i
+    old_pid="$(get_pid 2>/dev/null)" || old_pid=""
+    if [ -z "$old_pid" ]; then
+        echo "No running gateway to hand over from; plain start."
+        start
+        return
+    fi
+    echo "Blue-green restart: spawning handover instance (old PID $old_pid keeps serving)..."
+    FUSION_GW_HANDOVER=1 nohup "$BINARY" --config "$CONFIG" >> "$STDOUT_LOG" 2>&1 &
+    new_pid=$!
+    # Wait for the new process to bind (lsof lists it alongside the old one)
+    # and for the health endpoint to answer. 120s covers persistence-sink
+    # init + discovery register on a cold boot.
+    for i in $(seq 1 120); do
+        if ! kill -0 "$new_pid" 2>/dev/null; then
+            echo "WARNING: handover instance died during boot (PID $new_pid); falling back to stop;start" >&2
+            stop
+            start
+            return
+        fi
+        if lsof -ti ":$(gw_port)" -sTCP:LISTEN 2>/dev/null | grep -q "^${new_pid}$" \
+           && curl -sf -m 2 "$HEALTH_URL" > /dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    if ! lsof -ti ":$(gw_port)" -sTCP:LISTEN 2>/dev/null | grep -q "^${new_pid}$"; then
+        echo "WARNING: handover instance not serving after 120s; falling back to stop;start" >&2
+        kill "$new_pid" 2>/dev/null || true
+        stop
+        start
+        return
+    fi
+    echo "Handover instance serving (PID $new_pid); draining old (PID $old_pid)..."
+    kill -TERM "$old_pid" 2>/dev/null || true
+    local wait_s
+    wait_s="$(stop_wait_seconds)"
+    for i in $(seq 1 "$wait_s"); do
+        kill -0 "$old_pid" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$old_pid" 2>/dev/null; then
+        echo "WARNING: old gateway (PID $old_pid) still alive after ${wait_s}s; killing" >&2
+        kill -9 "$old_pid" 2>/dev/null || true
+    fi
+    echo "$new_pid" > "$PID_FILE"
+    echo "Blue-green restart complete (new PID $new_pid, zero-listener-gap)"
+}
+
 case "${1:-start}" in
     start)   start ;;
     stop)    stop ;;
     # Build before stopping: fusion-supervisor relaunches the moment the
     # process exits, so stopping first would let it resurrect the old binary.
-    restart) ensure_binary; stop; start ;;
+    # #776: with server.reuse_port the restart goes blue-green instead —
+    # the replacement binds alongside the old process and the old one drains
+    # only after the new instance is healthy.
+    restart)
+        if reuse_port_enabled; then
+            restart_bluegreen
+        else
+            ensure_binary; stop; start
+        fi
+        ;;
     status)  status ;;
     log)     shift; log "$@" ;;
     *)
