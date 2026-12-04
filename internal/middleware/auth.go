@@ -56,6 +56,14 @@ func APIKeyAuth(cfg *config.AuthConfig) func(http.Handler) http.Handler {
 }
 
 func APIKeyAuthWithStore(cfg *config.AuthConfig, st keyLookupStore, verifier TokenVerifier, matchers ...BackendKeyMatcher) func(http.Handler) http.Handler {
+    return APIKeyAuthWithPAT(cfg, st, verifier, nil, matchers...)
+}
+
+// APIKeyAuthWithPAT is the full chain entry (gateway#779): identical to
+// APIKeyAuthWithStore plus a personal-access-token resolver tried after every
+// gateway-issued credential plane has failed. The old signature stays as a
+// wrapper so existing tests and callers are untouched.
+func APIKeyAuthWithPAT(cfg *config.AuthConfig, st keyLookupStore, verifier TokenVerifier, pat PATResolver, matchers ...BackendKeyMatcher) func(http.Handler) http.Handler {
     return func(next http.Handler) http.Handler {
         return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
             ctx, p := EnsurePrincipal(r.Context())
@@ -149,6 +157,28 @@ func APIKeyAuthWithStore(cfg *config.AuthConfig, st keyLookupStore, verifier Tok
                         matchedKey = kc
                         break
                     }
+                }
+            }
+
+            // gateway#779: a fusion-identity personal access token (fmk_...)
+            // is the last credential plane tried — only after no gateway key
+            // matched. Resolver failure is fail-closed (503), distinct from a
+            // plain invalid key so a user can tell an outage from a bad token.
+            if matchedKey == nil && pat != nil && IsPATToken(key) {
+                ident, err := pat.Resolve(r.Context(), key)
+                if err != nil {
+                    slog.Error("pat resolution failed (fail-closed)", "path", r.URL.Path, "error", err)
+                    http.Error(w, `{"error":{"message":"token service unavailable","type":"auth_error"}}`, http.StatusServiceUnavailable)
+                    return
+                }
+                if ident != nil {
+                    p.PAT = ident
+                    matchedKey = &config.AuthKeyConfig{
+                        Key:    key,
+                        Name:   "pat:" + ident.Sub,
+                        TeamID: ident.TenantID,
+                    }
+                    slog.Info("personal access token authenticated", "path", r.URL.Path, "sub", ident.Sub, "unlimited", ident.Unlimited)
                 }
             }
 

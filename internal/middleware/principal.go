@@ -24,6 +24,10 @@ type Principal struct {
     Role         Role
     Team         *TeamInfo
     ModelModules []string
+    // PAT (gateway#779) carries the resolved personal-access-token view when
+    // the credential was a fusion-identity fmk_ token: metering sub, whitelist
+    // flag, tenant wallet balance. Nil for every other credential plane.
+    PAT *PATIdentity
 }
 
 type principalKey string

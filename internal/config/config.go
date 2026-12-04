@@ -1193,6 +1193,13 @@ type Config struct {
 	// meter; over-budget new requests get 429. Default off — no behavior
 	// change until try_quota.enabled=true.
 	TryQuota TryQuotaConfig `mapstructure:"try_quota"`
+	// TokenEconomy wires the personal-access-token plane (gateway#779): a
+	// user's fmk_ PAT authenticates via fusion-identity introspection and
+	// meters under the user's identity sub (same ledger the website
+	// surfaces share). Whitelist users skip quota entirely; free-tier users
+	// ride the try_quota daily budget; past it, paid users draw their
+	// tenant wallet via fusion-commerce. Default off.
+	TokenEconomy TokenEconomyConfig `mapstructure:"token_economy"`
 	// RolloutTap mirrors chat traffic into a JSONL rollout sink for
 	// fusion-trainer RFT/GRPO datasets (#608, agent-lightning pattern).
 	// Default off for everything; opt-in per tenant (allowlist) with a
@@ -1331,6 +1338,30 @@ type TryQuotaConfig struct {
 	// AlertWebhook (G3): URL that receives the budget.soft_limit alert JSON.
 	// Empty = log-only alerting. Delivery is best-effort, async, 5s timeout.
 	AlertWebhook string `mapstructure:"alert_webhook"`
+}
+
+// TokenEconomyConfig wires the personal-access-token plane (gateway#779).
+// A user PAT (fmk_...) authenticates via fusion-identity introspection and
+// meters under the user's identity sub — the same per-sub ledger every
+// website surface shares. Quota resolution order (try_quota supplies the
+// daily budget): whitelist (quota_unlimited) > daily free > wallet balance.
+type TokenEconomyConfig struct {
+	// Enabled gates the whole plane (fail-closed: no fmk_ key resolves).
+	Enabled bool `mapstructure:"enabled"`
+	// IdentityURL is the fusion-identity base URL for PAT introspection
+	// (POST /api/v1/personal-tokens/introspect).
+	IdentityURL string `mapstructure:"identity_url"`
+	// ServiceToken is the bearer credential the gateway presents to the
+	// introspect endpoint (identity service-token plane).
+	ServiceToken string `mapstructure:"service_token"`
+	// CacheTTLSecs caches introspection answers (hits AND misses) for this
+	// many seconds (default 300, max 3600) — the hot path must not do a
+	// per-request identity round-trip.
+	CacheTTLSecs int `mapstructure:"cache_ttl_secs"`
+	// CommerceURL is the fusion-commerce base URL for the wallet-consume
+	// leg (POST /api/wallet/consume, X-Fusion-Tenant header) — charged only
+	// when a non-whitelisted user is past the daily free budget.
+	CommerceURL string `mapstructure:"commerce_url"`
 }
 
 type AuthPortalConfig struct {

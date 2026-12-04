@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -36,6 +37,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/exchange"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
+	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 	"github.com/fusion-gateway/fusion-gateway/internal/identity"
 	pb "github.com/fusion-gateway/fusion-gateway/internal/identity/pb"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
@@ -495,6 +497,67 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 		}
 		s.dailyTokens().record(claims.Sub+"@"+tenant, completionTokens)
 	}
+	// gateway#779: a paid PAT call (past the daily free budget) charges real
+	// usage to the tenant wallet via fusion-commerce. Best-effort — the
+	// response is already delivered; a commerce outage logs, never fails the
+	// response path.
+	if entry := middleware.GetRequestLog(ctx); entry != nil && entry.TryQuotaPaid {
+		if p := middleware.PrincipalFromContext(ctx); p != nil && p.PAT != nil {
+			s.consumeWallet(p.PAT, entry)
+		}
+	}
+}
+
+// consumeWallet charges one finished paid call's real token usage to the
+// tenant wallet (fusion-commerce POST /api/wallet/consume — the same
+// contract the identity billing hook #60 uses). Best-effort: any failure is
+// logged, never surfaced; a failed charge is visible in the WARN log and the
+// user's wallet simply under-deducts (operator-side reconciliation, no user
+// harm).
+func (s *Server) consumeWallet(ident *middleware.PATIdentity, entry *store.RequestLog) {
+	tokens := entry.TotalTokens
+	if tokens <= 0 {
+		return
+	}
+	url := strings.TrimRight(s.cfg.Config.TokenEconomy.CommerceURL, "/")
+	if url == "" {
+		slog.Warn("token economy: paid call but token_economy.commerce_url not configured, wallet not charged",
+			"sub", ident.Sub, "tokens", tokens)
+		return
+	}
+	tenant := ident.TenantID
+	if tenant == "" {
+		tenant = "local"
+	}
+	payload, err := json.Marshal(map[string]interface{}{
+		"amount": tokens,
+		"ref_id": entry.ID,
+		"module": "gateway",
+	})
+	if err != nil {
+		return
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: httpx.TransportForBackend(config.BackendConfig{Type: "openai-compatible", BaseURL: url})}
+	req, err := http.NewRequest(http.MethodPost, url+"/api/wallet/consume", bytes.NewReader(payload))
+	if err != nil {
+		slog.Warn("token economy: wallet consume request build failed", "error", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Fusion-Tenant", tenant)
+	go func() {
+		resp, err := client.Do(req)
+		if err != nil {
+			slog.Warn("token economy: wallet consume unreachable (charge skipped)", "sub", ident.Sub, "tokens", tokens, "error", err)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			slog.Warn("token economy: wallet consume rejected", "sub", ident.Sub, "tokens", tokens, "status", resp.StatusCode)
+			return
+		}
+		slog.Info("token economy: wallet charged", "sub", ident.Sub, "tenant", tenant, "tokens", tokens)
+	}()
 }
 
 // trafficFeaturesFromLog (#752) projects the request-log traffic features
@@ -2030,7 +2093,7 @@ func (s *Server) buildMiddlewareChain() {
 		// backend's api_key (e.g. fusion-mlx fg-admin-key) as a full-access
 		// credential. Built per-chain (rebuilt on reload) so backend key
 		// changes take effect without a restart.
-		middleware.APIKeyAuthWithStore(&s.cfg.Config.Auth, s.store, s.exchangeVerifier(), s.backendKeyMatcher()),
+		middleware.APIKeyAuthWithPAT(&s.cfg.Config.Auth, s.store, s.exchangeVerifier(), s.patResolver(), s.backendKeyMatcher()),
 		// #157: identity gRPC control-plane sits AFTER local key auth (needs
 		// the resolved plaintext key in p.KeyConfig.Key) and BEFORE RBAC so
 		// the identity-derived tenant is authoritative for downstream role
@@ -2261,6 +2324,18 @@ func (s *Server) tryQuotaConfigSource() middleware.TryQuotaSettings {
 		AlertWebhook:     tq.AlertWebhook,
 		EmitEvent:        s.recordGovernanceEvent,
 	}
+}
+
+// patResolver builds the #779 identity PAT resolver from the config the
+// middleware chain is being built against. Nil unless token_economy.enabled
+// (fail-closed: no fmk_ credential resolves when the plane is off).
+func (s *Server) patResolver() middleware.PATResolver {
+	te := s.cfg.Config.TokenEconomy
+	if !te.Enabled {
+		return nil
+	}
+	slog.Info("token economy PAT plane enabled", "identity_url", te.IdentityURL, "commerce_url", te.CommerceURL)
+	return middleware.NewIdentityPATResolver(te)
 }
 
 // snapshot returns the current config snapshot under cfgMu.RLock. Background

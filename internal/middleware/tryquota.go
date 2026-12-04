@@ -192,8 +192,22 @@ func TryQuota(cfgSrc TryQuotaConfigSource, meter *tryquota.Store, estimate func(
                 return
             }
             token := identityToken(r)
+            // gateway#779: a PAT principal meters under its identity sub —
+            // the same ledger every website surface shares. Whitelist users
+            // skip the gate entirely (they hold unlimited quota).
+            var patIdent *PATIdentity
+            if p := PrincipalFromContext(r.Context()); p != nil && p.PAT != nil {
+                if p.PAT.Unlimited {
+                    slog.Debug("try-quota: whitelist user, gate skipped", "sub", p.PAT.Sub)
+                    next.ServeHTTP(w, r)
+                    return
+                }
+                patIdent = p.PAT
+            }
             var sub string
-            if token == "" {
+            if patIdent != nil {
+                sub = patIdent.Sub
+            } else if token == "" {
                 // #619: a RECOGNIZED static API key (the auth chain already
                 // validated it and stamped Principal.KeyConfig) is a machine
                 // caller — local daemons hold no identity JWT and with an
@@ -253,6 +267,27 @@ func TryQuota(cfgSrc TryQuotaConfigSource, meter *tryquota.Store, estimate func(
                 }
             }
             if used+est > budget {
+                // gateway#779: past the daily free budget a PAT user with a
+                // positive wallet balance is admitted as a PAID call — the
+                // wallet is charged at finalize on real usage (entry.TryQuotaPaid).
+                // Zero balance gets 402 (payment required), not 429.
+                if patIdent != nil {
+                    if patIdent.Balance > 0 {
+                        if entry := GetRequestLog(r.Context()); entry != nil {
+                            entry.TryQuotaSub = sub
+                            entry.TryQuotaEst = est
+                            entry.TryQuotaPaid = true
+                        }
+                        slog.Info("try-quota: free budget exhausted, admitting paid wallet call",
+                            "sub", sub, "used", used, "estimate", est, "budget", budget, "balance", patIdent.Balance)
+                        next.ServeHTTP(w, r)
+                        return
+                    }
+                    slog.Info("try-quota: free budget exhausted, wallet empty", "sub", sub, "used", used, "budget", budget)
+                    writeTryQuotaError(w, http.StatusPaymentRequired, "daily free quota exhausted, top up required",
+                        used, budget, est)
+                    return
+                }
                 slog.Info("try-quota: daily budget exceeded", "sub", sub, "used", used, "estimate", est, "budget", budget)
                 writeTryQuotaError(w, http.StatusTooManyRequests, "daily token quota exceeded",
                     used, budget, est)
