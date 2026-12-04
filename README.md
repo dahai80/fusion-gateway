@@ -1417,6 +1417,18 @@ Built-in cost tracking with per-model pricing:
 - JSON export via `Tracker.ExportJSON()`
 - **Budget blocking**: Per-key monthly spend limits (`budget_limit`) enforced before request execution
 
+### Distributed peer proxy (#772)
+
+Optional engine-to-engine activation-transfer proxy for pipeline-parallel (PP) clusters. `distributed.peers` allowlists engines; the gateway then mounts `POST /gw/distributed/{peer}/{rest}` and forwards to the peer engine's `/distributed/{rest}` (`pipeline_step` / `decode_step` b64 hidden-state transfer) — engines stay loopback-only (fusion-mlx#1492), the gateway is the only network-facing hop, and no per-node-pair ssh tunnel is needed.
+
+Contract:
+
+- **Fail-closed default** — empty `distributed.peers` registers no routes (byte-identical pre-#772 behavior).
+- **Surface pin** — only the peer's `/distributed/*` upstream paths are reachable; traversal segments and bare mounts are refused with 400.
+- **Auth layering** — gateway auth (client keys) is the front door; the peer credential is gateway-held via `api_key_ref` (an *env var name*, never inline) attached server-side. The caller's `Authorization` is never forwarded; an unresolvable credential fails closed with 503.
+- **Limits** — `distributed.max_body_bytes` (default 32 MiB, b64 tensors) enforces 413; `distributed.timeout` (default 120s) bounds the upstream step; unreachable peers get the structured retryable 503 envelope.
+- **Boot-only mounts** — ServeMux cannot unregister; a reload that changes `distributed.peers` reports `restart_required` (same contract as `service_routes`, #623).
+
 ### Spend-limit 429 semantics + pricing overrides (#765)
 
 Per-key and per-tenant budget denials (`budget.*` limits, `#159` team quotas) return **429** with a structured contract, not a bare 403: `{"error":{"type":"insufficient_quota","details":{"error_code":"spend_limit_reached"},...}}` plus an advisory `Retry-After`. Clients key retry/backoff policy off the status class and the error code; the fail-closed 503 for quota-store outages is unchanged.

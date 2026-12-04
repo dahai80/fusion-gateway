@@ -352,6 +352,9 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 	// v0.9.164 — the unit tests missed it because they ran without any
 	// OnReload handler registered).
 	oldServiceRoutes := s.cfg.Config.ServiceRoutes
+	// #772: same boot-only mount contract as service_routes — capture the
+	// old peer table before the reload fires the OnReload handlers.
+	oldDistributedPeers := s.cfg.Config.Distributed.Peers
 	snap, err := config.ReloadWithRecovery(s.cfgPath)
 	if err != nil {
 		slog.Error("admin config reload failed", "path", s.cfgPath, "error", err)
@@ -369,6 +372,16 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("service_routes changed on reload but the route table is boot-only; restart the gateway for the new routes to serve",
 			"changed_services", changed, "config_version", snap.Version)
 		resp["restart_required"] = []string{"service_routes"}
+	}
+	// #772: the /gw/distributed/ peer mounts are boot-only the same way.
+	if distributedPeersChanged(oldDistributedPeers, snap.Config.Distributed.Peers) {
+		slog.Warn("distributed.peers changed on reload but the route table is boot-only; restart the gateway for the new peers to serve",
+			"old_peer_count", len(oldDistributedPeers), "new_peer_count", len(snap.Config.Distributed.Peers), "config_version", snap.Version)
+		if rr, ok := resp["restart_required"].([]string); ok {
+			resp["restart_required"] = append(rr, "distributed.peers")
+		} else {
+			resp["restart_required"] = []string{"distributed.peers"}
+		}
 	}
 	// P3b (plan §15.4): structured lifecycle audit — every hot reload lands
 	// in fg_gateway_events, not just stdout. Optional interface: no-op when
