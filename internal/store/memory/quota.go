@@ -143,8 +143,14 @@ func (q *QuotaStore) Check(keyName string) (used, limit float64, exceeded bool, 
 
     k, err := q.keys.Get(keyName)
     if err != nil {
+        // #779: a config-stamped key (e.g. site-bff) that was never used has
+        // no KeyStore entry — that is a normal first-use state, not a store
+        // outage. Usage is still tracked by Deduct (keyed by name regardless),
+        // so report the recorded usage with no limit and let the budget gate
+        // pass; returning the error here made BudgetBlock fail-closed and
+        // 503'd every request for a freshly budgeted key.
         used = q.usage[keyName]
-        return used, 0, false, err
+        return used, 0, false, nil
     }
 
     limit = k.BudgetLimit

@@ -670,14 +670,25 @@ func TestChannelStore_LoadFromConfig(t *testing.T) {
     }
 }
 
+// #779: a key with no KeyStore entry (config-stamped key, first use) is a
+// normal state — Check must report recorded usage with no error, not fail
+// the budget gate's fail-closed path.
 func TestQuotaStore_CheckNoKey(t *testing.T) {
     ks := NewKeyStore()
     qs := NewQuotaStore(ks)
-    used, limit, _, err := qs.Check("nonexistent")
-    if err == nil {
-        t.Fatal("expected error for missing key")
+    used, limit, exceeded, err := qs.Check("nonexistent")
+    if err != nil {
+        t.Fatalf("missing key must not error (budget gate would 503 first use): %v", err)
     }
-    t.Logf("used=%f limit=%f err=%v", used, limit, err)
+    if exceeded {
+        t.Fatal("missing key must not be exceeded")
+    }
+    if limit != 0 {
+        t.Fatalf("missing key has no limit, got %f", limit)
+    }
+    if used != 0 {
+        t.Fatalf("fresh key has no usage, got %f", used)
+    }
 }
 
 func TestQuotaStore_GetSetUsage(t *testing.T) {
