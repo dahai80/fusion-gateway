@@ -385,6 +385,10 @@ func (s *Server) registerShellRoutes(mux *http.ServeMux) {
 	// config answers 404 link_disabled from the handler itself.
 	mux.HandleFunc("POST /api/v1/link/ticket", s.handleLinkTicketIssue)
 	mux.HandleFunc("GET /api/v1/shell/me", s.withShellSession(s.handleShellMe))
+	// #780: per-user daily shell usage readback — the site /my hub renders
+	// the caller's own ledger line. Own-data only: the claims decide the
+	// ledger key, there is no parameter to read another user's usage.
+	mux.HandleFunc("GET /api/v1/shell/usage", s.withShellSession(s.handleShellUsage))
 	mux.HandleFunc("GET /api/v1/shell/manifests", s.withShellSession(s.handleShellManifestList))
 	// #267: session-gated chat completions for the shell Home delegation
 	// entry — same LLM router as /v1/chat/completions, but the credential
@@ -914,6 +918,31 @@ func (s *Server) handleShellMe(w http.ResponseWriter, r *http.Request) {
 		// must_change_password even for a token minted before the change.
 		resp["display_name"] = a.DisplayName
 		resp["must_change_password"] = a.MustChangePassword
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// handleShellUsage (#780): GET /api/v1/shell/usage — the calling shell
+// user's own daily token spend from the #779 in-memory ledger, plus the
+// configured daily cap. The ledger counts the admission-time input estimate
+// plus the completion tokens charged post-response. In-memory only: it
+// resets on restart and at UTC midnight, same as the cap it enforces.
+func (s *Server) handleShellUsage(w http.ResponseWriter, r *http.Request) {
+	claims := shellClaimsFrom(r.Context())
+	tenant := claims.TenantID
+	if tenant == "" {
+		tenant = "local"
+	}
+	used, day := s.dailyTokens().usedFor(claims.Sub + "@" + tenant)
+	cfg := config.GetSnapshot().Config.Shell.RateLimit
+	resp := map[string]any{
+		"user_id":            claims.Sub,
+		"tenant_id":          tenant,
+		"day":                day,
+		"tokens_used":        used,
+		"daily_cap":          cfg.DailyTokens,
+		"rate_limit_enabled": cfg.Enabled,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
