@@ -171,6 +171,36 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
     sort.Slice(aliases, func(i, j int) bool { return aliases[i].ID < aliases[j].ID })
     models = append(models, aliases...)
 
+    // #787: Claude Code resolves model ids against this listing; its
+    // 1M-context beta path sends "<model>[1m]" and rejects the id with
+    // [claude-code:unrecognized_model] when the listing lacks that spelling.
+    // Advertise a "[1m]" variant per listed model, but only for Anthropic
+    // clients (anthropic-version header) so OpenAI-format consumers (shell
+    // picker, dashboards) keep the uncluttered list. Chat-plane resolution
+    // strips the suffix (config.ResolveModel), so listed ⇒ callable holds.
+    // Placed before the #597 per-key filter: restricted keys drop variants
+    // whose base id is not in their allowlist, master/unrestricted keys see
+    // them all.
+    if r.Header.Get("anthropic-version") != "" {
+        variants := make([]adapter.ModelInfo, 0, len(models))
+        for _, m := range models {
+            if m.OwnedBy == "alias" {
+                continue
+            }
+            if _, ok := byID[m.ID+"[1m]"]; ok {
+                continue
+            }
+            variants = append(variants, adapter.ModelInfo{
+                ID:      m.ID + "[1m]",
+                Object:  "model",
+                OwnedBy: m.OwnedBy,
+                Loaded:  m.Loaded,
+            })
+        }
+        models = append(models, variants...)
+        slog.Debug("models endpoint: advertised [1m] context variants for anthropic client", "added", len(variants))
+    }
+
     // #597: per-key catalog filtering. A restricted key (allowed_models set)
     // must not see models it can never call — the list is an information
     // surface (model inventory, embedded model names) and keys baked into

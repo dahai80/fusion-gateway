@@ -79,6 +79,17 @@ func ResolveModel(raw string, backends map[string]BackendConfig, models ModelsCo
     cur := strings.TrimSpace(raw)
     res := ResolvedModel{Requested: cur, Bare: cur}
 
+    // #787: Claude Code's 1M-context beta path appends a "[1m]" suffix to the
+    // model id it sends (model "glm-5" arrives as "glm-5[1m]"). Strip the
+    // suffix up front so every consumer of ResolveModel (chat, messages,
+    // embeddings, rerank) routes the base id; Requested keeps the raw form
+    // so the request log's ModelMapped field shows what the client sent.
+    if base, ok := strings.CutSuffix(cur, "[1m]"); ok && strings.TrimSpace(base) != "" {
+        res.AliasHops = append(res.AliasHops, cur+"→"+base)
+        cur = base
+        res.Bare = cur
+    }
+
     for hop := 0; hop < maxAliasHops; hop++ {
         target, ok := models.Aliases[cur]
         if !ok || strings.TrimSpace(target) == "" || target == cur {
