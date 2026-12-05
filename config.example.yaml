@@ -608,6 +608,17 @@ web_shell:
     # fusion-site → workbench with no second login.
     # identity_url: ""                   # empty = auth_portal.identity_url = http://127.0.0.1:11470
     # sso_modules: ["*"]                 # module ids an SSO session may open; empty = all
+    # Shell chat usage gate (#586/#779): per shell user + tenant caps. The
+    # daily ledger meters input at admission and output after the response;
+    # max_output_tokens additionally bounds the per-response output budget —
+    # a request without max_tokens defaults to the cap, one above it is
+    # clamped down (0 = off). Requires a positive rpm when enabled.
+    # rate_limit:
+    #     enabled: true
+    #     rpm: 60
+    #     tpm: 40000                       # estimated input tokens/min, 0 = off
+    #     daily_tokens: 100000             # tokens per UTC day, 0 = off
+    #     max_output_tokens: 8192          # per-response output cap, 0 = off
     #     users:
     #         - username: admin
     #           password_bcrypt: "$2a$..."

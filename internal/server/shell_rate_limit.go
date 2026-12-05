@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 )
 
@@ -135,4 +137,36 @@ func (s *Server) enforceShellRateLimit(w http.ResponseWriter, r *http.Request, s
 		}
 	}
 	return true
+}
+
+// clampShellMaxTokens (#779 phase 1) bounds the per-response output budget
+// for shell-session chat requests. A request without max_tokens defaults to
+// web_shell.rate_limit.max_output_tokens; one above the cap is clamped down.
+// The #586 daily ledger meters input at admission and output after the
+// response (#780) — but output accounting cannot bound an unbounded
+// completion in flight, so the clamp closes the remaining hole at the
+// request. Cap 0 = off; non-shell requests keep the #528 semantics (no
+// max_tokens means no clamp).
+func (s *Server) clampShellMaxTokens(ctx context.Context, req *adapter.ChatRequest) {
+	claims := shellClaimsFrom(ctx)
+	if claims.Sub == "" {
+		return
+	}
+	snap := s.cfg
+	if snap == nil || !snap.Config.Shell.RateLimit.Enabled {
+		return
+	}
+	shellCap := snap.Config.Shell.RateLimit.MaxOutputTokens
+	if shellCap <= 0 {
+		return
+	}
+	if req.MaxTokens == nil {
+		req.MaxTokens = &shellCap
+		slog.Info("shell chat max_tokens defaulted to configured cap", "user", claims.Sub, "cap", shellCap)
+		return
+	}
+	if *req.MaxTokens > shellCap {
+		slog.Info("clamping shell chat max_tokens to configured cap", "user", claims.Sub, "requested", *req.MaxTokens, "cap", shellCap)
+		*req.MaxTokens = shellCap
+	}
 }

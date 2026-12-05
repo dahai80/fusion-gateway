@@ -2,11 +2,13 @@ package server
 
 import (
     "context"
+    "log/slog"
     "net/http"
     "net/http/httptest"
     "strings"
     "testing"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/modelpolicy"
     "github.com/fusion-gateway/fusion-gateway/internal/shell"
@@ -162,5 +164,37 @@ func TestShellRateLimit_DailyTokensCountOutput(t *testing.T) {
     rl2.rollDay("2099-01-02")
     if !rl2.allow(key, 10, 1) {
         t.Fatal("recorded spend must reset with the day window")
+    }
+}
+
+func TestShellChat_ShellMaxTokensClamped(t *testing.T) {
+    slog.Info("test TestShellChat_ShellMaxTokensClamped")
+    s := rateLimitTestServer(t, config.ShellRateLimitConfig{Enabled: true, RPM: 100, MaxOutputTokens: 512})
+    shellCtx := withShellClaims(context.Background(), shell.SessionClaims{Sub: "user-clamp", TenantID: "local"})
+
+    nilReq := &adapter.ChatRequest{Model: "local-small", Messages: []adapter.ChatMessage{{Role: "user", Content: "hi"}}}
+    s.clampShellMaxTokens(shellCtx, nilReq)
+    if nilReq.MaxTokens == nil || *nilReq.MaxTokens != 512 {
+        t.Fatalf("shell request without max_tokens must default to the cap 512, got %v", nilReq.MaxTokens)
+    }
+
+    over := &adapter.ChatRequest{Model: "local-small", Messages: []adapter.ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: intPtr(99999)}
+    s.clampShellMaxTokens(shellCtx, over)
+    if over.MaxTokens == nil || *over.MaxTokens != 512 {
+        t.Fatalf("shell max_tokens over the cap must clamp to 512, got %v", over.MaxTokens)
+    }
+
+    under := &adapter.ChatRequest{Model: "local-small", Messages: []adapter.ChatMessage{{Role: "user", Content: "hi"}}, MaxTokens: intPtr(64)}
+    s.clampShellMaxTokens(shellCtx, under)
+    if under.MaxTokens == nil || *under.MaxTokens != 64 {
+        t.Fatalf("shell max_tokens under the cap must stay untouched, got %v", under.MaxTokens)
+    }
+
+    // A non-shell request (no shell claims) must keep the #528 semantics: no
+    // max_tokens means no clamp, the shell default does not leak into /v1.
+    noClaims := &adapter.ChatRequest{Model: "local-small", Messages: []adapter.ChatMessage{{Role: "user", Content: "hi"}}}
+    s.clampShellMaxTokens(context.Background(), noClaims)
+    if noClaims.MaxTokens != nil {
+        t.Fatalf("non-shell request must not receive a shell max_tokens default, got %d", *noClaims.MaxTokens)
     }
 }
