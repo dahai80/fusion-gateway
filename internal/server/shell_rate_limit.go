@@ -74,6 +74,15 @@ func (d *shellDailyTokens) record(key string, tokens int) {
 	d.used[key] += tokens
 }
 
+// usedFor returns the caller's recorded token spend and the UTC day window
+// it belongs to (0 before the first request of the day). Read side of the
+// ledger for the /api/v1/shell/usage own-data endpoint (#780).
+func (d *shellDailyTokens) usedFor(key string) (int, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.used[key], d.day
+}
+
 // rollDay force-advances the window (test hook; production resets are driven
 // by the real clock inside allow).
 func (d *shellDailyTokens) rollDay(day string) {
