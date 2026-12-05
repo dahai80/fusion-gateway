@@ -196,6 +196,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         if !s.enforceShellRateLimit(w, r, s.cfg, inputTokens) {
             return
         }
+        // #779 phase 1: bound the per-response output for shell users — the
+        // daily ledger meters output post-response (#780) but cannot bound a
+        // completion already in flight, and max_tokens clamping via #528 only
+        // applies when the client supplied a value.
+        s.clampShellMaxTokens(ctx, &req)
     }
 
     budget := s.tokEngine.EstimateBudget(inputTokens, req.MaxTokens, req.Model, req.Tools != nil, req.Stream)

@@ -1614,6 +1614,12 @@ type ShellRateLimitConfig struct {
 	// DailyTokens caps total input tokens per shell user per UTC day
 	// (in-memory, resets on restart and at UTC midnight). 0 = off.
 	DailyTokens int `mapstructure:"daily_tokens"`
+	// MaxOutputTokens caps the per-response output budget for shell chat
+	// requests (#779): a request without max_tokens defaults to the cap and
+	// one above it is clamped down, so a shell user cannot ride the daily
+	// ledger with an unbounded completion. 0 = off (not recommended while
+	// the gate is enabled).
+	MaxOutputTokens int `mapstructure:"max_output_tokens"`
 }
 
 type ShellSessionConfig struct {
@@ -3109,7 +3115,7 @@ func validate(cfg *Config) error {
 		if cfg.Shell.RateLimit.Enabled && cfg.Shell.RateLimit.RPM <= 0 {
 			return fmt.Errorf("web_shell.rate_limit.enabled is true but web_shell.rate_limit.rpm is %d; set a positive rpm (the gate fails closed rather than defaulting to unlimited)", cfg.Shell.RateLimit.RPM)
 		}
-		if cfg.Shell.RateLimit.RPM < 0 || cfg.Shell.RateLimit.TPM < 0 || cfg.Shell.RateLimit.DailyTokens < 0 {
+		if cfg.Shell.RateLimit.RPM < 0 || cfg.Shell.RateLimit.TPM < 0 || cfg.Shell.RateLimit.DailyTokens < 0 || cfg.Shell.RateLimit.MaxOutputTokens < 0 {
 			return fmt.Errorf("web_shell.rate_limit values must be non-negative (0 disables a dimension)")
 		}
 		// #592: an enabled captcha gate with no challenge lifetime fails
