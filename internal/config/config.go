@@ -1362,6 +1362,10 @@ type TokenEconomyConfig struct {
 	// leg (POST /api/wallet/consume, X-Fusion-Tenant header) — charged only
 	// when a non-whitelisted user is past the daily free budget.
 	CommerceURL string `mapstructure:"commerce_url"`
+	// IntrospectTimeoutSecs bounds a single PAT introspect HTTP call
+	// (default 3). Cross-region identity replicas behind a WAN tunnel need
+	// more headroom than a same-host identity.
+	IntrospectTimeoutSecs int `mapstructure:"introspect_timeout_secs"`
 }
 
 type AuthPortalConfig struct {
