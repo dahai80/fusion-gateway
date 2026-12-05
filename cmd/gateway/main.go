@@ -623,6 +623,15 @@ func run(configPath string) error {
 				"batch_size", snap.Config.Ops.BatchSize)
 		}
 	}
+	// fusion-site#215: in-site feedback ingest shares the fusion_ops DSN
+	// (ops.dsn_env). Independent of ops.enabled — feedback is a user-facing
+	// write path, not analytics; without a DSN the endpoint answers 503.
+	if fbDsn := os.Getenv(snap.Config.Ops.DsnEnv); fbDsn != "" {
+		fbStore := server.NewFeedbackStore(fbDsn)
+		srv.SetFeedbackStore(fbStore)
+		slog.Info("feedback ingest enabled", "dsn_env", snap.Config.Ops.DsnEnv)
+		defer fbStore.Close()
+	}
 
 	// EI10: track long-lived background workers so Server.Shutdown can Stop
 	// (cancel + join) each before returning — prior safeGo-with-defer-cancel
