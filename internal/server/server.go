@@ -545,6 +545,10 @@ func (s *Server) consumeWallet(ident *middleware.PATIdentity, entry *store.Reque
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Fusion-Tenant", tenant)
+	// #779 phase 4: commerce wallets are keyed (tenant_id, user_sub) — without
+	// this header the charge lands on the shared tenant pool instead of the
+	// individual user's wallet.
+	req.Header.Set("X-Fusion-User", ident.Sub)
 	safego.Go("token_economy_wallet_consume", func() {
 		resp, err := client.Do(req)
 		if err != nil {

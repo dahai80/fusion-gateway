@@ -213,6 +213,19 @@ See `config.example.yaml` for full reference. Key settings:
 | `try_quota.alert_webhook` | "" | URL receiving the `budget.soft_limit` alert JSON (`{"event","sub","window","used","budget","soft_limit_percent","timestamp"}`). Empty = log-only alerting. Delivery is async, best-effort, 5s timeout, no retry — alerting never gates or delays a request |
 
 Soft-limit crossings also emit a `budget_soft_limit` event into the structured event stream (`fg_gateway_events`), surfaced on the Governance & Spend dashboard page.
+
+### Personal access tokens (`token_economy.*`, gateway#779)
+
+A user PAT (`fmk_...`, single-active per user, minted by fusion-identity via the site's /my/token page) authenticates on `/v1/*` and meters under the user's identity `sub` in the same per-sub ledger every website surface shares. Quota resolution order: whitelist (`quota_unlimited`) > daily free (`try_quota`) > wallet balance (fusion-commerce, `402` at zero). A paid call's real usage is charged to the user's wallet post-response (best-effort; `X-Fusion-Tenant` + `X-Fusion-User` headers).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `token_economy.enabled` | false | Gates the whole PAT plane (fail-closed: no `fmk_` key resolves when off) |
+| `token_economy.identity_url` | `http://127.0.0.1:11470` | fusion-identity base URL for PAT introspection (`POST /api/v1/personal-tokens/introspect`) |
+| `token_economy.service_token` | "" | Bearer credential the gateway presents to the introspect endpoint (identity service-token plane) |
+| `token_economy.cache_ttl_secs` | 300 | Introspection answer cache TTL (hits AND misses; max 3600) |
+| `token_economy.commerce_url` | "" | fusion-commerce base URL for the wallet-consume leg (`POST /api/wallet/consume`) — charged only when a non-whitelisted user is past the daily free budget |
+| `token_economy.introspect_timeout_secs` | 3 | Per-call introspect timeout; raise for cross-region identity replicas behind a WAN tunnel |
 | `server.max_output_tokens` | 0 | #528: cap client-supplied `max_tokens` at this ceiling before proxying (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`); oversized values are clamped and logged so behavior stays consistent regardless of backend. 0 = disabled (no behavior change) |
 
 **Try-quota admin endpoints (#514)**: `GET /admin/api/try-quota/usage` lists per-sub usage rows (day rollup, budget, override, recent calls); `POST /admin/api/try-quota/budget` with `{"sub": "...", "daily_budget": N}` pins a per-user budget override (`N <= 0` clears it). Both are admin-role gated. Over-budget requests get `429` with `{"detail": "daily token quota exceeded", "quota": {"used", "budget", "estimate"}}`. The gate scopes to product LLM paths only (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/messages`, `/v1/rerank`, `/v1/images/*`, `/v1/audio/*`) — admin surfaces and discovery routes like `/v1/models` are never gated. #524: the identity token is verified per `try_quota.jwt_algorithm` — `rs256` (default when `jwt_secret` is empty; deployed fusion-identity) verifies the RS256 signature against the identity JWKS with cached-key refresh, `hs256` keeps the shared-secret path for test/local profiles; a token signed with the non-configured algorithm is always rejected.
