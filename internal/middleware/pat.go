@@ -79,10 +79,16 @@ func NewIdentityPATResolver(cfg config.TokenEconomyConfig) *IdentityPATResolver 
     if url == "" {
         url = "http://127.0.0.1:11470"
     }
+    // Introspect timeout: 3s default; deployments whose identity sits behind
+    // a WAN tunnel (cross-region replica) raise it via introspect_timeout_secs.
+    timeout := 3 * time.Second
+    if cfg.IntrospectTimeoutSecs > 0 {
+        timeout = time.Duration(cfg.IntrospectTimeoutSecs) * time.Second
+    }
     return &IdentityPATResolver{
         url:    url,
         token:  cfg.ServiceToken,
-        client: &http.Client{Timeout: 3 * time.Second, Transport: httpx.TransportForBackend(config.BackendConfig{Type: "openai-compatible", BaseURL: url})},
+        client: &http.Client{Timeout: timeout, Transport: httpx.TransportForBackend(config.BackendConfig{Type: "openai-compatible", BaseURL: url})},
         ttl:    ttl,
         cache:  map[string]patCacheEntry{},
     }
