@@ -1003,3 +1003,29 @@ try_quota:
   state_path: ""
   # Pre-check estimate when the tokenizer cannot read the request body.
   estimate_fallback: 1024
+
+# Personal-access-token plane (gateway#779 phases 2-4). A user PAT (fmk_...,
+# minted by fusion-identity on the site's /my/token page) authenticates on
+# /v1/* and meters under the user's identity sub in the same per-sub ledger
+# every website surface shares. Quota resolution order: whitelist
+# (quota_unlimited) > daily free (try_quota) > wallet balance (fusion-
+# commerce; 402 at zero).
+token_economy:
+  enabled: false
+  # fusion-identity base URL for PAT introspection
+  # (POST /api/v1/personal-tokens/introspect).
+  identity_url: "http://127.0.0.1:11470"
+  # Bearer credential the gateway presents to the introspect endpoint
+  # (fusion-identity service-token plane).
+  service_token: ""
+  # Introspection answers (hits AND misses) are cached this many seconds
+  # (default 300, max 3600) — the hot path must not do a per-request
+  # identity round-trip.
+  cache_ttl_secs: 300
+  # fusion-commerce base URL for the wallet-consume leg
+  # (POST /api/wallet/consume, X-Fusion-Tenant + X-Fusion-User headers) —
+  # charged only when a non-whitelisted user is past the daily free budget.
+  commerce_url: "http://127.0.0.1:11512"
+  # Per-call introspect timeout in seconds (default 3). Raise when identity
+  # sits behind a WAN tunnel (cross-region replica).
+  introspect_timeout_secs: 3
