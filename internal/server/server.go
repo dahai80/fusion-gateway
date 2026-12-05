@@ -200,6 +200,10 @@ type Server struct {
 	// withMiddleware skips emission entirely when nil — the default request
 	// path is byte-identical to before.
 	opsEmitter ops.Sink
+	// feedbackStore is the fusion_ops.feedback ingest (fusion-site#215),
+	// wired by main.go when the ops DSN is present; nil keeps the endpoint
+	// answering 503.
+	feedbackStore *FeedbackStore
 	// adminHandler is the admin API handler, retained so main.go can wire the
 	// insights (PG read) service into it after New (P3).
 	adminHandler *admin.Handler
@@ -1156,6 +1160,8 @@ func (s *Server) Start() error {
 
 	mux := http.NewServeMux()
 	s.mux = mux // #173: batch worker loops requests back through this mux
+	// fusion-site#215: in-site feedback ingest (loopback-only, Bearer-gated).
+	mux.HandleFunc("/api/feedback", s.handleFeedback)
 
 	mux.HandleFunc("/v1/chat/completions", s.withMiddleware(s.handleChatCompletions))
 	// #203: dedicated K-12 BNUP streaming endpoint — forces bnup model +
@@ -1705,6 +1711,13 @@ func (s *Server) SetPersistSink(sink persist.Sink) {
 // emission-free.
 func (s *Server) SetOpsEmitter(e ops.Sink) {
 	s.opsEmitter = e
+}
+
+// SetFeedbackStore wires the fusion_ops.feedback ingest (fusion-site#215).
+// Called by main.go when the ops DSN is present; nil (default) keeps the
+// endpoint returning 503 instead of silently dropping rows.
+func (s *Server) SetFeedbackStore(f *FeedbackStore) {
+	s.feedbackStore = f
 }
 
 // SetCorrelationStore wires the flywheel correlation store (#755). Called by
