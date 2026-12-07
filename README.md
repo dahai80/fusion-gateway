@@ -8,13 +8,45 @@ title: { zh: "Fusion-Gateway", en: "Fusion-Gateway" }
 audience: engineer
 status: draft
 version: 0.9.20
-updated: 2026-11-07
+updated: 2026-12-07
 owner: "@dahai"
 source_of_truth:
   - README.md
 ---
 
-# Fusion-Gateway
+<div align="center">
+
+# fusion-gateway
+
+**High-performance Go API gateway for local & hybrid AI clusters — KV-prefix affinity routing, dual-layer auth, and mDNS auto-discovery across MLX, CUDA, and cloud.**
+
+*Part of the [Fusion](https://github.com/dahai80) local-first AI stack · Default port `:11432`*
+
+<p>
+  <a href="https://github.com/dahai80/fusion-gateway">
+    <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go">
+  </a>
+  <a href="https://github.com/dahai80/fusion-gateway">
+    <img src="https://img.shields.io/badge/Routing-KV--Prefix_Affinity-2ea44f?style=flat-square" alt="KV Prefix Affinity">
+  </a>
+  <a href="https://github.com/dahai80/fusion-gateway">
+    <img src="https://img.shields.io/badge/Discovery-mDNS_MLX_%2B_CUDA-0071e3?style=flat-square" alt="mDNS">
+  </a>
+  <a href="https://bench.dpdns.org">
+    <img src="https://img.shields.io/badge/Benchmarks-bench.dpdns.org-111827?style=flat-square" alt="Benchmarks">
+  </a>
+</p>
+
+<p>
+  <a href="https://github.com/dahai80/fusion-mlx">fusion-mlx</a> ·
+  <b>fusion-gateway</b> ·
+  <a href="https://github.com/dahai80/fusion-harness">fusion-harness</a> ·
+  <a href="https://github.com/dahai80/fusion-trainer">fusion-trainer</a> ·
+  <a href="https://github.com/dahai80/fusion-bench">fusion-bench</a> ·
+  <a href="https://github.com/dahai80/fusion-code">fusion-code</a>
+</p>
+
+</div>
 
 **English | [中文](README_CN.md)**
 
