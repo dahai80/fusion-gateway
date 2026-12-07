@@ -3146,3 +3146,16 @@ To make this diagnosable, the 503 body from every LocalBackend-without-provider 
 | fusion-desk | Desktop automation platform |
 | fusion-studio | macOS native SwiftUI client |
 | fusion-model-hub | Model repository and management |
+
+---
+
+### 🔗 The Fusion Flagship Stack
+
+| Layer | Repository | Role |
+| :--- | :--- | :--- |
+| **Inference Core** | [fusion-mlx](https://github.com/dahai80/fusion-mlx) | Apple Silicon UMA-native MLX inference & 9-modality server (`:11434`) |
+| **Routing & Auth** | [fusion-gateway](https://github.com/dahai80/fusion-gateway) | Go API gateway with KV-prefix affinity & mDNS hybrid routing (`:11432`) |
+| **Agent Runtime** | [fusion-harness](https://github.com/dahai80/fusion-harness) | Zero-dependency Python stdlib agent kernel with taint provenance |
+| **Fine-Tuning** | [fusion-trainer](https://github.com/dahai80/fusion-trainer) | Local LoRA / DPO / GRPO orchestrator with UMA memory-lease isolation |
+| **Benchmarks** | [fusion-bench](https://github.com/dahai80/fusion-bench) | Reproducible M1–M5 performance & PPL suite ([bench.dpdns.org](https://bench.dpdns.org)) |
+| **Coding Agent** | [fusion-code](https://github.com/dahai80/fusion-code) | Local-first macOS/LAN coding agent CLI with harness security parity |
