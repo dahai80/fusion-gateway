@@ -115,7 +115,7 @@ func Test602_SuccessResetsFailCounter(t *testing.T) {
     defer ok.Close()
     u, _ := url.Parse(ok.URL)
     p := portal602(t, u)
-    p.identityBreakerFails.Store(identityBreakerThreshold - 1)
+    p.identityBreakerFails.Store(int64(identityBreakerThreshold - 1))
     req := httptest.NewRequest(http.MethodPost, "/auth/api/identity/api/v1/auth/login", strings.NewReader(`{}`))
     w := httptest.NewRecorder()
     if code := p.forwardIdentity(w, req, "/api/v1/auth/login", []byte(`{}`)); code != http.StatusOK {
