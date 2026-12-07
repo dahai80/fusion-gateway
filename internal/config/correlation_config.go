@@ -20,6 +20,12 @@ type CorrelationConfig struct {
     // MaxMemoryRecords bounds the in-memory fallback store used when no PG
     // DSN is configured. Default 10000.
     MaxMemoryRecords int `mapstructure:"max_memory_records"`
+    // TrustedTaskKeys (#790) lists API key names allowed to pass task-context
+    // headers (X-Fusion-Work-Item / X-Fusion-Attempt-Id / X-Fusion-Arm /
+    // X-Fusion-Idempotency-Key). The master key is always trusted. Task
+    // context from any other credential is ignored — tenant identity comes
+    // from authentication, never from bare request headers (plan §2).
+    TrustedTaskKeys []string `mapstructure:"trusted_task_keys"`
 }
 
 // defaultCorrelationConfig seeds the values a minimal config.yaml omits.

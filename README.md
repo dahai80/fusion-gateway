@@ -230,6 +230,17 @@ A user PAT (`fmk_...`, single-active per user, minted by fusion-identity via the
 
 **Try-quota admin endpoints (#514)**: `GET /admin/api/try-quota/usage` lists per-sub usage rows (day rollup, budget, override, recent calls); `POST /admin/api/try-quota/budget` with `{"sub": "...", "daily_budget": N}` pins a per-user budget override (`N <= 0` clears it). Both are admin-role gated. Over-budget requests get `429` with `{"detail": "daily token quota exceeded", "quota": {"used", "budget", "estimate"}}`. The gate scopes to product LLM paths only (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/messages`, `/v1/rerank`, `/v1/images/*`, `/v1/audio/*`) — admin surfaces and discovery routes like `/v1/models` are never gated. #524: the identity token is verified per `try_quota.jwt_algorithm` — `rs256` (default when `jwt_secret` is empty; deployed fusion-identity) verifies the RS256 signature against the identity JWKS with cached-key refresh, `hs256` keeps the shared-secret path for test/local profiles; a token signed with the non-configured algorithm is always rejected.
 
+### Task accounting (`correlation.trusted_task_keys`, gateway#790)
+
+Trusted upstream callers may attribute LLM calls to business work items via task-context headers: `X-Fusion-Work-Item`, `X-Fusion-Attempt-Id`, `X-Fusion-Arm`, `X-Fusion-Idempotency-Key`. Accepted only from the master key or key names listed in `correlation.trusted_task_keys` — tenant identity always comes from authentication, never from bare request headers. Requests without task context land in the `unattributed` bucket (countable via `/v1/cost` summary fields `task_unattributed_requests` / `task_attributed_requests` and the correlation aggregate's `attributed_count` / `unattributed_count`); task identity is never guessed via prompt hash or text similarity.
+
+Idempotency: the same `X-Fusion-Idempotency-Key` with the same usage signature is accounted ONCE (the replay returns 0 billed cost so quota is not double-deducted); the same key with different usage is quarantined (`task_quarantined`) with a WARN alert — never silently merged. The dedup window is bounded at 100k recent keys; at the cap the ledger warns and accounts without dedup (a disclosed-coverage state, not a silent one).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `correlation.trusted_task_keys` | [] | API key names allowed to pass task-context headers (master key always trusted) |
+
+
 ### Config file protection (防错 + 纠错)
 
 Production incident (2026-10-27): an external textual edit duplicated a YAML
