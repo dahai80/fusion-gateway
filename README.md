@@ -241,6 +241,17 @@ Idempotency: the same `X-Fusion-Idempotency-Key` with the same usage signature i
 | `correlation.trusted_task_keys` | [] | API key names allowed to pass task-context headers (master key always trusted) |
 
 
+### Identity proxy bounds (env-tunable, gateway#794)
+
+The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.
+
+| Env var | Default | Meaning |
+|---------|---------|---------|
+| `FUSION_IDENTITY_PROXY_TIMEOUT` | `15s` | Per-attempt identity proxy timeout (transport `Client.Timeout` + retry loop) |
+| `FUSION_IDENTITY_BREAKER_THRESHOLD` | `3` | Consecutive timeout-class failures before the breaker opens |
+| `FUSION_IDENTITY_BREAKER_COOLDOWN` | `30s` | Breaker cooldown once opened |
+
+
 ### Config file protection (防错 + 纠错)
 
 Production incident (2026-10-27): an external textual edit duplicated a YAML

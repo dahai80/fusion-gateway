@@ -32,6 +32,7 @@ import (
     "net/http"
     "net/url"
     "os"
+    "strconv"
     "strings"
     "sync"
     "sync/atomic"
@@ -49,13 +50,58 @@ const (
     authPortalMaxBody     = 64 * 1024
     authPortalCodeBytes   = 32
 
-    // #602: bounds for the identity hop. identityProxyTimeout keeps the
-    // round-trip under the 15s Client.Timeout; identityBreakerThreshold
-    // consecutive timeouts open the breaker for identityBreakerCooldown.
-    identityProxyTimeout      = 15 * time.Second
-    identityBreakerThreshold  = 3
-    identityBreakerCooldown   = 30 * time.Second
+    authPortalDefaultProxyTimeout     = 15 * time.Second
+    authPortalDefaultBreakerThreshold = 3
+    authPortalDefaultBreakerCooldown  = 30 * time.Second
 )
+
+// #602 bounds for the identity hop, resolved once at startup (#794):
+// identityProxyTimeout keeps the round-trip under the Client.Timeout;
+// identityBreakerThreshold consecutive timeouts open the breaker for
+// identityBreakerCooldown. Defaults keep every existing deployment
+// unchanged; deployments whose identity sits behind a WAN tunnel
+// (cross-region PG replica, cold start, migrations) raise them via env —
+// same escape-hatch style as the introspect timeout (#784):
+//
+//	FUSION_IDENTITY_PROXY_TIMEOUT      (Go duration, default 15s)
+//	FUSION_IDENTITY_BREAKER_THRESHOLD  (int, default 3)
+//	FUSION_IDENTITY_BREAKER_COOLDOWN   (Go duration, default 30s)
+var (
+    identityProxyTimeout     = envDuration("FUSION_IDENTITY_PROXY_TIMEOUT", authPortalDefaultProxyTimeout)
+    identityBreakerThreshold = envInt("FUSION_IDENTITY_BREAKER_THRESHOLD", authPortalDefaultBreakerThreshold)
+    identityBreakerCooldown  = envDuration("FUSION_IDENTITY_BREAKER_COOLDOWN", authPortalDefaultBreakerCooldown)
+)
+
+// envDuration reads a Go-duration env var; empty/unset or invalid values
+// fall back to the default with a warning so a typo never bricks the portal.
+func envDuration(name string, def time.Duration) time.Duration {
+    v := strings.TrimSpace(os.Getenv(name))
+    if v == "" {
+        return def
+    }
+    d, err := time.ParseDuration(v)
+    if err != nil || d <= 0 {
+        slog.Warn("invalid duration env, using default",
+            "env", name, "value", v, "default", def.String())
+        return def
+    }
+    return d
+}
+
+// envInt reads a positive-int env var with the same warn-and-fallback rule.
+func envInt(name string, def int) int {
+    v := strings.TrimSpace(os.Getenv(name))
+    if v == "" {
+        return def
+    }
+    n, err := strconv.Atoi(v)
+    if err != nil || n <= 0 {
+        slog.Warn("invalid int env, using default",
+            "env", name, "value", v, "default", def)
+        return def
+    }
+    return n
+}
 
 // newIdentityHTTPClient builds the dedicated client for the identity hop
 // (#602). The portal previously used &http.Client{Timeout: 15s} with a nil
@@ -540,7 +586,7 @@ func (p *authPortal) forwardIdentity(w http.ResponseWriter, r *http.Request, ups
                 status = http.StatusGatewayTimeout
                 code = "upstream_timeout"
                 fails := p.identityBreakerFails.Add(1)
-                if fails >= identityBreakerThreshold {
+                if fails >= int64(identityBreakerThreshold) {
                     p.identityBreakerOpenUntil.Store(time.Now().Add(identityBreakerCooldown).UnixNano())
                     p.identityBreakerFails.Store(0)
                     slog.Warn("auth portal identity breaker opened", "consecutive_timeouts", fails, "cooldown", identityBreakerCooldown.String())
