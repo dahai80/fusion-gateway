@@ -50,6 +50,15 @@ type Record struct {
     // TraceID carries the business trace id (X-Fusion-Trace) when present —
     // joins correlation rows with the existing trace query plane.
     TraceID string `json:"trace_id,omitempty"`
+
+    // Task context (#790): optional work-item attribution accepted only from
+    // trusted upstream callers (master key or correlation.trusted_task_keys).
+    // Empty WorkItemID = the request lands in the unattributed bucket — never
+    // guessed via prompt hash or text similarity (plan §2).
+    WorkItemID     string `json:"work_item_id,omitempty"`
+    AttemptID      string `json:"attempt_id,omitempty"`
+    Arm            string `json:"arm,omitempty"`
+    IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // AggregateRow is one (day, model, tenant) rollup for the admin read API.
@@ -64,6 +73,11 @@ type AggregateRow struct {
     CachedTokens int64   `json:"cached_tokens"`
     AvgLatencyMS float64 `json:"avg_latency_ms"`
     ErrorCount   int64   `json:"error_count"`
+    // #790: attribution split for the ≥99%-with-disclosed-denominator
+    // reporting rule — UnattributedCount = requests whose rows carry no
+    // work_item_id (they are countable, never dropped).
+    AttributedCount   int64 `json:"attributed_count"`
+    UnattributedCount int64 `json:"unattributed_count"`
 }
 
 // Store is the correlation record sink + read API. Implementations: Memory
@@ -177,6 +191,11 @@ func (m *Memory) Aggregate(from, to time.Time) ([]AggregateRow, error) {
             agg[k] = row
         }
         row.RequestCount++
+        if rec.WorkItemID != "" {
+            row.AttributedCount++
+        } else {
+            row.UnattributedCount++
+        }
         row.InputTokens += int64(rec.InputTokens)
         row.OutputTokens += int64(rec.OutputTokens)
         row.TotalTokens += int64(rec.TotalTokens)

@@ -482,13 +482,24 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 	}
 	keyName := "anonymous"
 	teamID := ""
+	isMaster := false
 	if keyCfg := middleware.GetAuthKeyConfig(ctx); keyCfg != nil && keyCfg.Name != "" {
 		keyName = keyCfg.Name
 	}
-	if p := middleware.PrincipalFromContext(ctx); p != nil && p.Team != nil {
-		teamID = p.Team.ID
+	if p := middleware.PrincipalFromContext(ctx); p != nil {
+		isMaster = p.IsMaster
+		if p.Team != nil {
+			teamID = p.Team.ID
+		}
 	}
-	billed := s.costTracker.RecordWithTraffic(keyName, backend, model, promptTokens, completionTokens, trafficFeaturesFromLog(ctx))
+	// #790: trusted callers carry work-item attribution + idempotency into
+	// the cost ledger; everyone else records unattributed as before.
+	trustedKeys := []string(nil)
+	if snap := config.SnapshotFromContext(ctx); snap != nil {
+		trustedKeys = snap.Config.Correlation.TrustedTaskKeys
+	}
+	tc := taskContextForSink(ctx, keyName, isMaster, trustedKeys)
+	billed := s.costTracker.RecordWithTask(keyName, backend, model, promptTokens, completionTokens, trafficFeaturesFromLog(ctx), tc.toCostTask(), tc.IdempotencyKey)
 	s.chargeQuota(keyName, teamID, billed)
 	// Shell-plane daily ledger (#779 Phase 1): admission charged the
 	// estimated input tokens (enforceShellRateLimit); completion tokens are
@@ -1857,6 +1868,9 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		slot := s.activeReqs.Begin(r.Method, r.URL.Path, entry.TraceID)
 		defer s.activeReqs.End(slot)
 		r = middleware.WithRequestLogContext(r, entry)
+		// #790: parse the task-context headers once (trust is decided later,
+		// at each sink, from the authenticated principal).
+		r = withTaskContext(r, parseTaskContext(r))
 		rec := middleware.NewResponseRecorder(w)
 		// #325: echo the resolved business trace id back so the caller can
 		// correlate its own log lines with gateway call records — including
@@ -1959,7 +1973,7 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 			if tenant == "" {
 				tenant = keyName
 			}
-			s.correlation.Append(correlation.Record{
+			corrRec := correlation.Record{
 				CorrelationID: corrID,
 				Timestamp:     start,
 				Model:         entry.Model,
@@ -1976,7 +1990,16 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 				TotalTokens:   entry.TotalTokens,
 				CachedTokens:  entry.CachedTokens,
 				TraceID:       entry.TraceID,
-			})
+			}
+			// #790: stamp task context only for trusted callers — the key
+			// name on the entry is the gateway-authoritative identity.
+			if tc := taskContextForSink(r.Context(), tenant, tenant == "master", snap.Config.Correlation.TrustedTaskKeys); tc.WorkItemID != "" {
+				corrRec.WorkItemID = tc.WorkItemID
+				corrRec.AttemptID = tc.AttemptID
+				corrRec.Arm = tc.Arm
+				corrRec.IdempotencyKey = tc.IdempotencyKey
+			}
+			s.correlation.Append(corrRec)
 		}
 		// #514: account real usage against the identity-keyed daily quota
 		// after finalize (entry carries the metering key stamped by the gate).

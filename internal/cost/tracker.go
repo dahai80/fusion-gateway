@@ -26,6 +26,31 @@ type UsageRecord struct {
     // local-first data flywheel. Populated by the chat planes; nil-safe —
     // omitted for embedding/rerank records.
     Traffic *TrafficFeatures `json:"traffic,omitempty"`
+    // Task (#790): optional work-item attribution from a trusted upstream.
+    // Nil = the call lands in the unattributed bucket (countable, never
+    // guessed via prompt hash or text similarity — plan §2).
+    Task *TaskContext `json:"task,omitempty"`
+}
+
+// TaskContext (#790) mirrors the task-efficiency plan §2 vocabulary and the
+// fusion-bench schema field names: one independently acceptable deliverable
+// is a work item; a retry/rework carries the same WorkItemID with a new
+// AttemptID; Arm labels an A/B experiment branch.
+type TaskContext struct {
+    WorkItemID string `json:"work_item_id"`
+    AttemptID  string `json:"attempt_id,omitempty"`
+    Arm        string `json:"arm,omitempty"`
+}
+
+// usageSig (#790) is the idempotency fingerprint of one accounted call:
+// the same idempotency key with the same signature is a duplicate delivery
+// (account once); with a different signature it is a ledger conflict
+// (quarantine — do not silently merge).
+type usageSig struct {
+    keyName    string
+    model      string
+    inTokens   int
+    outTokens  int
 }
 
 // TrafficFeatures (#752) mirrors the traffic-shape dimensions persisted on
@@ -54,6 +79,12 @@ type Tracker struct {
     billEnabled bool
     billPer1K   float64
     totalBillable float64
+    // #790 task-accounting plane: idempotent ledger keyed by the caller's
+    // idempotency key. Same key + same usage = duplicate delivery, accounted
+    // once; same key + different usage = quarantined (alerted, not merged).
+    idemSeen      map[string]usageSig
+    duplicates    int64
+    quarantined   []UsageRecord
 }
 
 func NewTracker(maxRecords int) *Tracker {
@@ -64,8 +95,15 @@ func NewTracker(maxRecords int) *Tracker {
         records:     make([]UsageRecord, 0, maxRecords),
         maxRecords:  maxRecords,
         keyMarkups:  make(map[string]float64),
+        idemSeen:    make(map[string]usageSig),
     }
 }
+
+// idemCap bounds the idempotency window (#790): ~100k recent keys. At the
+// cap the ledger stops admitting NEW keys (those deliveries account
+// normally) and warns — dedup coverage is then partial, which attribution
+// reporting must treat as a disclosed denominator, never hide.
+const idemCap = 100000
 
 func (t *Tracker) Record(keyName, backend, model string, promptTokens, completionTokens int) {
     t.RecordAndReturn(keyName, backend, model, promptTokens, completionTokens)
@@ -86,6 +124,67 @@ func (t *Tracker) RecordAndReturn(keyName, backend, model string, promptTokens, 
 // attached to the in-memory record (surfaced via /v1/cost and the admin logs
 // plane). tf may be nil (embedding/rerank, or traffic features unavailable).
 func (t *Tracker) RecordWithTraffic(keyName, backend, model string, promptTokens, completionTokens int, tf *TrafficFeatures) float64 {
+    return t.RecordWithTask(keyName, backend, model, promptTokens, completionTokens, tf, nil, "")
+}
+
+// RecordWithTask (#790) is the task-accounting entry point: task carries the
+// trusted-upstream work-item attribution (nil = unattributed), idemKey the
+// caller's idempotency key ("" = no dedup). Idempotency semantics:
+//   - same key, same usage signature → duplicate delivery: accounted ONCE
+//     (returns 0 so the caller's quota deduction skips the replay too)
+//   - same key, different usage → ledger conflict: the record goes to the
+//     quarantine ring with a WARN alert, never silently merged
+func (t *Tracker) RecordWithTask(keyName, backend, model string, promptTokens, completionTokens int, tf *TrafficFeatures, task *TaskContext, idemKey string) float64 {
+    if idemKey != "" {
+        t.mu.Lock()
+        sig := usageSig{keyName: keyName, model: model, inTokens: promptTokens, outTokens: completionTokens}
+        prev, seen := t.idemSeen[idemKey]
+        switch {
+        case !seen:
+            if len(t.idemSeen) >= idemCap {
+                // Bounded window: log loudly, account normally. Partial dedup
+                // coverage is disclosed via the attribution reporting, never hidden.
+                slog.Warn("task idempotency window full, accounting without dedup",
+                    "idempotency_key", idemKey, "cap", idemCap)
+            } else {
+                t.idemSeen[idemKey] = sig
+            }
+            t.mu.Unlock()
+        case prev == sig:
+            t.duplicates++
+            t.mu.Unlock()
+            slog.Info("task accounting duplicate delivery accounted once",
+                "idempotency_key", idemKey, "key", keyName, "duplicates_total", t.duplicates)
+            return 0
+        default:
+            t.duplicates++
+            q := UsageRecord{
+                Timestamp:        time.Now(),
+                KeyName:          keyName,
+                Backend:          backend,
+                Model:            model,
+                PromptTokens:     promptTokens,
+                CompletionTokens: completionTokens,
+                TotalTokens:      promptTokens + completionTokens,
+                Task:             task,
+            }
+            t.quarantined = append(t.quarantined, q)
+            if len(t.quarantined) > 1000 {
+                t.quarantined = t.quarantined[len(t.quarantined)-1000:]
+            }
+            t.mu.Unlock()
+            slog.Warn("task accounting idempotency conflict quarantined",
+                "idempotency_key", idemKey, "key", keyName,
+                "first_usage", []int{prev.inTokens, prev.outTokens},
+                "conflict_usage", []int{promptTokens, completionTokens})
+            return 0
+        }
+    }
+    return t.recordLocked(keyName, backend, model, promptTokens, completionTokens, tf, task)
+}
+
+// recordLocked is the accounting hot path shared by every entry point.
+func (t *Tracker) recordLocked(keyName, backend, model string, promptTokens, completionTokens int, tf *TrafficFeatures, task *TaskContext) float64 {
     baseCost := CalculateCost(model, promptTokens, completionTokens)
     billedCost := t.applyMarkup(keyName, baseCost)
     rec := UsageRecord{
@@ -98,6 +197,7 @@ func (t *Tracker) RecordWithTraffic(keyName, backend, model string, promptTokens
         TotalTokens:      promptTokens + completionTokens,
         CostUSD:          billedCost,
         Traffic:          tf,
+        Task:             task,
     }
 
     t.mu.Lock()
@@ -221,6 +321,13 @@ type CostSummary struct {
     // #633: rate-plan amounts (billable vs cost = margin in reports).
     TotalBillableUSD float64           `json:"total_billable_usd,omitempty"`
     ByKeyBillable    map[string]float64 `json:"by_key_billable,omitempty"`
+    // #790 task accounting: attribution split + idempotency outcomes. The
+    // unattributed count is the disclosed denominator for the ≥99%
+    // attribution-rate target — queryable, never inferred away.
+    TaskAttributed   int64 `json:"task_attributed_requests"`
+    TaskUnattributed int64 `json:"task_unattributed_requests"`
+    TaskDuplicates   int64 `json:"task_duplicates_skipped"`
+    TaskQuarantined  int64 `json:"task_quarantined"`
 }
 
 func (t *Tracker) Summary() *CostSummary {
@@ -243,10 +350,17 @@ func (t *Tracker) Summary() *CostSummary {
         s.ByBackend[r.Backend] += r.CostUSD
         s.ByModel[r.Model] += r.CostUSD
         s.TotalTokens += r.TotalTokens
+        if r.Task != nil && r.Task.WorkItemID != "" {
+            s.TaskAttributed++
+        } else {
+            s.TaskUnattributed++
+        }
         if r.BillableUSD > 0 {
             s.ByKeyBillable[r.KeyName] += r.BillableUSD
         }
     }
+    s.TaskDuplicates = t.duplicates
+    s.TaskQuarantined = int64(len(t.quarantined))
 
     return s
 }
