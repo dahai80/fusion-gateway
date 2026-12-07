@@ -221,6 +221,7 @@ func newCopyWriter(cfg config.PersistenceConfig, dsn string) (*copyWriter, error
     if err != nil {
         return nil, fmt.Errorf("pg persist: parse DSN: %w", err)
     }
+    ApplyLockTimeout(poolCfg)
     poolCfg.MaxConns = int32(cfg.Postgres.MaxOpenConns)
     poolCfg.MinConns = int32(cfg.Postgres.MaxIdleConns)
     poolCfg.MaxConnLifetime = time.Hour

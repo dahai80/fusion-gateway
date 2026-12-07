@@ -37,6 +37,7 @@ func NewCorrelationStore(dsn string, queueCapacity int) (*CorrelationStore, erro
     if err != nil {
         return nil, fmt.Errorf("correlation store: parse DSN: %w", err)
     }
+    ApplyLockTimeout(poolCfg)
     poolCfg.MaxConns = 2
     poolCfg.MaxConnLifetime = time.Hour
     pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
