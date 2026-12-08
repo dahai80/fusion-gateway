@@ -1,3 +1,15 @@
+---
+doc_id: fusion-gateway/guide
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "优雅关停 drain 契约", en: "Gateway drain contract" }
+audience: engineer
+status: draft
+version: 0.9.228
+---
+
 # Gateway drain contract (#798)
 
 Authoritative answer for `fusion-cli up` / `fusion doctor` (fusion-cli v0.5.0)
