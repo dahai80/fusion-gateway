@@ -8,6 +8,10 @@ title: { zh: "优雅关停 drain 契约", en: "Gateway drain contract" }
 audience: engineer
 status: draft
 version: 0.9.228
+updated: 2026-12-08
+owner: "@dahai"
+source_of_truth:
+  - docs/drain-contract.md
 ---
 
 # Gateway drain contract (#798)
