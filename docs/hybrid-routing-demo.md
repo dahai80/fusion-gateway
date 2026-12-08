@@ -39,7 +39,7 @@ Minimal `config.yaml` with one local backend and one cloud backend:
             enabled: true
         glm-cloud:
             type: anthropic
-            base_url: https://<your-cloud-endpoint>
+            base_url: ${CLOUD_BASE_URL}
             api_key: ${CLOUD_API_KEY}
             enabled: true
 
@@ -101,7 +101,7 @@ pin, circuit-breaker state, session affinity, memory-pressure ceilings
 `max_mlx_memory_ratio`, `swap_page_rate_threshold`), the token budget
 (`input + max_tokens` vs `routing.token_threshold`), the predicted
 output/input ratio (`routing.output_input_ratio_threshold`), and
-concurrency. Full rows: [Configuration reference](README.md#configuration)
+concurrency. Full rows: [Configuration reference](config-reference.md)
 (`routing.*` keys) and the chain walk in `internal/router/engine.go`
 (`decideLocked`). Every decision also carries a metadata-only routing
 receipt on the `X-Fusion-Route-Receipt` response header (gateway#800).
