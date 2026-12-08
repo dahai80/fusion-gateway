@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS fg_request_logs (
     backend        text NOT NULL,
     backend_type   text NOT NULL,
     route_reason   text,
+    route_receipt  text,
     status_code    int NOT NULL,
     is_success     boolean NOT NULL,
     error_message  text,
@@ -209,6 +210,11 @@ ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS tools_count int;
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS session_id text;
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS prefix_overlap real;
 
+-- #800: routing receipt (RFC-012 2b) — decision + rejected-candidate
+-- reasons + decision latency + pricing version. Metadata only by
+-- construction; nullable like the other late columns.
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS route_receipt text;
+
 -- #752 R3: speculative-decode telemetry scraped from the fusion-mlx
 -- /metrics series (dspark_serve_* / inkling2_serve_*). jsonb map of
 -- metric-name -> summed value; NULL when spec decoding is inactive.
@@ -341,6 +347,7 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
             e.Log.PromptSHA256, e.Log.PromptLenBucket,
             e.Log.MaxTokens, e.Log.Temperature, e.Log.ToolsCount,
             e.Log.SessionID, e.Log.PrefixOverlap,
+            e.Log.RouteReceipt,
         })
         if len(e.ReqBody) > 0 || len(e.RespBody) > 0 {
             reqJSON, reqRaw := splitBody(e.ReqBody)
@@ -420,6 +427,7 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
             "client_ip", "user_agent", "contains_pii",
             "prompt_sha256", "prompt_len_bucket", "max_tokens",
             "temperature", "tools_count", "session_id", "prefix_overlap",
+            "route_receipt",
         },
         pgx.CopyFromRows(logRows)); err != nil {
         return fmt.Errorf("copy fg_request_logs: %w", err)

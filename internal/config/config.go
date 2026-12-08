@@ -379,6 +379,26 @@ type RoutingConfig struct {
 	BnupMode                       bool                      `mapstructure:"bnup_mode"`
 	BnupModel                      string                    `mapstructure:"bnup_model"`
 	BnupGrammar                    string                    `mapstructure:"bnup_grammar"`
+	PrivacyConstraints             PrivacyConstraintsConfig  `mapstructure:"privacy_constraints"`
+}
+
+// PrivacyConstraintsConfig is the routing.privacy_constraints namespace
+// (RFC-012 stage 2b, gateway#800): the allowed-backend-set prefilter. When
+// Enabled, a request pinned local-only (X-Fusion-Privacy: local_only, any
+// authenticated caller — a self-restriction) or flagged tainted
+// (X-Fusion-Data-Taint, trusted callers only — same trust plane as
+// correlation.trusted_task_keys) permanently excludes the public cloud:
+// the engine converts any cloud decision to a trusted-LAN cluster pick or
+// an explicit 429 reject, never a cloud egress. Opt-in so existing
+// deployments are unchanged; retries re-run the whole gate (privacy is
+// resolved per Decide call, nothing is cached).
+type PrivacyConstraintsConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// AllowTrustedLAN keeps cluster peers (intranet, configured via the
+	// distributed.peers whitelist = same trust boundary) selectable for
+	// local-only/tainted requests. Default true; set false to pin such
+	// requests to the local node only.
+	AllowTrustedLAN bool `mapstructure:"allow_trusted_lan"`
 }
 
 // TierQueueConfig configures the #159 3-tier priority admission queue
@@ -952,6 +972,21 @@ type PricingConfig struct {
 	// editing the base table). Same longest-prefix match semantics; merging
 	// happens where the insights table is built, so hot reload picks it up.
 	Overrides map[string]ModelPrice `mapstructure:"overrides"`
+	// BackendRates (RFC-012 2b, gateway#800): per-backend opportunity-cost
+	// rates for the routing receipt — either token rates or a GPU-seconds
+	// rate (example: MLX $0.0004/s). A backend WITHOUT any rate here is
+	// recorded unpriced and excluded from any automatic cost comparison.
+	PriceVersion string                   `mapstructure:"price_version"`
+	BackendRates map[string]BackendPrice  `mapstructure:"backend_rates"`
+}
+
+// BackendPrice prices a backend for the routing receipt: token rates
+// (per million) OR a GPU-seconds rate — exactly one style per backend;
+// a backend with all-zero rates counts as unpriced.
+type BackendPrice struct {
+	InputPerMTok  float64 `mapstructure:"input_per_mtok"`
+	OutputPerMTok float64 `mapstructure:"output_per_mtok"`
+	GPURatePerSec float64 `mapstructure:"gpu_rate_per_sec"`
 }
 
 type BatchConfig struct {

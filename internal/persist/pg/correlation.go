@@ -65,7 +65,8 @@ func NewCorrelationStore(dsn string, queueCapacity int) (*CorrelationStore, erro
             work_item_id text NOT NULL DEFAULT '',
             attempt_id text NOT NULL DEFAULT '',
             arm text NOT NULL DEFAULT '',
-            idempotency_key text NOT NULL DEFAULT ''
+            idempotency_key text NOT NULL DEFAULT '',
+            route_receipt text NOT NULL DEFAULT ''
         )`
     // #790: task-context columns on pre-existing tables (same ALTER
     // migration path as the trace_id/cached_tokens columns).
@@ -74,6 +75,8 @@ func NewCorrelationStore(dsn string, queueCapacity int) (*CorrelationStore, erro
         `ALTER TABLE fg_correlation_logs ADD COLUMN IF NOT EXISTS attempt_id text NOT NULL DEFAULT ''`,
         `ALTER TABLE fg_correlation_logs ADD COLUMN IF NOT EXISTS arm text NOT NULL DEFAULT ''`,
         `ALTER TABLE fg_correlation_logs ADD COLUMN IF NOT EXISTS idempotency_key text NOT NULL DEFAULT ''`,
+        // #800: routing receipt (metadata-only, RFC-012 2b).
+        `ALTER TABLE fg_correlation_logs ADD COLUMN IF NOT EXISTS route_receipt text NOT NULL DEFAULT ''`,
     } {
         if _, err := pool.Exec(context.Background(), alter); err != nil {
             pool.Close()
@@ -119,13 +122,14 @@ func (s *CorrelationStore) writer(ctx context.Context) {
                     (correlation_id, ts, model, backend, route_reason, request_type,
                      tenant, status_code, success, latency_ms, ttft_ms,
                      input_tokens, output_tokens, total_tokens, cached_tokens, trace_id,
-                     work_item_id, attempt_id, arm, idempotency_key)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+                     work_item_id, attempt_id, arm, idempotency_key, route_receipt)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
                 rec.CorrelationID, rec.Timestamp, rec.Model, rec.Backend,
                 rec.RouteReason, rec.RequestType, rec.Tenant, rec.StatusCode,
                 rec.Success, rec.LatencyMS, rec.TTFTMS, rec.InputTokens,
                 rec.OutputTokens, rec.TotalTokens, rec.CachedTokens, rec.TraceID,
-                rec.WorkItemID, rec.AttemptID, rec.Arm, rec.IdempotencyKey)
+                rec.WorkItemID, rec.AttemptID, rec.Arm, rec.IdempotencyKey,
+                rec.RouteReceipt)
             cancel()
             if err != nil {
                 slog.Warn("correlation record insert failed", "error", err)
@@ -159,7 +163,7 @@ func (s *CorrelationStore) GetByID(id string, limit int) ([]correlation.Record, 
         SELECT correlation_id, ts, model, backend, route_reason, request_type,
                tenant, status_code, success, latency_ms, ttft_ms,
                input_tokens, output_tokens, total_tokens, cached_tokens, trace_id,
-               work_item_id, attempt_id, arm, idempotency_key
+               work_item_id, attempt_id, arm, idempotency_key, route_receipt
         FROM fg_correlation_logs
         WHERE correlation_id = $1
         ORDER BY ts DESC
@@ -179,7 +183,7 @@ func (s *CorrelationStore) Recent(window time.Duration, limit int) ([]correlatio
         SELECT correlation_id, ts, model, backend, route_reason, request_type,
                tenant, status_code, success, latency_ms, ttft_ms,
                input_tokens, output_tokens, total_tokens, cached_tokens, trace_id,
-               work_item_id, attempt_id, arm, idempotency_key
+               work_item_id, attempt_id, arm, idempotency_key, route_receipt
         FROM fg_correlation_logs
         WHERE ts >= $1
         ORDER BY ts DESC
@@ -255,7 +259,8 @@ func scanCorrelationRows(rows pgxRows) ([]correlation.Record, error) {
             &r.StatusCode, &r.Success, &r.LatencyMS, &r.TTFTMS,
             &r.InputTokens, &r.OutputTokens, &r.TotalTokens,
             &r.CachedTokens, &r.TraceID,
-            &r.WorkItemID, &r.AttemptID, &r.Arm, &r.IdempotencyKey); err != nil {
+            &r.WorkItemID, &r.AttemptID, &r.Arm, &r.IdempotencyKey,
+            &r.RouteReceipt); err != nil {
             return nil, fmt.Errorf("correlation scan: %w", err)
         }
         out = append(out, r)

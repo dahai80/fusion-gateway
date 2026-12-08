@@ -56,7 +56,8 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
     }
     decision := s.router.Decide(ctx, routeReq)
     // §13.2: qualified model pin (mirror chat handlers).
-    decision = s.applyQualifiedModelLock(modelIdent, decision)
+    decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
+    stampRouteReceipt(ctx, w, decision)
     observability.RecordRouteDecision(string(decision.Backend), decision.Reason)
 
     if decision.Rejected {
@@ -217,7 +218,8 @@ func (s *Server) handleRerank(w http.ResponseWriter, r *http.Request) {
     }
     decision := s.router.Decide(ctx, routeReq)
     // §13.2: qualified model pin (mirror chat handlers).
-    decision = s.applyQualifiedModelLock(rerankIdent, decision)
+    decision = s.applyQualifiedModelLock(ctx, rerankIdent, decision)
+    stampRouteReceipt(ctx, w, decision)
     observability.RecordRouteDecision(string(decision.Backend), decision.Reason)
 
     if decision.Rejected {

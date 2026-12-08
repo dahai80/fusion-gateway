@@ -63,6 +63,15 @@ type RouteDecision struct {
     // emitted as the Retry-After header by writeRouteRejection. Zero = no
     // header (permission-class rejections never ask the client to retry).
     RejectRetryAfter int
+    // RFC-012 2b (#800): routing receipt — decision + rejected-candidate
+    // reasons, metadata only (never prompt content). nil when empty.
+    Receipt []ReceiptEntry
+    // DecideMS is the wall time the routing decision took (pre-dispatch, so
+    // model TTFT is excluded by construction). Acceptance target: <50ms.
+    DecideMS float64
+    // PriceVersion identifies the pricing table used for the receipt's
+    // priced/unpriced verdicts (RFC-012 2b: price versions are recorded).
+    PriceVersion string
 }
 
 type RouteRequest struct {
@@ -913,6 +922,7 @@ func (e *Engine) snapshotWiring() routeSnapshot {
 }
 
 func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
+    started := time.Now()
     cfg := config.SnapshotFromContext(ctx)
 
     // B1: classify intent OUTSIDE any engine lock. The LLM classifier does a
@@ -924,13 +934,58 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     snap := e.snapshotWiring()
     intentResult := e.classifyIntentUnlocked(ctx, cfg, req, snap.classifier, snap.heuristicClassifier)
 
+    // RFC-012 2b (#800): allowed backend set FIRST — privacy pin resolved
+    // fresh per request (retries re-run the gate), receipt seeded with the
+    // prefilter verdicts.
+    pin := privacyFromCtx(ctx)
+    set := resolveAllowedSet(ctx, pin, cfg)
+    receipt := privacyReceiptSeed(pin, set)
+
     // L1 fix: collect trip reasons during RLock, apply Trip after unlock. E8:
     // decideLocked runs under breakerMu (breaker reads); wiring reads come
     // from the pre-captured snap, so breakerMu is the ONLY lock held here.
     var trips []string
     e.breakerMu.RLock()
     decision := e.decideLocked(ctx, cfg, req, &trips, intentResult, snap)
+    // #800: enforce the allowed set INSIDE the same RLock — the conversion
+    // may need tryClusterLocked (breakerMu held) and must see the same
+    // breaker state the chain just used.
+    decision = e.enforcePrivacy(cfg, req, pin, decision, set, &receipt)
     e.breakerMu.RUnlock()
+    // enforcePrivacy may have extended the receipt via the pointer (cluster
+    // conversion + pick, or the reject shape) — adopt its version so the
+    // close-out below appends to the full trail, not a stale slice.
+    if len(decision.Receipt) > len(receipt) {
+        receipt = decision.Receipt
+    }
+
+    // #800: close out the receipt — final pick + decision latency (excludes
+    // model TTFT by construction: this is pre-dispatch) + pricing version.
+    if decision == nil {
+        return nil
+    }
+    priceVersion := cfg.Config.Pricing.PriceVersion
+    if decision != nil && !decision.Rejected {
+        receipt = append(receipt, ReceiptEntry{
+            Candidate: string(decision.Backend),
+            Verdict:   "picked",
+            Reason:    decision.Reason,
+        })
+        if !backendPriced(cfg, decision) {
+            receipt = append(receipt, ReceiptEntry{
+                Candidate: string(decision.Backend),
+                Verdict:   "unpriced",
+                Reason:    "no pricing.rates entry — excluded from automatic cost comparison",
+            })
+        }
+    }
+    decision.Receipt = receipt
+    decision.PriceVersion = priceVersion
+    decision.DecideMS = float64(time.Since(started).Microseconds()) / 1000.0
+    if ms := decision.DecideMS; ms > 50 {
+        slog.Warn("routing decision latency above acceptance target",
+            "decide_ms", ms, "reason", decision.Reason)
+    }
 
     // Apply deferred trip calls outside read lock (use e.Trip for proper locking)
     for _, reason := range trips {
