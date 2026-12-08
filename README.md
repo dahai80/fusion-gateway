@@ -277,14 +277,14 @@ Idempotency: the same `X-Fusion-Idempotency-Key` with the same usage signature i
 
 Routing honors a per-request privacy pin BEFORE the routing chain: the allowed backend set is computed first, then health/affinity/congestion/capability apply within it. `X-Fusion-Privacy: local_only` (honored from any authenticated caller — a self-restriction) and `X-Fusion-Data-Taint: tainted` (honored only from the master key or `correlation.trusted_task_keys`) permanently exclude the public cloud; with `allow_trusted_lan: true` the distributed.peers whitelist stays selectable inside the same trust boundary. When no allowed backend is available the request is rejected with `429 privacy_no_allowed_backend` + `Retry-After` (queue-locally semantics) — it NEVER falls out of the allowed set, and retries re-run the whole gate. The qualified-model lock (`backend/model` ids) re-checks the same set before pinning local→cloud.
 
-Every decision records a metadata-only routing receipt (decision + rejected-candidate reasons + pre-dispatch decision latency in `decide_ms`, acceptance target 50ms + the pricing `price_version`) on the `X-Fusion-Route-Receipt` response header, the `route_receipt` request-log field, and the correlation row. The receipt shape carries no prompt or completion content by construction. Backends without a `pricing.backend_rates` entry are flagged `unpriced` in the receipt and excluded from automatic cost comparison; pricing supports per-million-token rates or a GPU-seconds × node rate.
+Every decision records a metadata-only routing receipt (decision + rejected-candidate reasons + pre-dispatch decision latency in `decide_ms`, acceptance target 50ms + the pricing `price_version`) on the `X-Fusion-Route-Receipt` response header, the `route_receipt` request-log field, and the correlation row. The receipt shape carries no prompt or completion content by construction. Backends without a `pricing.backend_rates` entry are flagged `unpriced` in the receipt and excluded from automatic cost comparison; pricing supports per-million-token rates or a GPU-seconds × node rate. #804: token-rate backends may also set `cached_input_per_mtok` so the equivalent-cost estimate (RFC-012 formula) prices prompt-cache hits below fresh input; the estimate rides the receipt envelope as `estimated_cost_usd` (pre-dispatch upper bound — cached hits count 0 before the backend reports usage, and GPU-rate backends stay estimate-free until wall seconds exist).
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `routing.privacy_constraints.enabled` | false | Enable the privacy allowed-backend-set gate |
 | `routing.privacy_constraints.allow_trusted_lan` | true | When a pin excludes the cloud, keep the distributed.peers whitelist selectable |
 | `pricing.price_version` | "" | Version label stamped on every routing receipt |
-| `pricing.backend_rates` | {} | Per-backend-class rates: `input_per_mtok` / `output_per_mtok` (USD per million tokens) or `gpu_rate_per_sec` (USD per GPU-second) |
+| `pricing.backend_rates` | {} | Per-backend-class rates: `input_per_mtok` / `output_per_mtok` (USD per million tokens) or `gpu_rate_per_sec` (USD per GPU-second); `cached_input_per_mtok` (#804) prices the prompt-cache-hit subset of input — unset bills cache reads at the full input rate |
 
 
 ### Identity proxy bounds (env-tunable, gateway#794)

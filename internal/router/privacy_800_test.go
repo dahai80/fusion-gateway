@@ -6,6 +6,7 @@ package router
 import (
     "context"
     "encoding/json"
+    "math"
     "net/http"
     "reflect"
     "strings"
@@ -289,5 +290,92 @@ func Test800_BackendPriced(t *testing.T) {
     cloud := &RouteDecision{Backend: CloudBackend}
     if backendPriced(cfg, cloud) {
         t.Fatal("unpriced backend must report unpriced")
+    }
+}
+
+// --- #804 cached-input pricing ---
+
+// Test804_CachedRatePricesCacheHitsLower: with the cached-input rate set,
+// a cache-heavy request prices below the same request uncached; the split
+// follows the RFC-012 term formula (uncached*in + cached*cache + out).
+func Test804_CachedRatePricesCacheHitsLower(t *testing.T) {
+    p := config.BackendPrice{InputPerMTok: 3.0, CachedInputPerMTok: 0.3, OutputPerMTok: 15.0}
+    uncached := EstimateBackendCostUSD(p, 10000, 0, 1000, 0)
+    heavy := EstimateBackendCostUSD(p, 10000, 9000, 1000, 0)
+    if heavy >= uncached {
+        t.Fatalf("cache-heavy must price lower: heavy=%v uncached=%v", heavy, uncached)
+    }
+    want := (1000*3.0 + 9000*0.3 + 1000*15.0) / 1e6
+    if diff := math.Abs(heavy - want); diff > 1e-12 {
+        t.Fatalf("formula mismatch: got %v want %v", heavy, want)
+    }
+    // cached tokens beyond input clamp to input (all-cached floor)
+    floor := EstimateBackendCostUSD(p, 100, 500, 0, 0)
+    if math.Abs(floor-100*0.3/1e6) > 1e-12 {
+        t.Fatalf("cached subset not clamped to input: %v", floor)
+    }
+}
+
+// Test804_ZeroCachedRateLegacyPrice: a backend without a cached rate bills
+// cache reads at the full input rate — the pre-#804 price, unchanged.
+func Test804_ZeroCachedRateLegacyPrice(t *testing.T) {
+    p := config.BackendPrice{InputPerMTok: 3.0, OutputPerMTok: 15.0}
+    got := EstimateBackendCostUSD(p, 10000, 9000, 1000, 0)
+    want := (10000*3.0 + 1000*15.0) / 1e6
+    if got != want {
+        t.Fatalf("cached tokens must bill at input rate when cached rate unset: got %v want %v", got, want)
+    }
+}
+
+// Test804_GPURateStyleUnchanged: GPU-seconds backends price wall seconds;
+// token inputs do not leak into the GPU-style price.
+func Test804_GPURateStyleUnchanged(t *testing.T) {
+    got := EstimateBackendCostUSD(config.BackendPrice{GPURatePerSec: 0.0004}, 5000, 0, 500, 10)
+    if got != 10*0.0004 {
+        t.Fatalf("gpu rate mismatch: got %v", got)
+    }
+}
+
+// Test804_EstimatePickedCostGuards: unpriced backends and GPU-only
+// backends get no pre-dispatch number (wall seconds only exist after
+// dispatch).
+func Test804_EstimatePickedCostGuards(t *testing.T) {
+    cfg := privacyTestSnapshot(t)
+    d := &RouteDecision{Backend: CloudBackend}
+    if got := estimatePickedCost(context.Background(), cfg, d); got != 0 {
+        t.Fatalf("unpriced backend must estimate 0, got %v", got)
+    }
+    cfg.Config.Pricing.BackendRates = map[string]config.BackendPrice{
+        "cloud": {GPURatePerSec: 0.0004},
+    }
+    if got := estimatePickedCost(context.Background(), cfg, d); got != 0 {
+        t.Fatalf("GPU-only backend must not estimate pre-dispatch, got %v", got)
+    }
+}
+
+// Test804_DecideCarriesEstCostUSD: the receipt close-out stamps the
+// pre-dispatch equivalent-cost estimate on the decision when the picked
+// backend has token rates; cached tokens count 0 before dispatch (upper
+// bound).
+func Test804_DecideCarriesEstCostUSD(t *testing.T) {
+    cfg := privacyTestSnapshot(t)
+    cfg.Config.Pricing.BackendRates = map[string]config.BackendPrice{
+        "cloud": {InputPerMTok: 1.0, CachedInputPerMTok: 0.1, OutputPerMTok: 2.0},
+    }
+    hw := hardware.NewCollector(&cfg.Config.Hardware)
+    e := NewEngine(cfg, hw)
+    e.SetLocalReady(true)
+    e.Trip("local", "test trip")
+
+    budget := tokenizer.TokenBudget{InputTokens: 2000, PredictOutputTokens: 1000, TotalBudget: 3000}
+    ctx := pinCtx(tokenizer.WithTokenBudget(
+        config.WithSnapshot(context.Background(), cfg), budget), false, false)
+    dec := e.Decide(ctx, &RouteRequest{Model: "test-model"})
+    if dec.Backend != CloudBackend {
+        t.Fatalf("expected cloud fallback, got %+v", dec)
+    }
+    want := (2000*1.0 + 1000*2.0) / 1e6
+    if dec.EstCostUSD != want {
+        t.Fatalf("EstCostUSD mismatch: got %v want %v", dec.EstCostUSD, want)
     }
 }

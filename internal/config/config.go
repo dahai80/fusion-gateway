@@ -982,11 +982,14 @@ type PricingConfig struct {
 
 // BackendPrice prices a backend for the routing receipt: token rates
 // (per million) OR a GPU-seconds rate — exactly one style per backend;
-// a backend with all-zero rates counts as unpriced.
+// a backend with all-zero rates counts as unpriced. CachedInputPerMTok
+// (#804) prices the cached subset of input tokens (prompt-cache hits);
+// 0 = the backend bills cache reads at the full input rate.
 type BackendPrice struct {
-	InputPerMTok  float64 `mapstructure:"input_per_mtok"`
-	OutputPerMTok float64 `mapstructure:"output_per_mtok"`
-	GPURatePerSec float64 `mapstructure:"gpu_rate_per_sec"`
+	InputPerMTok       float64 `mapstructure:"input_per_mtok"`
+	CachedInputPerMTok float64 `mapstructure:"cached_input_per_mtok"`
+	OutputPerMTok      float64 `mapstructure:"output_per_mtok"`
+	GPURatePerSec      float64 `mapstructure:"gpu_rate_per_sec"`
 }
 
 type BatchConfig struct {
@@ -2610,6 +2613,13 @@ func validate(cfg *Config) error {
 	for name, p := range cfg.Pricing.Overrides {
 		if p.InputPerMTok < 0 || p.OutputPerMTok < 0 {
 			return fmt.Errorf("pricing.overrides[%s] rates must be >= 0, got input=%v output=%v", name, p.InputPerMTok, p.OutputPerMTok)
+		}
+	}
+	// #804: backend_rates (RFC-012 receipt pricing) obey the same rule,
+	// including the cached-input rate.
+	for name, p := range cfg.Pricing.BackendRates {
+		if p.InputPerMTok < 0 || p.CachedInputPerMTok < 0 || p.OutputPerMTok < 0 || p.GPURatePerSec < 0 {
+			return fmt.Errorf("pricing.backend_rates[%s] rates must be >= 0, got input=%v cached_input=%v output=%v gpu=%v", name, p.InputPerMTok, p.CachedInputPerMTok, p.OutputPerMTok, p.GPURatePerSec)
 		}
 	}
 

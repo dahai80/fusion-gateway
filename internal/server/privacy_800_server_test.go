@@ -53,9 +53,10 @@ func TestStampRouteReceipt(t *testing.T) {
     w := httptest.NewRecorder()
 
     decision := &router.RouteDecision{
-        Backend:  router.LocalBackend,
-        Reason:   "local_ready",
-        DecideMS: 1.5,
+        Backend:    router.LocalBackend,
+        Reason:     "local_ready",
+        DecideMS:   1.5,
+        EstCostUSD: 0.0021,
         Receipt: []router.ReceiptEntry{
             {Candidate: "cloud", Verdict: "rejected", Reason: "local_only_pin"},
             {Candidate: "local", Verdict: "picked", Reason: "local_ready"},
@@ -77,7 +78,7 @@ func TestStampRouteReceipt(t *testing.T) {
     if err := json.Unmarshal([]byte(hdr), &parsed); err != nil {
         t.Fatalf("receipt not valid JSON: %v", err)
     }
-    for _, k := range []string{"decision", "reason", "decide_ms", "receipt"} {
+    for _, k := range []string{"decision", "reason", "decide_ms", "receipt", "estimated_cost_usd"} {
         if _, ok := parsed[k]; !ok {
             t.Fatalf("receipt envelope missing %s: %v", k, parsed)
         }

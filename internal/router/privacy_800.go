@@ -15,6 +15,7 @@ import (
 
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/middleware"
+    "github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
 )
 
 // privacyPin carries the per-request privacy constraints resolved in the
@@ -150,25 +151,86 @@ func privacyReceiptSeed(pin privacyPin, set allowedSet) []ReceiptEntry {
     return entries
 }
 
-// backendPriced reports whether the decision's backend has any pricing
-// entry (token rates or a GPU-seconds rate). Unpriced backends are marked
-// in the receipt and excluded from automatic cost comparison (#800).
-func backendPriced(cfg *config.ConfigSnapshot, decision *RouteDecision) bool {
+// backendRatesFor resolves the pricing entry for a decision's backend:
+// the exact name first (cluster decisions price under "cluster"), then
+// the bare backend class so a single local/cluster rate covers all its
+// nodes (#800).
+func backendRatesFor(cfg *config.ConfigSnapshot, decision *RouteDecision) (config.BackendPrice, bool) {
+    if cfg == nil || decision == nil {
+        return config.BackendPrice{}, false
+    }
     rates := cfg.Config.Pricing.BackendRates
     if len(rates) == 0 {
-        return false
+        return config.BackendPrice{}, false
     }
     name := string(decision.Backend)
     if decision.NodeID != "" {
         name = "cluster"
     }
-    p, ok := rates[name]
-    if !ok {
-        // fall back to the bare backend class so a single local/cluster
-        // rate covers all its nodes.
-        p, ok = rates[string(decision.Backend)]
+    if p, ok := rates[name]; ok {
+        return p, true
     }
+    p, ok := rates[string(decision.Backend)]
+    return p, ok
+}
+
+// backendPriced reports whether the decision's backend has any pricing
+// entry (token rates or a GPU-seconds rate). Unpriced backends are marked
+// in the receipt and excluded from automatic cost comparison (#800).
+func backendPriced(cfg *config.ConfigSnapshot, decision *RouteDecision) bool {
+    p, ok := backendRatesFor(cfg, decision)
     return ok && (p.InputPerMTok > 0 || p.OutputPerMTok > 0 || p.GPURatePerSec > 0)
+}
+
+// EstimateBackendCostUSD (#804) is the RFC-012 equivalent-cost formula:
+// token-style backends price uncached input, cached input, and output per
+// million tokens; GPU-style backends price wall-clock GPU seconds. A
+// backend may carry both styles; each contributes when its rate is set.
+// cachedTokens is the prompt-cache-hit subset of inputTokens — clamped to
+// [0, inputTokens]. 0 gives the legacy uncached-only price.
+func EstimateBackendCostUSD(p config.BackendPrice, inputTokens, cachedTokens, outputTokens int, gpuSeconds float64) float64 {
+    cost := 0.0
+    if p.InputPerMTok > 0 || p.CachedInputPerMTok > 0 || p.OutputPerMTok > 0 {
+        if cachedTokens < 0 || cachedTokens > inputTokens {
+            cachedTokens = inputTokens
+        }
+        // A backend without an explicit cached rate bills cache reads at
+        // the full input rate (#804) — cached tokens never price as free.
+        cacheRate := p.CachedInputPerMTok
+        if cacheRate == 0 {
+            cacheRate = p.InputPerMTok
+        }
+        uncached := inputTokens - cachedTokens
+        cost += float64(uncached) * p.InputPerMTok / 1e6
+        cost += float64(cachedTokens) * cacheRate / 1e6
+        cost += float64(outputTokens) * p.OutputPerMTok / 1e6
+    }
+    if p.GPURatePerSec > 0 {
+        cost += gpuSeconds * p.GPURatePerSec
+    }
+    return cost
+}
+
+// estimatePickedCost (#804): pre-dispatch equivalent-cost estimate for the
+// picked backend from the tokenizer budget (input + predicted output).
+// Only token-rate backends get a number — GPU-rate backends price against
+// wall seconds that only exist post-dispatch. Cached tokens are unknown
+// before dispatch, so the estimate uses 0 (a conservative upper bound);
+// the cached rate still shapes comparison once a caller supplies the hit
+// count via EstimateBackendCostUSD. Returns 0 when unpriced or GPU-only.
+func estimatePickedCost(ctx context.Context, cfg *config.ConfigSnapshot, decision *RouteDecision) float64 {
+    p, ok := backendRatesFor(cfg, decision)
+    if !ok {
+        return 0
+    }
+    if p.InputPerMTok == 0 && p.CachedInputPerMTok == 0 && p.OutputPerMTok == 0 {
+        return 0
+    }
+    in, out := 0, 0
+    if budget, ok := tokenizer.BudgetFromContext(ctx); ok {
+        in, out = budget.InputTokens, budget.PredictOutputTokens
+    }
+    return EstimateBackendCostUSD(p, in, 0, out, 0)
 }
 
 // enforcePrivacy converts a cloud (or disallowed-LAN) decision into an
