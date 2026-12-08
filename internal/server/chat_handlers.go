@@ -237,7 +237,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
     // §13.2: a qualified model id pins the backend deterministically
     // (engine reason preserved; cloud_models guard still outranks cloud pins).
-    decision = s.applyQualifiedModelLock(modelIdent, decision)
+    decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
+    stampRouteReceipt(ctx, w, decision)
 
     // #199/#20: laya-guard 403 short-circuit. /v1/chat/completions previously
     // skipped decision.Rejected (only /v1/messages checked it), leaving the
@@ -1709,7 +1710,8 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     decision := s.router.Decide(ctx, routeReq)
 
     // §13.2: qualified model pin (mirror /v1/chat/completions).
-    decision = s.applyQualifiedModelLock(modelIdent, decision)
+    decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
+    stampRouteReceipt(ctx, w, decision)
 
     // #199/#20: laya-guard 403 short-circuit (mirror /v1/chat/completions +
     // /v1/messages). /v1/completions previously skipped decision.Rejected.

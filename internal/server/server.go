@@ -1871,6 +1871,12 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		// #790: parse the task-context headers once (trust is decided later,
 		// at each sink, from the authenticated principal).
 		r = withTaskContext(r, parseTaskContext(r))
+		// #800: parse the privacy pin headers once (taint trust is decided
+		// inside the engine from the authenticated principal) so Decide can
+		// resolve the allowed backend set from the request context.
+		if pinLocalOnly, pinTainted := parsePrivacyPin(r); pinLocalOnly || pinTainted {
+			r = r.WithContext(router.WithPrivacyPin(r.Context(), pinLocalOnly, pinTainted))
+		}
 		rec := middleware.NewResponseRecorder(w)
 		// #325: echo the resolved business trace id back so the caller can
 		// correlate its own log lines with gateway call records — including
@@ -1990,6 +1996,9 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 				TotalTokens:   entry.TotalTokens,
 				CachedTokens:  entry.CachedTokens,
 				TraceID:       entry.TraceID,
+				// #800: the routing receipt stamped at the Decide call
+				// sites (metadata-only marshaled JSON).
+				RouteReceipt: entry.RouteReceipt,
 			}
 			// #790: stamp task context only for trusted callers — the key
 			// name on the entry is the gateway-authoritative identity.

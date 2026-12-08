@@ -273,6 +273,20 @@ Idempotency: the same `X-Fusion-Idempotency-Key` with the same usage signature i
 | `correlation.trusted_task_keys` | [] | API key names allowed to pass task-context headers (master key always trusted) |
 
 
+### Privacy routing constraints (gateway#800, RFC-012 2b)
+
+Routing honors a per-request privacy pin BEFORE the routing chain: the allowed backend set is computed first, then health/affinity/congestion/capability apply within it. `X-Fusion-Privacy: local_only` (honored from any authenticated caller — a self-restriction) and `X-Fusion-Data-Taint: tainted` (honored only from the master key or `correlation.trusted_task_keys`) permanently exclude the public cloud; with `allow_trusted_lan: true` the distributed.peers whitelist stays selectable inside the same trust boundary. When no allowed backend is available the request is rejected with `429 privacy_no_allowed_backend` + `Retry-After` (queue-locally semantics) — it NEVER falls out of the allowed set, and retries re-run the whole gate. The qualified-model lock (`backend/model` ids) re-checks the same set before pinning local→cloud.
+
+Every decision records a metadata-only routing receipt (decision + rejected-candidate reasons + pre-dispatch decision latency in `decide_ms`, acceptance target 50ms + the pricing `price_version`) on the `X-Fusion-Route-Receipt` response header, the `route_receipt` request-log field, and the correlation row. The receipt shape carries no prompt or completion content by construction. Backends without a `pricing.backend_rates` entry are flagged `unpriced` in the receipt and excluded from automatic cost comparison; pricing supports per-million-token rates or a GPU-seconds × node rate.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.privacy_constraints.enabled` | false | Enable the privacy allowed-backend-set gate |
+| `routing.privacy_constraints.allow_trusted_lan` | true | When a pin excludes the cloud, keep the distributed.peers whitelist selectable |
+| `pricing.price_version` | "" | Version label stamped on every routing receipt |
+| `pricing.backend_rates` | {} | Per-backend-class rates: `input_per_mtok` / `output_per_mtok` (USD per million tokens) or `gpu_rate_per_sec` (USD per GPU-second) |
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.

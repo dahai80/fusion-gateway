@@ -36,6 +36,11 @@ type RequestLog struct {
     ChannelType  string `json:"channel_type"`
     RouteReason  string `json:"route_reason"`
 
+    // RouteReceipt (RFC-012 2b, gateway#800): marshaled routing receipt —
+    // decision + rejected-candidate reasons + decision latency + pricing
+    // version. Metadata only by construction (never prompt content).
+    RouteReceipt string `json:"route_receipt,omitempty"`
+
     ProjectID    string `json:"project_id,omitempty"`
     ChatID       string `json:"chat_id,omitempty"`
     SpaceID      string `json:"space_id,omitempty"`

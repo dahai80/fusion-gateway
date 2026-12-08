@@ -176,7 +176,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 
     // §13.2: qualified model pin (mirror /v1/chat/completions; cloud_models
     // guard still outranks a cloud pin, AC17).
-    decision = s.applyQualifiedModelLock(modelIdent, decision)
+    decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
+    stampRouteReceipt(ctx, w, decision)
 
     if decision.Rejected {
         slog.Info("anthropic request blocked by route rejection", "model", antReq.Model, "reason", decision.Reason, "detail", decision.RejectDetail)

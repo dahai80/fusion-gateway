@@ -1,6 +1,7 @@
 package server
 
 import (
+    "context"
     "log/slog"
     "net/http"
     "strings"
@@ -61,7 +62,7 @@ func stampModelIdentity(r *http.Request, res config.ResolvedModel) {
 // (AC17: the guard is a safety rail, not a suggestion). A pinned backend
 // missing from the pool is a hard 503-style rejection rather than a
 // silent divert to another provider.
-func (s *Server) applyQualifiedModelLock(res config.ResolvedModel, decision *router.RouteDecision) *router.RouteDecision {
+func (s *Server) applyQualifiedModelLock(ctx context.Context, res config.ResolvedModel, decision *router.RouteDecision) *router.RouteDecision {
     if decision == nil || res.Backend == "" {
         return decision
     }
@@ -90,6 +91,18 @@ func (s *Server) applyQualifiedModelLock(res config.ResolvedModel, decision *rou
     // cloud backend (AC17).
     if !router.ModelAllowedByCloudList(res.Bare, s.cfg.Config.Routing.CloudModels) {
         slog.Warn("qualified model lock to cloud blocked by cloud_models allowlist, keeping engine decision",
+            "qualified", res.Qualified(),
+            "engine_backend", string(decision.Backend),
+        )
+        return decision
+    }
+
+    // #800: the privacy pin (X-Fusion-Privacy: local_only / a trusted
+    // X-Fusion-Data-Taint) permanently excludes the public cloud — it
+    // outranks the pin, same as the allowlist above. Keep the engine's
+    // decision; the receipt already records the exclusion.
+    if !router.PrivacyCloudAllowed(ctx, config.GetSnapshot()) {
+        slog.Warn("qualified model lock to cloud blocked by privacy pin, keeping engine decision",
             "qualified", res.Qualified(),
             "engine_backend", string(decision.Backend),
         )

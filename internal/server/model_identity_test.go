@@ -58,7 +58,7 @@ func TestApplyQualifiedModelLock_CloudPin(t *testing.T) {
     s := newTestServerIdentity()
     res := config.ResolveModel("glm-cloud/glm-5", s.cfg.Config.Backends, s.cfg.Config.Models)
     engineDecision := &router.RouteDecision{Backend: router.CloudBackend, Reason: "token_budget"}
-    locked := s.applyQualifiedModelLock(res, engineDecision)
+    locked := s.applyQualifiedModelLock(context.Background(), res, engineDecision)
     if locked.Backend != router.CloudBackend || locked.CloudTarget != "glm-cloud" {
         t.Fatalf("expected cloud/glm-cloud pin, got %s/%q", locked.Backend, locked.CloudTarget)
     }
@@ -74,7 +74,7 @@ func TestApplyQualifiedModelLock_UnknownBackend(t *testing.T) {
     res := config.ResolveModel("ghost/m", s.cfg.Config.Backends, s.cfg.Config.Models)
     // "ghost" is in Backends but NOT registered in the pool — the runtime
     // membership check must reject.
-    locked := s.applyQualifiedModelLock(res, &router.RouteDecision{Backend: router.CloudBackend, Reason: "x"})
+    locked := s.applyQualifiedModelLock(context.Background(), res, &router.RouteDecision{Backend: router.CloudBackend, Reason: "x"})
     if !locked.Rejected {
         t.Fatalf("expected rejection for pool-missing backend, got %+v", locked)
     }
@@ -87,7 +87,7 @@ func TestApplyQualifiedModelLock_GuardWins(t *testing.T) {
     s.cfg.Config.Routing.CloudModels = []string{"qwen*"}
     res := config.ResolveModel("glm-cloud/glm-5", s.cfg.Config.Backends, s.cfg.Config.Models)
     localDecision := &router.RouteDecision{Backend: router.LocalBackend, Reason: "cloud_models_allowlist_miss"}
-    locked := s.applyQualifiedModelLock(res, localDecision)
+    locked := s.applyQualifiedModelLock(context.Background(), res, localDecision)
     if locked.Backend != router.LocalBackend {
         t.Fatalf("guard must outrank pin, got %s", locked.Backend)
     }
@@ -98,7 +98,7 @@ func TestApplyQualifiedModelLock_NoPinPassthrough(t *testing.T) {
     s := newTestServerIdentity()
     res := config.ResolveModel("glm-5", s.cfg.Config.Backends, s.cfg.Config.Models)
     d := &router.RouteDecision{Backend: router.LocalBackend, Reason: "r"}
-    locked := s.applyQualifiedModelLock(res, d)
+    locked := s.applyQualifiedModelLock(context.Background(), res, d)
     if locked != d || locked.Reason != "r" {
         t.Fatalf("bare model must not mutate decision: %+v", locked)
     }

@@ -59,6 +59,12 @@ type Record struct {
     AttemptID      string `json:"attempt_id,omitempty"`
     Arm            string `json:"arm,omitempty"`
     IdempotencyKey string `json:"idempotency_key,omitempty"`
+
+    // RouteReceipt (RFC-012 2b, gateway#800): marshaled routing receipt —
+    // decision + rejected-candidate reasons, decision latency (pre-dispatch,
+    // excludes model TTFT) and the pricing version. Metadata only by
+    // construction; the receipt type has no content-bearing field.
+    RouteReceipt string `json:"route_receipt,omitempty"`
 }
 
 // AggregateRow is one (day, model, tenant) rollup for the admin read API.

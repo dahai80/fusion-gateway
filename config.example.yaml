@@ -154,6 +154,18 @@ routing:
     negotiation:
         route_header: "X-Fusion-Route"
         route_header_value: "gateway-decision"
+    # #800 (RFC-012 2b): privacy allowed-backend-set. When enabled, the
+    # X-Fusion-Privacy: local_only header (any authenticated caller) and a
+    # trusted X-Fusion-Data-Taint: tainted header (master key or
+    # correlation.trusted_task_keys only) permanently exclude the public
+    # cloud; with allow_trusted_lan the distributed.peers whitelist stays
+    # selectable. No allowed node -> 429 privacy_no_allowed_backend +
+    # Retry-After (never cloud egress). Each decision records a metadata-only
+    # routing receipt (X-Fusion-Route-Receipt header + route_receipt column).
+    privacy_constraints:
+        enabled: false
+        allow_trusted_lan: true
+
     intent_classifier:
         enabled: false                       # D4 semantic intent layer (issue #22)
         type: "router_light"                 # #191: "router_light" (1B LoRA, 30-50ms) or "laya" (sub-15ms via /v1/laya/decide)
@@ -1034,3 +1046,23 @@ token_economy:
   # Per-call introspect timeout in seconds (default 3). Raise when identity
   # sits behind a WAN tunnel (cross-region replica).
   introspect_timeout_secs: 3
+
+# #800 (RFC-012 2b): routing pricing table. price_version stamps every
+# routing receipt so cost comparisons stay comparable across price changes.
+# backend_rates keys are backend classes ("local", "cloud", "cluster") or
+# concrete backend names; a cluster node bills at the "cluster" rate.
+# Token rates are USD per million tokens; gpu_rate_per_sec is USD per
+# GPU-second (local MLX billing). Backends without any rate are excluded
+# from automatic cost comparison (flagged "unpriced" in the receipt).
+pricing:
+  price_version: ""
+  backend_rates: {}
+  # backend_rates:
+  #   local:
+  #     gpu_rate_per_sec: 0.0004
+  #   cluster:
+  #     input_per_mtok: 0.10
+  #     output_per_mtok: 0.20
+  #   openai:
+  #     input_per_mtok: 2.50
+  #     output_per_mtok: 10.00
