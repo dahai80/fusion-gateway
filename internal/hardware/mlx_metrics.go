@@ -97,6 +97,9 @@ func parsePrometheusMetrics(data string, m *HardwareMetrics) {
         case "fusion_mlx_requests_waiting":
             // #805 stage 3: scheduler waiting depth, additive across models.
             m.MLXRequestsWaiting += int(val)
+        case "fusion_mlx_training_active":
+            // fusion-mlx#1943: 1 while a trainer job holds the engine.
+            m.MLXTrainingActive = val > 0
         case "fusion_mlx_ttft_p95_seconds":
             // #805 stage 3: worst TTFT p95 across model series (float value
             // — extractMetricValue parses uint64, so read the token here).

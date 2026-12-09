@@ -1735,6 +1735,7 @@ func TestParsePrometheusMetrics_CongestionSignals(t *testing.T) {
 fusion_mlx_requests_waiting{model="m2"} 3
 fusion_mlx_ttft_p95_seconds{model="m1"} 1.25
 fusion_mlx_ttft_p95_seconds{model="m2"} 6.5
+fusion_mlx_training_active 1
 `
     var m HardwareMetrics
     parsePrometheusMetrics(input, &m)
@@ -1743,5 +1744,18 @@ fusion_mlx_ttft_p95_seconds{model="m2"} 6.5
     }
     if m.MLXTTFTP95Seconds != 6.5 {
         t.Errorf("MLXTTFTP95Seconds: got %f, want 6.5 (max across models)", m.MLXTTFTP95Seconds)
+    }
+    if !m.MLXTrainingActive {
+        t.Error("MLXTrainingActive: got false, want true")
+    }
+}
+
+// TestParsePrometheusMetrics_TrainingActiveAbsent: engines without the
+// fusion-mlx#1943 gauge keep MLXTrainingActive false (no behavior change).
+func TestParsePrometheusMetrics_TrainingActiveAbsent(t *testing.T) {
+    var m HardwareMetrics
+    parsePrometheusMetrics("fusion_mlx_requests_waiting{model=\"m1\"} 1\n", &m)
+    if m.MLXTrainingActive {
+        t.Error("MLXTrainingActive must default false when the series is absent")
     }
 }
