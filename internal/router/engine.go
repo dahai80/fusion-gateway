@@ -72,6 +72,11 @@ type RouteDecision struct {
     // PriceVersion identifies the pricing table used for the receipt's
     // priced/unpriced verdicts (RFC-012 2b: price versions are recorded).
     PriceVersion string
+    // EstCostUSD (#804): pre-dispatch equivalent-cost estimate for the
+    // picked backend from the tokenizer budget (RFC-012 formula, cached
+    // tokens = 0 — a conservative upper bound). 0 when unpriced or when
+    // the backend prices only against post-dispatch GPU wall seconds.
+    EstCostUSD float64
 }
 
 type RouteRequest struct {
@@ -981,7 +986,8 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     }
     decision.Receipt = receipt
     decision.PriceVersion = priceVersion
-    decision.DecideMS = float64(time.Since(started).Microseconds()) / 1000.0
+    decision.EstCostUSD = estimatePickedCost(ctx, cfg, decision)
+    decision.DecideMS = float64(time.Since(started).Nanoseconds()) / 1e6
     if ms := decision.DecideMS; ms > 50 {
         slog.Warn("routing decision latency above acceptance target",
             "decide_ms", ms, "reason", decision.Reason)

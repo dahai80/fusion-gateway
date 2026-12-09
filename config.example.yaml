@@ -1052,7 +1052,9 @@ token_economy:
 # backend_rates keys are backend classes ("local", "cloud", "cluster") or
 # concrete backend names; a cluster node bills at the "cluster" rate.
 # Token rates are USD per million tokens; gpu_rate_per_sec is USD per
-# GPU-second (local MLX billing). Backends without any rate are excluded
+# GPU-second (local MLX billing). cached_input_per_mtok (#804) prices the
+# prompt-cache-hit subset of input tokens; unset/0 bills cache reads at
+# the full input rate. Backends without any rate are excluded
 # from automatic cost comparison (flagged "unpriced" in the receipt).
 pricing:
   price_version: ""
@@ -1062,7 +1064,9 @@ pricing:
   #     gpu_rate_per_sec: 0.0004
   #   cluster:
   #     input_per_mtok: 0.10
+  #     cached_input_per_mtok: 0.01
   #     output_per_mtok: 0.20
   #   openai:
   #     input_per_mtok: 2.50
+  #     cached_input_per_mtok: 1.25
   #     output_per_mtok: 10.00

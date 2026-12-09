@@ -58,11 +58,12 @@ func privacyPinForSink(r *http.Request, keyName string, isMaster bool, trustedKe
 // ReceiptEntry shape has no content-bearing field (engine-side guarantee),
 // so this can never carry prompt or completion text.
 type routeReceiptPayload struct {
-    Decision     string                 `json:"decision"`
-    Reason       string                 `json:"reason"`
-    DecideMS     float64                `json:"decide_ms"`
-    PriceVersion string                 `json:"price_version,omitempty"`
-    Receipt      []router.ReceiptEntry  `json:"receipt,omitempty"`
+    Decision       string                `json:"decision"`
+    Reason         string                `json:"reason"`
+    DecideMS       float64               `json:"decide_ms"`
+    PriceVersion   string                `json:"price_version,omitempty"`
+    EstCostUSD     float64               `json:"estimated_cost_usd,omitempty"`
+    Receipt        []router.ReceiptEntry `json:"receipt,omitempty"`
 }
 
 // stampRouteReceipt (RFC-012 2b, gateway#800): record the routing receipt on
@@ -79,6 +80,7 @@ func stampRouteReceipt(ctx context.Context, w http.ResponseWriter, decision *rou
         Reason:       decision.Reason,
         DecideMS:     decision.DecideMS,
         PriceVersion: decision.PriceVersion,
+        EstCostUSD:   decision.EstCostUSD,
         Receipt:      decision.Receipt,
     })
     if err != nil {
