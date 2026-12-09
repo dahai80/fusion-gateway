@@ -987,7 +987,7 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     decision.Receipt = receipt
     decision.PriceVersion = priceVersion
     decision.EstCostUSD = estimatePickedCost(ctx, cfg, decision)
-    decision.DecideMS = float64(time.Since(started).Microseconds()) / 1000.0
+    decision.DecideMS = float64(time.Since(started).Nanoseconds()) / 1e6
     if ms := decision.DecideMS; ms > 50 {
         slog.Warn("routing decision latency above acceptance target",
             "decide_ms", ms, "reason", decision.Reason)
