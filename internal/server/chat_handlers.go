@@ -227,10 +227,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         decision = multimodalDecision
     } else {
         routeReq := &router.RouteRequest{
-            Model:   req.Model,
-            Text:    textContent,
-            Stream:  req.Stream,
-            SpaceID: adapter.SpaceIDFromContext(ctx),
+            Model:        req.Model,
+            Text:         textContent,
+            Stream:       req.Stream,
+            SpaceID:      adapter.SpaceIDFromContext(ctx),
+            HarnessState: harnessStateFromReq(r),
         }
         decision = s.router.Decide(ctx, routeReq)
     }
@@ -1238,6 +1239,8 @@ streamDone:
 
     // Cost tracking for stream (#159: record + charge quota in one sink)
     s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+    // #805 stage 2: feed the warm-prefix table from the stream's cache hits.
+    s.recordWarmPrefix(ctx, req.Model, cachedTokens)
 }
 
 func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter, provider adapter.Provider, req *adapter.ChatRequest, decision *router.RouteDecision, budget tokenizer.TokenBudget, start time.Time, tenantName string) {
@@ -1589,6 +1592,8 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // meaning without a chunk stream, so only TTFT lands.
         stampTimingMetrics(logEntry, nil, resp.Usage.CompletionTokens, float64(duration)/float64(time.Millisecond))
     }
+    // #805 stage 2: feed the warm-prefix table from the response cache hits.
+    s.recordWarmPrefix(ctx, req.Model, resp.Usage.CachedTokenCount())
     observability.RecordLatencyMetrics(string(decision.Backend), req.Model, duration.Seconds(), 0)
 
     // Latency tracking
@@ -1703,9 +1708,10 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     }
 
     routeReq := &router.RouteRequest{
-        Model:  chatReq.Model,
-        Text:   textContent,
-        Stream: chatReq.Stream,
+        Model:        chatReq.Model,
+        Text:         textContent,
+        Stream:       chatReq.Stream,
+        HarnessState: harnessStateFromReq(r),
     }
     decision := s.router.Decide(ctx, routeReq)
 

@@ -1729,3 +1729,19 @@ fusion_mlx_models_loaded_extra_total 99
         t.Errorf("MLXModelsLoaded: got %d, want 2 (similar-name series must not bleed in)", m.MLXModelsLoaded)
     }
 }
+
+func TestParsePrometheusMetrics_CongestionSignals(t *testing.T) {
+    input := `fusion_mlx_requests_waiting{model="m1"} 2
+fusion_mlx_requests_waiting{model="m2"} 3
+fusion_mlx_ttft_p95_seconds{model="m1"} 1.25
+fusion_mlx_ttft_p95_seconds{model="m2"} 6.5
+`
+    var m HardwareMetrics
+    parsePrometheusMetrics(input, &m)
+    if m.MLXRequestsWaiting != 5 {
+        t.Errorf("MLXRequestsWaiting: got %d, want 5 (summed across models)", m.MLXRequestsWaiting)
+    }
+    if m.MLXTTFTP95Seconds != 6.5 {
+        t.Errorf("MLXTTFTP95Seconds: got %f, want 6.5 (max across models)", m.MLXTTFTP95Seconds)
+    }
+}

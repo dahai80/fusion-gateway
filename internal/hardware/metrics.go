@@ -32,6 +32,11 @@ type HardwareMetrics struct {
     MLXModelsLoaded        int
     MLXRequestsTotal       uint64
     MLXInferenceQueueDepth int
+    // RFC-012 stage 3 (#805): local congestion signals — scheduler waiting
+    // queue depth (summed across models) and worst TTFT p95 (max across
+    // model series). Zero when fusion-mlx does not expose the series.
+    MLXRequestsWaiting int
+    MLXTTFTP95Seconds  float64
 
     // SpecMetrics (#752 R3): speculative-decode telemetry series scraped from
     // fusion-mlx /metrics — every dspark_serve_* / inkling2_serve_* metric

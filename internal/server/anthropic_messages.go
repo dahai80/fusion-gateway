@@ -171,7 +171,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         }
         decision = mmDecision
     } else {
-        decision = s.router.Decide(ctx, &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream})
+        decision = s.router.Decide(ctx, &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), HarnessState: harnessStateFromReq(r)})
     }
 
     // §13.2: qualified model pin (mirror /v1/chat/completions; cloud_models
@@ -351,6 +351,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
                     logEntry.TotalTokens = logEntry.InputTokens + logEntry.OutputTokens
                     if cachedTok > 0 {
                         logEntry.CachedTokens = cachedTok
+                        // #805 stage 2: warm-prefix feedback (bridge stream path).
+                        s.recordWarmPrefix(ctx, antReq.Model, cachedTok)
                     }
                     slog.Debug("anthropic bridge path stamped stream usage",
                         "input_tokens", logEntry.InputTokens, "output_tokens", logEntry.OutputTokens,
@@ -527,6 +529,8 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         logEntry.TotalTokens = fullInput + resp.Usage.OutputTokens
         // #421: upstream prompt-cache hits (cache_read_input_tokens).
         logEntry.CachedTokens = resp.Usage.CacheReadInputTokens
+        // #805 stage 2: warm-prefix feedback for the next turn of this session.
+        s.recordWarmPrefix(ctx, req.Model, resp.Usage.CacheReadInputTokens)
         // Plan §5.2 non-stream: the aggregated wait IS the first token.
         durationMS := float64(time.Since(start)) / float64(time.Millisecond)
         stampTimingMetrics(logEntry, nil, resp.Usage.OutputTokens, durationMS)
@@ -660,6 +664,8 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         logEntry.OutputTokens = usageOutput
         logEntry.TotalTokens = fullInput + usageOutput
         logEntry.CachedTokens = usageCached
+        // #805 stage 2: warm-prefix feedback for the next turn of this session.
+        s.recordWarmPrefix(ctx, req.Model, usageCached)
     }
     // captureEventUsage reads usage from both shapes the Anthropic wire format
     // uses: top-level "usage" (message_delta carries output_tokens there) and

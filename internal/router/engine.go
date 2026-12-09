@@ -91,6 +91,11 @@ type RouteRequest struct {
     Tools   interface{}
     Type    RequestType
     SpaceID string
+    // HarnessState (#805): transition context from the calling harness via
+    // X-Fusion-Harness-State. "degrade" escalates the request to cloud
+    // (RFC stage 4b) when rfc_stages are enabled — the harness has seen
+    // repeated local failures and needs a stronger model to break the loop.
+    HarnessState string
 }
 
 type ClusterSelector interface {
@@ -151,6 +156,11 @@ type Engine struct {
     cfg             *config.ConfigSnapshot
     hwCollector     *hardware.Collector
     breakers        map[string]*CircuitBreaker
+    // #805 RFC stage 2: per-(session, model) warm KV prefix memory, fed
+    // from response usage (RecordWarmPrefix) and read by the warm-prefix
+    // affinity stage. Bounded at warmPrefixCap entries (rfc_stages_805.go).
+    warmMu      sync.RWMutex
+    warmPrefix  map[warmKey]int64
     // nodeBreakers holds a per-node circuit breaker keyed by node ID (RR5,
     // audit P1). The prior design had a single "cluster" breaker: one bad
     // node's failures accumulated into it and tripped the whole cluster,
@@ -950,8 +960,18 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     // decideLocked runs under breakerMu (breaker reads); wiring reads come
     // from the pre-captured snap, so breakerMu is the ONLY lock held here.
     var trips []string
+    // #805: RFC-012 stages 2-4 run after the allowed-set gate and before
+    // the legacy chain. A stage decision still passes through enforcePrivacy
+    // (defense in depth — the stages already consult the allowed set).
+    stageD, stageCtx := e.rfcStagesDecision(ctx, cfg, req, set, &receipt)
+    ctx = stageCtx
     e.breakerMu.RLock()
-    decision := e.decideLocked(ctx, cfg, req, &trips, intentResult, snap)
+    var decision *RouteDecision
+    if stageD != nil {
+        decision = stageD
+    } else {
+        decision = e.decideLocked(ctx, cfg, req, &trips, intentResult, snap)
+    }
     // #800: enforce the allowed set INSIDE the same RLock — the conversion
     // may need tryClusterLocked (breakerMu held) and must see the same
     // breaker state the chain just used.
@@ -1536,7 +1556,10 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
         return &RouteDecision{Backend: LocalBackend, Reason: "empty_prompt_local"}
     }
 
-    if budget.InputTokens > cfg.Config.Routing.TokenThreshold {
+    // #805: the RFC 32-64K default-stay-local band suppresses the P3
+    // token-budget divert — the RFC pins that context range to local by
+    // default (only the escalation knee above the band leaves local).
+    if budget.InputTokens > cfg.Config.Routing.TokenThreshold && !rfcStayLocalFromCtx(ctx) {
         decision := &RouteDecision{Backend: CloudBackend, Reason: "token_budget_exceeded"}
         if cfg.Config.Routing.TokenTiers.Enabled {
             decision.CloudTarget = resolveCloudByTier(budget, cfg.Config.Routing.TokenTiers)

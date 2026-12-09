@@ -26,3 +26,22 @@ func Test804_BackendRatesValidation(t *testing.T) {
         t.Fatalf("valid backend_rates must pass: %v", err)
     }
 }
+
+// Test805_RFCStagesValidation: the stay-local band must sit below the
+// escalation knee when the stages are enabled; non-negative thresholds.
+func Test805_RFCStagesValidation(t *testing.T) {
+    cfg := DefaultConfig()
+    cfg.Routing.RFCStages.Enabled = true
+    cfg.Routing.RFCStages.StayLocalBandMinTokens = 65536
+    cfg.Routing.RFCStages.EscalationContextTokens = 32768
+    err := validate(&cfg)
+    if err == nil || !strings.Contains(err.Error(), "stay_local_band_min_tokens") {
+        t.Fatalf("band above escalation knee must be rejected, got: %v", err)
+    }
+
+    cfg.Routing.RFCStages.StayLocalBandMinTokens = 32768
+    cfg.Routing.RFCStages.EscalationContextTokens = 65536
+    if err := validate(&cfg); err != nil {
+        t.Fatalf("sane rfc_stages must pass: %v", err)
+    }
+}

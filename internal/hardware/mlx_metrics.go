@@ -94,6 +94,17 @@ func parsePrometheusMetrics(data string, m *HardwareMetrics) {
             m.MLXRequestsTotal += val
         case "fusion_mlx_inference_queue_depth":
             m.MLXInferenceQueueDepth += int(val)
+        case "fusion_mlx_requests_waiting":
+            // #805 stage 3: scheduler waiting depth, additive across models.
+            m.MLXRequestsWaiting += int(val)
+        case "fusion_mlx_ttft_p95_seconds":
+            // #805 stage 3: worst TTFT p95 across model series (float value
+            // — extractMetricValue parses uint64, so read the token here).
+            if parts := strings.Fields(line); len(parts) >= 2 {
+                if f, err := strconv.ParseFloat(parts[len(parts)-1], 64); err == nil && f > m.MLXTTFTP95Seconds {
+                    m.MLXTTFTP95Seconds = f
+                }
+            }
         default:
             // #752 R3: speculative-decode telemetry (dspark_serve /
             // inkling2_serve series — per-request accept counts, cycles).
