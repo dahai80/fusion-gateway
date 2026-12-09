@@ -83,7 +83,36 @@ type AnthropicTool struct {
     Type        string          `json:"type,omitempty"`
     Name        string          `json:"name"`
     Description string          `json:"description,omitempty"`
-    InputSchema json.RawMessage `json:"input_schema"`
+    // omitempty (#811): server-side tools carry no input_schema; emitting
+    // "input_schema":null for them would make strict upstreams reject.
+    InputSchema json.RawMessage `json:"input_schema,omitempty"`
+    // Extra (#811): verbatim passthrough fields for server-side tool
+    // entries (max_uses, web_search config, ...) — merged on top of the
+    // base fields at marshal time. Empty for function tools.
+    Extra map[string]json.RawMessage `json:"-"`
+}
+
+// MarshalJSON merges the Extra passthrough fields into the base tool
+// object without overwriting any base field.
+func (t AnthropicTool) MarshalJSON() ([]byte, error) {
+    type alias AnthropicTool
+    b, err := json.Marshal(alias(t))
+    if err != nil {
+        return nil, err
+    }
+    if len(t.Extra) == 0 {
+        return b, nil
+    }
+    m := map[string]json.RawMessage{}
+    if err := json.Unmarshal(b, &m); err != nil {
+        return nil, err
+    }
+    for k, v := range t.Extra {
+        if _, exists := m[k]; !exists {
+            m[k] = v
+        }
+    }
+    return json.Marshal(m)
 }
 
 type AnthropicThinkingConfig struct {
@@ -761,7 +790,36 @@ func OpenAIToAnthropic(req *ChatRequest) *AnthropicRequest {
                 toolMap, ok := t.(map[string]interface{})
                 if !ok { continue }
                 fn, ok := toolMap["function"].(map[string]interface{})
-                if !ok { continue }
+                if !ok {
+                    // #811: non-function tool entries are Anthropic
+                    // server-side tools (web_search_20250305,
+                    // computer_20250124, text_editor_*) or provider-native
+                    // types — pass them through verbatim instead of
+                    // dropping silently.
+                    typ, _ := toolMap["type"].(string)
+                    name, _ := toolMap["name"].(string)
+                    if typ == "" || name == "" {
+                        slog.Warn("anthropic request conversion: dropping unrecognized tool entry (no function/type+name shape)",
+                            "entry_type", typ)
+                        continue
+                    }
+                    raw, mErr := json.Marshal(toolMap)
+                    if mErr != nil {
+                        slog.Warn("anthropic request conversion: server tool marshal failed, dropping", "error", mErr)
+                        continue
+                    }
+                    extra := map[string]json.RawMessage{}
+                    if uErr := json.Unmarshal(raw, &extra); uErr != nil {
+                        slog.Warn("anthropic request conversion: server tool unmarshal failed, dropping", "error", uErr)
+                        continue
+                    }
+                    antReq.Tools = append(antReq.Tools, AnthropicTool{
+                        Type:  typ,
+                        Name:  name,
+                        Extra: extra,
+                    })
+                    continue
+                }
                 name, _ := fn["name"].(string)
                 desc, _ := fn["description"].(string)
                 schema, _ := fn["parameters"].(json.RawMessage)
@@ -970,6 +1028,14 @@ func AnthropicToOpenAIChatRequest(antReq *AnthropicRequest) *ChatRequest {
     if len(antReq.Tools) > 0 {
         var tools []interface{}
         for _, t := range antReq.Tools {
+            if t.Type != "" && t.Type != "function" {
+                // #811: server-side tools have no OpenAI function shape;
+                // emitting them as type:function with a null schema would
+                // hand the upstream a broken tool.
+                slog.Warn("anthropic-to-openai conversion: skipping server-side tool (no function equivalent)",
+                    "tool_type", t.Type, "tool_name", t.Name)
+                continue
+            }
             tools = append(tools, map[string]interface{}{
                 "type": "function",
                 "function": map[string]interface{}{
