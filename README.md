@@ -287,6 +287,25 @@ Every decision records a metadata-only routing receipt (decision + rejected-cand
 | `pricing.backend_rates` | {} | Per-backend-class rates: `input_per_mtok` / `output_per_mtok` (USD per million tokens) or `gpu_rate_per_sec` (USD per GPU-second); `cached_input_per_mtok` (#804) prices the prompt-cache-hit subset of input — unset bills cache reads at the full input rate |
 
 
+### RFC decision stages (gateway#805, RFC-012 stages 2–4)
+
+Below the privacy allowed-set gate, four RFC decision stages run before the legacy P0–P7 chain. Opt-in (`routing.rfc_stages.enabled`, default off — disabled means byte-identical legacy behavior); every stage consults the allowed set, records its verdict on the routing receipt, and its picks still pass the privacy enforcement (defense in depth):
+
+1. **Capability escalation** — predicted context ≥ `escalation_context_tokens` (default 64K, the local small-model attention knee) routes to cloud.
+2. **Harness DEGRADE escalation** — `X-Fusion-Harness-State: degrade` (the calling harness reports repeated local failures) escalates to cloud.
+3. **Local congestion divert** — fusion-mlx `/metrics` scheduler waiting queue ≥ `congestion_queue_depth` (default 4) or TTFT p95 ≥ `congestion_ttft_threshold_secs` (default 5) diverts to cloud.
+4. **Warm-prefix affinity** — a session whose last response reported more than `warm_prefix_min_tokens` (default 8K) prompt-cache hits sticks to local fusion-mlx (the gateway tracks per-(session, model) cache hits from response usage; switching would drop the warm KV prefix and pay a full re-prefill). Inside the stay-local band (`stay_local_band_min_tokens` 32K to the escalation knee) the token-budget divert is suppressed so long multi-turn contexts default to local.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.rfc_stages.enabled` | false | Enable the RFC-012 decision stages below the privacy gate |
+| `routing.rfc_stages.warm_prefix_min_tokens` | 8192 | Cached-prefix size above which a session pins local |
+| `routing.rfc_stages.congestion_queue_depth` | 4 | fusion-mlx waiting requests that trigger a divert |
+| `routing.rfc_stages.congestion_ttft_threshold_secs` | 5 | fusion-mlx TTFT p95 that triggers a divert |
+| `routing.rfc_stages.escalation_context_tokens` | 65536 | Predicted context that escalates to cloud |
+| `routing.rfc_stages.stay_local_band_min_tokens` | 32768 | Lower bound of the default-stay-local band (suppresses the token-budget divert up to the escalation knee) |
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.

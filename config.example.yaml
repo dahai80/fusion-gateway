@@ -166,6 +166,24 @@ routing:
         enabled: false
         allow_trusted_lan: true
 
+    # #805 (RFC-012 stages 2-4): decision stages between the privacy gate
+    # and the legacy P0-P7 chain. Disabled = byte-identical legacy chain.
+    #   warm_prefix: a session whose last response reported more cached
+    #     prompt tokens than warm_prefix_min_tokens sticks to local MLX.
+    #   congestion: fusion-mlx waiting queue >= congestion_queue_depth OR
+    #     TTFT p95 >= congestion_ttft_threshold_secs diverts to cloud.
+    #   escalation: context >= escalation_context_tokens (or harness
+    #     X-Fusion-Harness-State: degrade) escalates to cloud.
+    #   stay-local band: [stay_local_band_min_tokens, escalation) contexts
+    #     stay local — the token-budget divert is suppressed there.
+    rfc_stages:
+        enabled: false
+        warm_prefix_min_tokens: 8192
+        congestion_queue_depth: 4
+        congestion_ttft_threshold_secs: 5
+        escalation_context_tokens: 65536
+        stay_local_band_min_tokens: 32768
+
     intent_classifier:
         enabled: false                       # D4 semantic intent layer (issue #22)
         type: "router_light"                 # #191: "router_light" (1B LoRA, 30-50ms) or "laya" (sub-15ms via /v1/laya/decide)

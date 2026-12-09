@@ -380,6 +380,34 @@ type RoutingConfig struct {
 	BnupModel                      string                    `mapstructure:"bnup_model"`
 	BnupGrammar                    string                    `mapstructure:"bnup_grammar"`
 	PrivacyConstraints             PrivacyConstraintsConfig  `mapstructure:"privacy_constraints"`
+	RFCStages                      RFCStagesConfig           `mapstructure:"rfc_stages"`
+}
+
+// RFCStagesConfig is the routing.rfc_stages namespace (RFC-012 stages 2-4,
+// gateway#805): the decision stages that run between the privacy allowed-set
+// gate and the legacy P0-P7 chain — warm-prefix session affinity, local
+// congestion divert (queue depth / TTFT p95 from fusion-mlx /metrics),
+// capability escalation (context beyond the local attention knee, or a
+// harness DEGRADE transition), and the 32-64K default-stay-local band that
+// suppresses the token-budget divert. Opt-in: disabled = byte-identical
+// legacy chain.
+type RFCStagesConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// WarmPrefixMinTokens: a session whose last response reported more
+	// cached prompt tokens than this sticks to local fusion-mlx (switching
+	// would drop the warm KV prefix and pay a full re-prefill).
+	WarmPrefixMinTokens int64 `mapstructure:"warm_prefix_min_tokens"`
+	// Congestion divert: when fusion-mlx reports >= CongestionQueueDepth
+	// waiting requests OR a TTFT p95 above CongestionTTFTThresholdSeconds,
+	// interactive requests divert off the local backend.
+	CongestionQueueDepth        int     `mapstructure:"congestion_queue_depth"`
+	CongestionTTFTThresholdSecs float64 `mapstructure:"congestion_ttft_threshold_secs"`
+	// EscalationContextTokens: predicted context at or above this escalates
+	// to cloud (local small-model attention dilution beyond ~64K).
+	EscalationContextTokens int `mapstructure:"escalation_context_tokens"`
+	// StayLocalBandMinTokens: the [band, escalation) context range stays
+	// local by default — the token-budget divert is suppressed inside it.
+	StayLocalBandMinTokens int `mapstructure:"stay_local_band_min_tokens"`
 }
 
 // PrivacyConstraintsConfig is the routing.privacy_constraints namespace
@@ -2623,6 +2651,18 @@ func validate(cfg *Config) error {
 		}
 	}
 
+	// #805: rfc_stages band sanity — the stay-local band must sit below the
+	// escalation knee, or the two stages would fight over the same context.
+	if cfg.Routing.RFCStages.Enabled {
+		st := cfg.Routing.RFCStages
+		if st.StayLocalBandMinTokens > 0 && st.EscalationContextTokens > 0 && st.StayLocalBandMinTokens >= st.EscalationContextTokens {
+			return fmt.Errorf("routing.rfc_stages.stay_local_band_min_tokens (%d) must be below escalation_context_tokens (%d)", st.StayLocalBandMinTokens, st.EscalationContextTokens)
+		}
+		if st.WarmPrefixMinTokens < 0 || st.CongestionQueueDepth < 0 || st.CongestionTTFTThresholdSecs < 0 {
+			return fmt.Errorf("routing.rfc_stages thresholds must be >= 0")
+		}
+	}
+
 	// G3: try_quota budget window sanity.
 	switch cfg.TryQuota.ResetWindow {
 	case "", "daily", "weekly", "monthly":
@@ -3571,6 +3611,14 @@ func DefaultConfig() Config {
 			TokenThreshold:                 8000,
 			OutputInputRatioThreshold:      0.6,
 			OutputInputRatioMinInputTokens: 32,
+			RFCStages: RFCStagesConfig{
+				Enabled:                     false,
+				WarmPrefixMinTokens:         8192,
+				CongestionQueueDepth:        4,
+				CongestionTTFTThresholdSecs: 5,
+				EscalationContextTokens:     65536,
+				StayLocalBandMinTokens:      32768,
+			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,
 				Rules:   []RatioTierRule{},
