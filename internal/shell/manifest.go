@@ -1052,6 +1052,20 @@ func validateManifestExt(m config.ShellManifest) error {
         if strings.Contains(p.Route, "#") {
             return fmt.Errorf("manifest %q: page route %q must not contain '#'", m.ID, p.Route)
         }
+        // #808: three-tier entry model pass-through validation.
+        switch p.Tier {
+        case "", "primary", "settings":
+        default:
+            return fmt.Errorf("manifest %q: page %q tier %q must be primary|settings", m.ID, p.Route, p.Tier)
+        }
+        if len(p.Landmark) > 64 {
+            return fmt.Errorf("manifest %q: page %q landmark exceeds 64 chars", m.ID, p.Route)
+        }
+        for _, r := range p.Landmark {
+            if r < 0x20 || r == 0x7f {
+                return fmt.Errorf("manifest %q: page %q landmark must be printable", m.ID, p.Route)
+            }
+        }
     }
     if len(m.Notifications) > maxShellExtEntries {
         return fmt.Errorf("manifest %q: notifications exceeds %d entries", m.ID, maxShellExtEntries)
