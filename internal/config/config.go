@@ -1846,10 +1846,15 @@ type ShellSearchProvider struct {
 // prod-layer pages as a labeled subgroup and degrades to the flat list when
 // the field is absent.
 type ShellPage struct {
-	Route   string `json:"route" mapstructure:"route"`
-	Title   string `json:"title" mapstructure:"title"`
-	TitleEn string `json:"title_en,omitempty" mapstructure:"title_en"`
-	Layer   string `json:"layer,omitempty" mapstructure:"layer"`
+	Route    string `json:"route" mapstructure:"route"`
+	Title    string `json:"title" mapstructure:"title"`
+	TitleEn  string `json:"title_en,omitempty" mapstructure:"title_en"`
+	Layer    string `json:"layer,omitempty" mapstructure:"layer"`
+	// Tier + Landmark (#808, fusion-web-shell#213): three-tier entry model.
+	// Tier "settings" keeps the page out of the sidebar (command palette
+	// still indexes it); Landmark groups folded pages under one Tier-1 row.
+	Tier     string `json:"tier,omitempty" mapstructure:"tier"`
+	Landmark string `json:"landmark,omitempty" mapstructure:"landmark"`
 }
 
 // ShellNotificationSource is one notification-center poll source (shell#24);
