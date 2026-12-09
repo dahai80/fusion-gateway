@@ -109,7 +109,8 @@ func cloudUsable(cfg *config.ConfigSnapshot, req *RouteRequest) bool {
 }
 
 // congested reads the latest fusion-mlx scrape: scheduler waiting depth at
-// or above the configured cap, or TTFT p95 above the threshold.
+// or above the configured cap, TTFT p95 above the threshold, or the
+// training-active gauge set (fusion-mlx#1943).
 func congested(cfg *config.ConfigSnapshot, hw *hardware.Collector) (bool, string) {
     if hw == nil {
         return false, ""
@@ -124,6 +125,9 @@ func congested(cfg *config.ConfigSnapshot, hw *hardware.Collector) (bool, string
         ttft = 5
     }
     m := hw.Latest()
+    if st.DivertOnTrainingActive && m.MLXTrainingActive {
+        return true, "local_congestion_training"
+    }
     if m.MLXRequestsWaiting >= depth {
         return true, "local_congestion_queue"
     }
@@ -189,8 +193,9 @@ func (e *Engine) rfcStagesDecision(ctx context.Context, cfg *config.ConfigSnapsh
         return &RouteDecision{Backend: CloudBackend, Reason: "harness_degrade_escalation"}, ctx
     }
 
-    // Stage 3: local congestion divert — fusion-mlx waiting queue or TTFT
-    // p95 beyond thresholds sends interactive requests to cloud/cluster.
+    // Stage 3: local congestion divert — fusion-mlx waiting queue, TTFT
+    // p95, or the training-active gauge sends interactive requests to
+    // cloud/cluster.
     if bad, why := congested(cfg, e.hwCollector); bad && set.Cloud && cloudUsable(cfg, req) && e.localUsable(cfg, req, snap) {
         *receipt = append(*receipt, ReceiptEntry{
             Candidate: "local",

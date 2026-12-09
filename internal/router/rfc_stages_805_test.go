@@ -98,6 +98,28 @@ func Test805_CongestionTTFTDiverts(t *testing.T) {
     }
 }
 
+// Test805_CongestionTrainingDiverts: the fusion_mlx_training_active gauge
+// (fusion-mlx#1943) diverts on its own, and divert_on_training_active=false
+// opts out.
+func Test805_CongestionTrainingDiverts(t *testing.T) {
+    cfg := rfcSnapshot(t)
+    hw := hardware.NewCollector(&cfg.Config.Hardware)
+    hw.SetLatestForTest(hardware.HardwareMetrics{MLXTrainingActive: true})
+    e := NewEngine(cfg, hw)
+    e.SetLocalReady(true)
+
+    dec := e.Decide(rfcCtx(cfg, 100, 10), &RouteRequest{Model: "test-model"})
+    if dec.Backend != CloudBackend || dec.Reason != "local_congestion_training" {
+        t.Fatalf("expected training-active divert, got %+v", dec)
+    }
+
+    cfg.Config.Routing.RFCStages.DivertOnTrainingActive = false
+    dec = e.Decide(rfcCtx(cfg, 100, 10), &RouteRequest{Model: "test-model"})
+    if dec.Reason == "local_congestion_training" {
+        t.Fatalf("opt-out must not divert on training gauge, got %+v", dec)
+    }
+}
+
 // Test805_CapabilityEscalation: predicted context at or above 64K escalates
 // to cloud; local is recorded as rejected in the receipt.
 func Test805_CapabilityEscalation(t *testing.T) {

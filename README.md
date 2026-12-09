@@ -293,7 +293,7 @@ Below the privacy allowed-set gate, four RFC decision stages run before the lega
 
 1. **Capability escalation** — predicted context ≥ `escalation_context_tokens` (default 64K, the local small-model attention knee) routes to cloud.
 2. **Harness DEGRADE escalation** — `X-Fusion-Harness-State: degrade` (the calling harness reports repeated local failures) escalates to cloud.
-3. **Local congestion divert** — fusion-mlx `/metrics` scheduler waiting queue ≥ `congestion_queue_depth` (default 4) or TTFT p95 ≥ `congestion_ttft_threshold_secs` (default 5) diverts to cloud.
+3. **Local congestion divert** — fusion-mlx `/metrics` scheduler waiting queue ≥ `congestion_queue_depth` (default 4), TTFT p95 ≥ `congestion_ttft_threshold_secs` (default 5), or the `fusion_mlx_training_active` gauge set (trainer job on the engine; `divert_on_training_active` opt-out, gauge reads 0 on engines without the series — fusion-mlx#1943) diverts to cloud.
 4. **Warm-prefix affinity** — a session whose last response reported more than `warm_prefix_min_tokens` (default 8K) prompt-cache hits sticks to local fusion-mlx (the gateway tracks per-(session, model) cache hits from response usage; switching would drop the warm KV prefix and pay a full re-prefill). Inside the stay-local band (`stay_local_band_min_tokens` 32K to the escalation knee) the token-budget divert is suppressed so long multi-turn contexts default to local.
 
 | Key | Default | Meaning |
@@ -302,6 +302,7 @@ Below the privacy allowed-set gate, four RFC decision stages run before the lega
 | `routing.rfc_stages.warm_prefix_min_tokens` | 8192 | Cached-prefix size above which a session pins local |
 | `routing.rfc_stages.congestion_queue_depth` | 4 | fusion-mlx waiting requests that trigger a divert |
 | `routing.rfc_stages.congestion_ttft_threshold_secs` | 5 | fusion-mlx TTFT p95 that triggers a divert |
+| `routing.rfc_stages.divert_on_training_active` | true | Honor the `fusion_mlx_training_active` gauge (trainer job active) as a congestion divert arm |
 | `routing.rfc_stages.escalation_context_tokens` | 65536 | Predicted context that escalates to cloud |
 | `routing.rfc_stages.stay_local_band_min_tokens` | 32768 | Lower bound of the default-stay-local band (suppresses the token-budget divert up to the escalation knee) |
 

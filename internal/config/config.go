@@ -398,10 +398,15 @@ type RFCStagesConfig struct {
 	// would drop the warm KV prefix and pay a full re-prefill).
 	WarmPrefixMinTokens int64 `mapstructure:"warm_prefix_min_tokens"`
 	// Congestion divert: when fusion-mlx reports >= CongestionQueueDepth
-	// waiting requests OR a TTFT p95 above CongestionTTFTThresholdSeconds,
-	// interactive requests divert off the local backend.
+	// waiting requests OR a TTFT p95 above CongestionTTFTThresholdSeconds
+	// OR the training-active gauge is set (fusion-mlx#1943), interactive
+	// requests divert off the local backend.
 	CongestionQueueDepth        int     `mapstructure:"congestion_queue_depth"`
 	CongestionTTFTThresholdSecs float64 `mapstructure:"congestion_ttft_threshold_secs"`
+	// DivertOnTrainingActive: honor the fusion_mlx_training_active gauge as
+	// a congestion arm. True by default; the gauge reads 0 on engines that
+	// do not expose the series yet.
+	DivertOnTrainingActive bool `mapstructure:"divert_on_training_active"`
 	// EscalationContextTokens: predicted context at or above this escalates
 	// to cloud (local small-model attention dilution beyond ~64K).
 	EscalationContextTokens int `mapstructure:"escalation_context_tokens"`
@@ -3621,6 +3626,7 @@ func DefaultConfig() Config {
 				WarmPrefixMinTokens:         8192,
 				CongestionQueueDepth:        4,
 				CongestionTTFTThresholdSecs: 5,
+				DivertOnTrainingActive:      true,
 				EscalationContextTokens:     65536,
 				StayLocalBandMinTokens:      32768,
 			},

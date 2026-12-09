@@ -181,6 +181,7 @@ routing:
         warm_prefix_min_tokens: 8192
         congestion_queue_depth: 4
         congestion_ttft_threshold_secs: 5
+        divert_on_training_active: true       # fusion_mlx_training_active gauge (fusion-mlx#1943) also diverts
         escalation_context_tokens: 65536
         stay_local_band_min_tokens: 32768
 

@@ -37,6 +37,10 @@ type HardwareMetrics struct {
     // model series). Zero when fusion-mlx does not expose the series.
     MLXRequestsWaiting int
     MLXTTFTP95Seconds  float64
+    // Training-active gauge (fusion-mlx#1943, consumes gateway#805 follow-up):
+    // true while a trainer job holds the engine. False when fusion-mlx does
+    // not yet expose the series, so pre-gauge engines keep current behavior.
+    MLXTrainingActive bool
 
     // SpecMetrics (#752 R3): speculative-decode telemetry series scraped from
     // fusion-mlx /metrics — every dspark_serve_* / inkling2_serve_* metric
