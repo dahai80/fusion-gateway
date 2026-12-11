@@ -444,6 +444,9 @@ func (s *Server) registerShellRoutes(mux *http.ServeMux) {
 	// the admin role, restricted to the owner-scoped method allowlist.
 	mux.HandleFunc("POST /api/v1/office/artifacts", s.withShellSession(s.handleArtifactsOfficeRpc))
 	mux.HandleFunc("POST /api/v1/office/artifacts/", s.withShellSession(s.handleArtifactsOfficeRpc))
+	// #815: REST-style GET list on the office plane — translated to the
+	// owner-scoped artifact.list method, same session auth + stamping.
+	mux.HandleFunc("GET /api/v1/office/artifacts", s.withShellSession(s.handleArtifactsOfficeList))
 	// #271: session-gated surface for the shell Settings → API Keys page.
 	// The master key can never reach a browser, so admin-role shell users
 	// manage K2 user keys through their session; the handlers are the K2
