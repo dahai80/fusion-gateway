@@ -8,7 +8,7 @@ title: { zh: "Claude Code 工作指引", en: "Claude Code guidance" }
 audience: engineer
 status: draft
 version: 0.9.20
-updated: 2026-11-07
+updated: 2026-12-11
 owner: "@dahai"
 source_of_truth:
   - CLAUDE.md
@@ -28,6 +28,10 @@ Fusion-Gateway is a unified hybrid inference gateway for Apple Silicon local inf
 - **Hardware-aware**: Routes based on macOS memory/GPU/Swap/inference load — not just request-level rules
 - **Protocol-unified**: Full OpenAI v1 compatibility (chat/completions, completions, embeddings)
 
+## Workflow (AGENTS.md)
+
+Task execution follows `AGENTS.md` (repo `github.com/dahai80/fusion-gateway`): work arrives as GitHub issues (`gh issue view <N> --repo dahai80/fusion-gateway`), changes stay strictly within this repo (never edit other fusion-* source), and handover is `gh issue comment <N> --repo dahai80/fusion-gateway --body "Implementation complete. ..."`. Creating cross-repo fusion-* issues is allowed but must document source repo, interface contract, and blocking relationship, then link back on the parent issue. Global fusion-* rules live there too: ports are registered in `architecture/port-registry.yaml` (fusion-* range 11400–11499, register before binding), long-running processes set their process title to `fusion-<product> [role] [:port]`, and `start.sh` must support start/stop/restart/status.
+
 ## Build & Run
 
 ```bash
@@ -37,6 +41,22 @@ go build -o fusion-gateway ./cmd/gateway
 # Run (auto-starts fusion-mlx on :11434 via server.auto_start, gateway on :11432)
 ./fusion-gateway --config config.yaml
 # config flag defaults to "config.yaml" in CWD
+
+# Lifecycle via start.sh (fusion-supervisor compatible): start|stop|restart|status|log [-f]
+./start.sh start
+# Blue-green restart (#776): with server.reuse_port: true, `./start.sh restart` builds,
+# spawns a handover instance (FUSION_GW_HANDOVER=1), waits until the new pid owns the
+# SO_REUSEPORT listener + /healthz answers, then SIGTERMs the old pid — zero client
+# outage. Handover failure falls back to classic stop;start.
+# Canonical artifact path (#582): always build to and run from repo-root ./fusion-gateway —
+# start.sh rebuilds it when source is newer; pointing deploys at other paths creates
+# divergent stale binaries. Verify identity with `./fusion-gateway --version`.
+
+# Secrets load from .env next to the script (git-ignored); real env always wins.
+# With persistence.enabled=true, FUSION_GW_PG_DSN (Postgres) is REQUIRED at startup —
+# start.sh preflights and refuses to launch without it. The persist sink is built once
+# at startup: flipping persistence.enabled via hot-reload logs an ERROR and persists
+# nothing until restart.
 
 # Test
 go test ./... -v
@@ -52,11 +72,6 @@ go vet ./...
 
 # Race detector (CI runs this; catches RWMutex-across-I/O, slot double-release)
 go test ./... -count=1 -race
-
-# Single package / single test
-go test ./internal/router/... -v
-go test -run TestTokenBudget -v           # any package
-go test -run TestDecide ./internal/router/ -v   # scoped to a package
 ```
 
 The binary embeds the admin dashboard frontend via `go:embed` (`internal/admin/ui/embed.go` → `dist/*`). A built `dist/` is checked in, so a plain `go build` works without Node. To rebuild the UI: `cd web/admin && npm install && npm run build` (Vite + TS, outputs to `web/admin/dist`), then copy into `internal/admin/ui/dist`.
@@ -131,6 +146,12 @@ Priority chain (`decideLocked`), high to low:
 
 `ConfigSnapshot` is read from context (`config.SnapshotFromContext`) inside `Decide`, so hot-reloaded config takes effect on the next request without re-creating the engine.
 
+### Cluster, cache, persistence
+
+- `internal/cluster/` — multi-node cluster: mDNS discovery (`discovery.go`), master-client pool + strategy (`master_pool.go`, `master_client.go`), request sharding (`shard.go`), node adapter. The router's P0 fallback path (`tryClusterLocked`) routes to cluster nodes when the local breaker is open.
+- `internal/cache/` — semantic cache (`semantic.go`) with background eviction + warmup (`warmup.go`); in-memory backend or Redis (`redis.go`).
+- `internal/persist/` — optional PostgreSQL persistence (`persistence.enabled` + `FUSION_GW_PG_DSN`); pool config uses `lock_timeout` so a stuck `pg_dump` cannot crashloop the gateway. Without it, state lives in the in-memory store (`internal/store/memory/`, `store.data_dir` for file persistence) or Redis.
+
 ### Config namespace: `routing.*`, not `route.*`
 
 All routing knobs live under `routing:` in `config.yaml` and map to `config.RoutingConfig` (field tag `mapstructure:"routing"`). The `route:` key does **not** exist at runtime — handlers that wrote `route.*` were never reached (fixed in 6aa6477). When adding config, use the `routing.*` namespace and the `/admin/api/config/routing` domain.
@@ -175,6 +196,12 @@ Backend: `internal/admin/` (JWT HS256 + HttpOnly cookie; `auth.go`, `handler.go`
 
 Frontend: `web/admin/` React + Ant Design + Vite SPA, embedded into the binary via `internal/admin/ui/embed.go` (`//go:embed dist/*`). The checked-in `dist/` makes `go build` work offline; rebuild from `web/admin` when frontend changes need to ship.
 
+## Reference Docs (`docs/`)
+
+- `docs/config-reference.md`, `docs/api-reference.md`, `docs/architecture.md` — config keys, endpoint reference, deep architecture
+- `docs/troubleshooting.md`, `docs/runbook-recovery.md`, `docs/drain-contract.md` — ops/graceful-shutdown contracts
+- `docs/adr-001-agent-scheduling.md`, `docs/model-policy-api.md`, `docs/catalog-api.md` — feature-specific design docs
+
 ## Key Integration Points
 
 | Service | Address | Protocol |
@@ -200,7 +227,7 @@ The fusion-plugins-ecosystem `ClaudeGateway` handles Claude Desktop/Code/Web int
 
 - Go code, 4-space indentation (multiples of 4) — non-standard gofmt, pre-existing, **do not reformat**.
 - Structured logging throughout (`slog`); every new code path should log for traceability.
-- No external state stores required (in-memory store in `internal/store/memory/`; optional Redis in `internal/store/redis/`). Single binary, local files only.
+- No external state store *required* (in-memory store in `internal/store/memory/`; optional Redis in `internal/store/redis/`; optional Postgres via `internal/persist/` when `persistence.enabled=true`). Single binary; local files by default.
 - SSE streaming must be zero-buffer async forwarding; client cancel must propagate downstream to release KV cache.
 - Background goroutines always go through `safeGo` (panic recovery) — never bare `go func()`. Three primitives, picked by lifetime:
   - `safeGo.Go(name, fn)` — **one-shot** short task; recovers panic, logs stack, goroutine dies.
@@ -212,4 +239,4 @@ The fusion-plugins-ecosystem `ClaudeGateway` handles Claude Desktop/Code/Web int
 
 ## Containerized Deployment
 
-`Dockerfile` (alpine builder + runtime) + `config.container.yaml`. purego forces musl dynamic linkage, so a `scratch` image is impossible. Non-darwin guards exist: `swap_linux.go` (parses `/proc/vmstat`) and the IOKit path is guarded behind `//go:build darwin`. `deploy/` ships Helm (`deploy/helm/`), Kubernetes manifests, and Terraform (`deploy/terraform/` aws/gcp). launchd uses `launchctl bootstrap` (not `load`) on the managed host.
+`Dockerfile` (alpine builder + runtime) + `config.container.yaml`. Runtime env overrides (highest precedence, via `viper.BindEnv`): `FUSION_GATEWAY_PORT` → `server.port`, `FUSION_MLX_URL` → `backends.fusion-mlx.base_url`, `FG_MASTER_KEY` → `auth.master_key`, `FG_ENCRYPTION_MASTER_KEY` → `encryption.master_key`, `FG_ADMIN_JWT_SECRET` → `admin.jwt_secret`. Native release packages (dmg/exe/deb + sha256) come from `scripts/package_release.sh <version>`. purego forces musl dynamic linkage, so a `scratch` image is impossible. Non-darwin guards exist: `swap_linux.go` (parses `/proc/vmstat`) and the IOKit path is guarded behind `//go:build darwin`. `deploy/` ships Helm (`deploy/helm/`), Kubernetes manifests, and Terraform (`deploy/terraform/` aws/gcp). launchd uses `launchctl bootstrap` (not `load`) on the managed host.

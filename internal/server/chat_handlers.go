@@ -579,9 +579,17 @@ func writeQueue429(w http.ResponseWriter, err error) {
 
 func (s *Server) resolveCloudProvider(decision *router.RouteDecision, req *adapter.ChatRequest, w http.ResponseWriter) adapter.Provider {
     cloudBackend := ""
-    if decision != nil && decision.CloudTarget != "" {
+    // Distinguish an EXPLICIT cloud target (models.supply entry or token-tier
+    // routing set decision.CloudTarget) from the cloud_default fallback value.
+    // The strategy balancer must only rebalance the fallback path: when the
+    // explicit target happens to equal cloud_default, the old equality check
+    // let the strategy randomly re-route the request to a different backend
+    // (observed on the linux compat rig: supply glm-5 -> glm-cloud silently
+    // rerouted to a mock backend because glm-cloud was also cloud_default).
+    explicitTarget := decision != nil && decision.CloudTarget != ""
+    if explicitTarget {
         cloudBackend = decision.CloudTarget
-        slog.Info("using token tier cloud target", "cloud_target", cloudBackend)
+        slog.Info("using explicit cloud target", "cloud_target", cloudBackend)
     }
     if cloudBackend == "" {
         cloudBackend = s.cfg.Config.Routing.Fallback.CloudDefault
@@ -591,7 +599,8 @@ func (s *Server) resolveCloudProvider(decision *router.RouteDecision, req *adapt
     }
 
     // Cloud strategy: if multiple cloud backends available, let strategy decide
-    if s.cloudStrategy != nil && cloudBackend == s.cfg.Config.Routing.Fallback.CloudDefault {
+    // — but only for requests that arrived WITHOUT an explicit cloud target.
+    if s.cloudStrategy != nil && !explicitTarget && cloudBackend == s.cfg.Config.Routing.Fallback.CloudDefault {
         var availableBackends []string
         for _, name := range s.pool.ListProviders() {
             if p, ok := s.pool.Get(name); ok {
