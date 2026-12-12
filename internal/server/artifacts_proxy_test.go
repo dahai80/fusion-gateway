@@ -168,3 +168,56 @@ func TestOfficeArtifacts_NonAdminOwnerScopedAllowed(t *testing.T) {
 		t.Fatalf("admin list_all code = %d body=%s", w.Code, w.Body.String())
 	}
 }
+
+// Issue #815 (fusion-site#237): GET /api/v1/office/artifacts used to fall
+// through to the SPA catch-all 404 ("no route for GET ...") while the POST
+// sibling worked. The GET now translates to the owner-scoped artifact.list
+// JSON-RPC method, authenticated and stamped like the POST sibling.
+func Test815_OfficeArtifactsGETList(t *testing.T) {
+	var capturedBody []byte
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedBody = b
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"office-artifacts-list","result":{"artifacts":[{"id":"art-1"}]}}`))
+	}))
+	defer upstream.Close()
+
+	t.Setenv("FUSION_ARTIFACTS_URL", upstream.URL)
+	t.Setenv("FUSION_ARTIFACTS_API_KEY", "test-engine-key")
+
+	s := newShellTestServer(t, false)
+	_, login := loginShell(t, s, "admin", "s3cret")
+	token := login["token"].(string)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/office/artifacts?source=office&caller_user_id=spoofed", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	s.withShellSession(s.handleArtifactsOfficeList)(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET list code = %d body=%s", w.Code, w.Body.String())
+	}
+	var rpc struct {
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := json.Unmarshal(capturedBody, &rpc); err != nil {
+		t.Fatalf("upstream body decode: %v", err)
+	}
+	if rpc.Method != "artifact.list" {
+		t.Fatalf("GET must translate to artifact.list, got %q", rpc.Method)
+	}
+	if rpc.Params["caller_user_id"] != "admin" || rpc.Params["owner_user_id"] != "admin" {
+		t.Fatalf("identity stamp failed: caller=%v owner=%v", rpc.Params["caller_user_id"], rpc.Params["owner_user_id"])
+	}
+	if rpc.Params["source"] != "office" {
+		t.Fatalf("query params must merge into the request params, got %v", rpc.Params["source"])
+	}
+	if rpc.Params["caller_user_id"] == "spoofed" {
+		t.Fatal("client-sent caller_user_id must be overwritten from session claims")
+	}
+	// the engine response is returned verbatim
+	if !strings.Contains(w.Body.String(), `"art-1"`) {
+		t.Fatalf("engine JSON-RPC response must pass through, got %s", w.Body.String())
+	}
+}

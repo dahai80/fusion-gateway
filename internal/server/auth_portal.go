@@ -19,6 +19,7 @@ import (
     "context"
     "crypto/rand"
     "crypto/rsa"
+    "crypto/subtle"
     "encoding/base64"
     "encoding/binary"
     "encoding/hex"
@@ -476,16 +477,27 @@ func (p *authPortal) handlePortalLogin(w http.ResponseWriter, r *http.Request, u
     // must not consume a lockout attempt (#592: never feed the counter) and
     // must not reach identity at all.
     if st := p.captchaStore(); st != nil {
-        var cap struct {
-            CaptchaID   string `json:"captcha_id"`
-            CaptchaCode string `json:"captcha_code"`
-        }
-        _ = json.Unmarshal(body, &cap)
-        if res := st.verify(cap.CaptchaID, cap.CaptchaCode); res != "" {
-            slog.Warn("auth portal login captcha rejected", "code", res, "username", req.Username)
-            shell.WriteEnvelope(w, http.StatusBadRequest, res,
-                "captcha verification failed; refresh and retry", "auth_portal", true)
-            return
+        // #816: env-gated E2E bypass (fusion-site#239) — when the operator
+        // sets FUSION_E2E_BYPASS_TOKEN, a login presenting the matching
+        // token (constant-time compared, optionally CIDR-restricted via
+        // FUSION_E2E_BYPASS_CIDR) skips ONLY the captcha gate. The identity
+        // upstream still performs the full credential check, so the bypass
+        // grants no access by itself and real-user logins are untouched
+        // when the env is unset (the production captcha stays as-is).
+        if !e2eBypassAllowed(r, body) {
+            var cap struct {
+                CaptchaID   string `json:"captcha_id"`
+                CaptchaCode string `json:"captcha_code"`
+            }
+            _ = json.Unmarshal(body, &cap)
+            if res := st.verify(cap.CaptchaID, cap.CaptchaCode); res != "" {
+                slog.Warn("auth portal login captcha rejected", "code", res, "username", req.Username)
+                shell.WriteEnvelope(w, http.StatusBadRequest, res,
+                    "captcha verification failed; refresh and retry", "auth_portal", true)
+                return
+            }
+        } else {
+            slog.Info("auth portal login captcha bypassed via E2E token", "username", req.Username, "ip", clientIPFromRequest(r))
         }
     }
     ip := clientIPFromRequest(r)
@@ -498,13 +510,72 @@ func (p *authPortal) handlePortalLogin(w http.ResponseWriter, r *http.Request, u
             "too many failed logins; retry later", "auth_portal", true)
         return
     }
-    status := p.forwardIdentity(w, r, upstreamPath, body)
+    status := p.forwardIdentity(w, r, upstreamPath, stripE2EBypassToken(body))
     switch status {
     case http.StatusOK:
         p.loginThrottle.recordSuccess(ip, req.Username)
     case http.StatusUnauthorized, http.StatusUnprocessableEntity:
         p.loginThrottle.recordFailure(ip, req.Username)
     }
+}
+
+// e2eBypassAllowed (#816, fusion-site#239): the env-gated E2E captcha
+// bypass. Enabled ONLY when FUSION_E2E_BYPASS_TOKEN is set server-side; the
+// presented token must match (constant-time compare), and when
+// FUSION_E2E_BYPASS_CIDR is set the source IP must fall inside one of the
+// comma-separated CIDRs. With the env unset the function is a hard no —
+// the production captcha is untouched.
+func e2eBypassAllowed(r *http.Request, body []byte) bool {
+    want := strings.TrimSpace(os.Getenv("FUSION_E2E_BYPASS_TOKEN"))
+    if want == "" {
+        return false
+    }
+    var presented struct {
+        E2EBypassToken string `json:"e2e_bypass_token"`
+    }
+    _ = json.Unmarshal(body, &presented)
+    got := strings.TrimSpace(presented.E2EBypassToken)
+    if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+        return false
+    }
+    if cidrList := strings.TrimSpace(os.Getenv("FUSION_E2E_BYPASS_CIDR")); cidrList != "" {
+        ip := clientIPFromRequest(r)
+        inList := false
+        for _, c := range strings.Split(cidrList, ",") {
+            _, network, err := net.ParseCIDR(strings.TrimSpace(c))
+            if err != nil {
+                continue
+            }
+            if network.Contains(net.ParseIP(ip)) {
+                inList = true
+                break
+            }
+        }
+        if !inList {
+            return false
+        }
+    }
+    return true
+}
+
+// stripE2EBypassToken removes the bypass credential from the login body
+// before it is forwarded upstream — the token never reaches identity and
+// cannot pollute upstream request logs (#816). Returns the body unchanged
+// when the field is absent or the body is not a JSON object.
+func stripE2EBypassToken(body []byte) []byte {
+    var m map[string]json.RawMessage
+    if err := json.Unmarshal(body, &m); err != nil {
+        return body
+    }
+    if _, ok := m["e2e_bypass_token"]; !ok {
+        return body
+    }
+    delete(m, "e2e_bypass_token")
+    out, err := json.Marshal(m)
+    if err != nil {
+        return body
+    }
+    return out
 }
 
 // identityTimeoutErr reports whether the round-trip failed with a

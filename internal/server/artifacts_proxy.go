@@ -99,8 +99,30 @@ func (s *Server) handleArtifactsOfficeRpc(w http.ResponseWriter, r *http.Request
 	s.forwardArtifacts(w, r, artifactsOfficeMethods)
 }
 
+// handleArtifactsOfficeList (#815, fusion-site#237): GET
+// /api/v1/office/artifacts — REST-style list on the office plane. The
+// engine is JSON-RPC-over-POST only, so the GET is translated into the
+// owner-scoped artifact.list method and the engine's JSON-RPC response is
+// returned verbatim (the list lives in .result). Authenticated and
+// owner-stamped exactly like the POST sibling; query parameters merge into
+// the params (caller_user_id/owner_user_id are stamped after, so client
+// values cannot override the owner scope).
+func (s *Server) handleArtifactsOfficeList(w http.ResponseWriter, r *http.Request) {
+	req := artifactsRpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`"office-artifacts-list"`),
+		Method:  "artifact.list",
+		Params:  map[string]any{},
+	}
+	for k, vs := range r.URL.Query() {
+		if len(vs) > 0 && k != "caller_user_id" && k != "owner_user_id" {
+			req.Params[k] = vs[0]
+		}
+	}
+	s.forwardArtifactsRequest(w, r, req, artifactsOfficeMethods)
+}
+
 func (s *Server) forwardArtifacts(w http.ResponseWriter, r *http.Request, allowed map[string]bool) {
-	claims := shellClaimsFrom(r.Context())
 	var req artifactsRpcRequest
 	body := http.MaxBytesReader(w, r.Body, artifactsBodyLimit)
 	if err := json.NewDecoder(body).Decode(&req); err != nil {
@@ -111,6 +133,11 @@ func (s *Server) forwardArtifacts(w http.ResponseWriter, r *http.Request, allowe
 		shell.WriteEnvelope(w, http.StatusBadRequest, "invalid_request", "method is required", "", false)
 		return
 	}
+	s.forwardArtifactsRequest(w, r, req, allowed)
+}
+
+func (s *Server) forwardArtifactsRequest(w http.ResponseWriter, r *http.Request, req artifactsRpcRequest, allowed map[string]bool) {
+	claims := shellClaimsFrom(r.Context())
 	if allowed != nil && !allowed[req.Method] {
 		shell.WriteEnvelope(w, http.StatusForbidden, "method_not_allowed",
 			"method '"+req.Method+"' is not available on the office artifacts plane", req.Method, false)

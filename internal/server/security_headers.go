@@ -36,7 +36,11 @@ func withSecurityHeaders(csp, referrer, frameOptions string, next http.Handler) 
         h.Set("Referrer-Policy", referrer)
         h.Set("X-Content-Type-Options", "nosniff")
         h.Set("X-Frame-Options", frameOptions)
-        h.Set("Permissions-Policy", "interest-cohort=()")
+        // #814: Chrome removed the interest-cohort feature — carrying
+        // interest-cohort=() logged "Unrecognized feature" on every page
+        // load. Align with the site-owned clean set (camera/microphone/
+        // geolocation deny) instead.
+        h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         next.ServeHTTP(w, r)
     })
 }
