@@ -1358,6 +1358,12 @@ type CatalogConfig struct {
 	// installed/stopped dimension. Zero supervisor changes: unreachable
 	// supervisor = degraded source flag, never a 5xx.
 	SupervisorStatusURL string `mapstructure:"supervisor_status_url"`
+	// SupervisorAdminURL is the fusion-supervisor admin face base URL
+	// (#837). The shell factory dashboard stream proxy targets
+	// <base>/admin/api/stream/dashboard. Loopback-only by contract; the
+	// proxy strips client credentials before forwarding. Empty falls back
+	// to the status-face host default.
+	SupervisorAdminURL string `mapstructure:"supervisor_admin_url"`
 	// StatusTTL caches the supervisor fetch so concurrent catalogs don't
 	// hammer the supervisor. <=0 falls back to the default 30s.
 	StatusTTL time.Duration `mapstructure:"status_ttl"`
@@ -4051,6 +4057,7 @@ func DefaultConfig() Config {
 			// answers 200 with visible degraded flags (#490 contract).
 			Enabled:             true,
 			SupervisorStatusURL: "http://127.0.0.1:9100/api/v1/status",
+			SupervisorAdminURL:  "http://127.0.0.1:9100",
 			StatusTTL:           30 * time.Second,
 		},
 		Browser: BrowserConfig{

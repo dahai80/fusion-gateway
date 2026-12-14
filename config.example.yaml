@@ -520,6 +520,19 @@ tokenizer:
         deviation_threshold: 0.02
         auto_switch_threshold: 0.05
 
+# Catalog / supervisor integration (#488). supervisor_status_url feeds the
+# installed/stopped dimension of /v1/catalog. supervisor_admin_url (#837) is
+# the base for the shell factory dashboard SSE proxy
+# (/api/v1/factory/dashboard/stream -> <base>/admin/api/stream/dashboard);
+# loopback-only, client session credentials are stripped before forwarding.
+# Until fusion-supervisor implements the stream (supervisor#204) the proxy
+# passes the upstream 404 through and the shell degrades honestly.
+catalog:
+    enabled: true
+    supervisor_status_url: "http://127.0.0.1:9100/api/v1/status"
+    supervisor_admin_url: "http://127.0.0.1:9100"
+    status_ttl: 30s
+
 observability:
     metrics_enabled: true
     metrics_path: "/metrics"

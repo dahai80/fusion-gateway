@@ -423,6 +423,11 @@ A deterministic prompt whose first response carried a contract-violating (non-em
 | `cache.chat_models` | `[]` | Per-model cache allowlist for chat completions (empty = all) |
 
 
+### Shell factory dashboard stream proxy (gateway#837)
+
+The shell factory dashboard (MemoryLeaseMonitor / AdapterEvalCard / QuoteCalibrationCard) opens a shell-session-authenticated SSE at `GET /api/v1/factory/dashboard/stream`; the gateway proxies it to the fusion-supervisor admin face `GET /admin/api/stream/dashboard` (`catalog.supervisor_admin_url`, default `http://127.0.0.1:9100`). Framing and heartbeat comments pass through verbatim (`FlushInterval: -1`); client session credentials (Authorization / Cookie) are stripped before forwarding. Until supervisor implements the stream (supervisor#204) the upstream 404 passes through unchanged — the shell degrades honestly; an unreachable supervisor answers a 502 `supervisor_unreachable` envelope.
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.
