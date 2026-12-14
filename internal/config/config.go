@@ -760,6 +760,14 @@ type CacheConfig struct {
 	Backend     string        `mapstructure:"backend"`
 	Redis       RedisConfig   `mapstructure:"redis"`
 	WarmupFile  string        `mapstructure:"warmup_file"`
+	// ChatModels (#829): per-model cache allowlist — only models matching an
+	// entry (exact, "*", or trailing "*" prefix, same convention as
+	// routing.cloud_models) are cached or served from cache for chat
+	// completions. Empty (default) = every model cacheable, byte-identical
+	// legacy behavior. Restrict caching to stable local models when a cloud
+	// vendor is known to return contract-violating payloads that would
+	// otherwise be pinned for the full TTL.
+	ChatModels []string `mapstructure:"chat_models"`
 }
 
 type RedisConfig struct {

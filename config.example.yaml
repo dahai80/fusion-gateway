@@ -331,6 +331,14 @@ cache:
         db: 0
         pool_size: 10
     warmup_file: ""                        # JSON file to preload cache at startup
+    # gateway#829: per-model cache allowlist for chat completions. Empty
+    # (default) = every model cacheable (legacy). Non-empty: only matching
+    # models (exact, "*", trailing "*") are cached or served from cache —
+    # identical retries for everything else always fetch fresh, so a vendor
+    # that returns contract-violating payloads can never pin them. Responses
+    # with a non-stop finish_reason (truncation/vendor anomaly) are never
+    # cached either way.
+    chat_models: []                        # e.g. ["local-*"] to cache only local models
 
 pii:
     enabled: false
