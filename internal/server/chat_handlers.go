@@ -232,6 +232,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             Stream:       req.Stream,
             SpaceID:      adapter.SpaceIDFromContext(ctx),
             HarnessState: harnessStateFromReq(r),
+            TierHint:     tierHintFromReq(r),
         }
         decision = s.router.Decide(ctx, routeReq)
     }
@@ -1721,6 +1722,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         Text:         textContent,
         Stream:       chatReq.Stream,
         HarnessState: harnessStateFromReq(r),
+        TierHint:     tierHintFromReq(r),
     }
     decision := s.router.Decide(ctx, routeReq)
 

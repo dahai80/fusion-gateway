@@ -171,7 +171,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         }
         decision = mmDecision
     } else {
-        decision = s.router.Decide(ctx, &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), HarnessState: harnessStateFromReq(r)})
+        decision = s.router.Decide(ctx, &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r)})
     }
 
     // §13.2: qualified model pin (mirror /v1/chat/completions; cloud_models

@@ -21,6 +21,15 @@ func harnessStateFromReq(r *http.Request) string {
     return strings.ToLower(strings.TrimSpace(r.Header.Get("X-Fusion-Harness-State")))
 }
 
+// tierHintFromReq (#820): raw X-Fusion-Tier value; validation/normalization
+// happens router-side (normalizeTierHint warns on unknown values).
+func tierHintFromReq(r *http.Request) string {
+    if r == nil {
+        return ""
+    }
+    return strings.TrimSpace(r.Header.Get("X-Fusion-Tier"))
+}
+
 // recordWarmPrefix (#805): feed the engine's per-session warm-prefix table
 // from the response usage (prompt-cache hit size, #421). No-op without a
 // session id or without reported cache hits.

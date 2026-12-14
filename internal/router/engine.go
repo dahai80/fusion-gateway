@@ -72,6 +72,9 @@ type RouteDecision struct {
     // PriceVersion identifies the pricing table used for the receipt's
     // priced/unpriced verdicts (RFC-012 2b: price versions are recorded).
     PriceVersion string
+    // Tier (#820): the routing.tiers ladder label of the picked model
+    // (L0-L3). Empty when no group matches or tiers are unconfigured.
+    Tier string
     // EstCostUSD (#804): pre-dispatch equivalent-cost estimate for the
     // picked backend from the tokenizer budget (RFC-012 formula, cached
     // tokens = 0 — a conservative upper bound). 0 when unpriced or when
@@ -96,6 +99,10 @@ type RouteRequest struct {
     // (RFC stage 4b) when rfc_stages are enabled — the harness has seen
     // repeated local failures and needs a stronger model to break the loop.
     HarnessState string
+    // TierHint (#820): validated X-Fusion-Tier value (local_preferred /
+    // advisor / cloud_required; auto and unknown = no hint). Steering is
+    // deterministic — see internal/router/tiers_820.go.
+    TierHint string
 }
 
 type ClusterSelector interface {
@@ -960,6 +967,15 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     // decideLocked runs under breakerMu (breaker reads); wiring reads come
     // from the pre-captured snap, so breakerMu is the ONLY lock held here.
     var trips []string
+    // #820: validate the tier hint once and mark the ctx — consumed by
+    // tierHintDecision below and by rfcStagesDecision (local_preferred
+    // suppresses the cloud-divert stages).
+    if hint := normalizeTierHint(req.TierHint); hint != "" {
+        ctx = WithTierHint(ctx, hint)
+    }
+    // #820: tier hint steering runs before the RFC stages — an explicit
+    // cloud_required/advisor pin is the caller's own contract decision.
+    tierD := tierHintDecision(cfg, req, set, tierHintFromCtx(ctx), &receipt)
     // #805: RFC-012 stages 2-4 run after the allowed-set gate and before
     // the legacy chain. A stage decision still passes through enforcePrivacy
     // (defense in depth — the stages already consult the allowed set).
@@ -967,7 +983,9 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     ctx = stageCtx
     e.breakerMu.RLock()
     var decision *RouteDecision
-    if stageD != nil {
+    if tierD != nil {
+        decision = tierD
+    } else if stageD != nil {
         decision = stageD
     } else {
         decision = e.decideLocked(ctx, cfg, req, &trips, intentResult, snap)
@@ -1006,6 +1024,7 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     }
     decision.Receipt = receipt
     decision.PriceVersion = priceVersion
+    decision.Tier = tierForModel(cfg, req.Model)
     decision.EstCostUSD = estimatePickedCost(ctx, cfg, decision)
     decision.DecideMS = float64(time.Since(started).Nanoseconds()) / 1e6
     if ms := decision.DecideMS; ms > 50 {

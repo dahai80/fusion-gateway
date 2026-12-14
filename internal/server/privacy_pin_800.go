@@ -63,6 +63,7 @@ type routeReceiptPayload struct {
     DecideMS       float64               `json:"decide_ms"`
     PriceVersion   string                `json:"price_version,omitempty"`
     EstCostUSD     float64               `json:"estimated_cost_usd,omitempty"`
+    Tier           string                `json:"tier,omitempty"`
     Receipt        []router.ReceiptEntry `json:"receipt,omitempty"`
 }
 
@@ -81,6 +82,7 @@ func stampRouteReceipt(ctx context.Context, w http.ResponseWriter, decision *rou
         DecideMS:     decision.DecideMS,
         PriceVersion: decision.PriceVersion,
         EstCostUSD:   decision.EstCostUSD,
+        Tier:         decision.Tier,
         Receipt:      decision.Receipt,
     })
     if err != nil {

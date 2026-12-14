@@ -182,6 +182,15 @@ routing:
         congestion_queue_depth: 4
         congestion_ttft_threshold_secs: 5
         divert_on_training_active: true       # fusion_mlx_training_active gauge (fusion-mlx#1943) also diverts
+
+    tiers:
+        # gateway#820: named model groups per tier of the L0-L3 ladder.
+        # Labels only — the legacy chain stays authoritative. Empty (default)
+        # = X-Fusion-Tier hints other than cloud_required are ignored.
+        l0: []                                # local fast tier (intent/classify/short completions)
+        l1: []                                # local main tier (multi-file edits, tool planning)
+        l2: []                                # cloud reasoning / advisor group
+        l3: []                                # multimodal-heavy tier
         escalation_context_tokens: 65536
         stay_local_band_min_tokens: 32768
 

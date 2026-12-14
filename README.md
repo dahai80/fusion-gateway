@@ -307,6 +307,24 @@ Below the privacy allowed-set gate, four RFC decision stages run before the lega
 | `routing.rfc_stages.stay_local_band_min_tokens` | 32768 | Lower bound of the default-stay-local band (suppresses the token-budget divert up to the escalation knee) |
 
 
+### Tier contract (gateway#820)
+
+`routing.tiers` names model groups per tier of the L0-L3 capability ladder (L0 local-fast, L1 local-main, L2 cloud-reasoning/advisor, L3 multimodal-heavy). Tier membership is a **label**, not a routing engine — the legacy P0-P7 chain and the RFC stages stay authoritative. The `X-Fusion-Tier` request hint steers deterministically:
+
+| Hint | Effect |
+|------|--------|
+| `auto` / absent | Current behavior |
+| `local_preferred` | Suppresses the opportunistic cloud-divert stages (congestion, capability/DEGRADE escalation) and the P3 token-budget divert; protective overload stages and the privacy gate still win |
+| `advisor` | Steers to cloud, honored only when `routing.tiers.l2` is configured (receipt reason `tier_hint_advisor`) |
+| `cloud_required` | Steers to cloud unconditionally (receipt reason `tier_hint_cloud_required`) — the hint can only narrow its own routing upward; a `local_only` privacy pin still outranks it |
+
+Unknown hint values are ignored with a warning (never fail the request). The picked model's tier is stamped on the routing receipt (`tier` field). Steering decisions are recorded as receipt entries (`tier_hint_privacy_gate` / `tier_hint_cloud_not_usable` when a hint cannot be honored).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.tiers.l0` / `l1` / `l2` / `l3` | empty | Model names per tier group; matched by exact or bare name (provider-prefixed aliases resolve) |
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.

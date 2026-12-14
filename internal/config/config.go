@@ -381,6 +381,22 @@ type RoutingConfig struct {
 	BnupGrammar                    string                    `mapstructure:"bnup_grammar"`
 	PrivacyConstraints             PrivacyConstraintsConfig  `mapstructure:"privacy_constraints"`
 	RFCStages                      RFCStagesConfig           `mapstructure:"rfc_stages"`
+	Tiers                          TiersConfig               `mapstructure:"tiers"`
+}
+
+// TiersConfig is the routing.tiers namespace (gateway#820): named model
+// groups per tier of the L0-L3 capability ladder (L0 local-fast, L1
+// local-main, L2 cloud-reasoning/advisor, L3 multimodal-heavy). Tier
+// membership is a LABEL — the legacy P0-P7 chain and RFC stages stay the
+// authoritative decision engine; tiers only (a) let the X-Fusion-Tier
+// hint resolve an advisor group and (b) annotate the routing receipt with
+// the tier of the picked model. Every list empty (default) = hints other
+// than cloud_required are ignored, byte-identical legacy behavior.
+type TiersConfig struct {
+	L0 []string `mapstructure:"l0"`
+	L1 []string `mapstructure:"l1"`
+	L2 []string `mapstructure:"l2"`
+	L3 []string `mapstructure:"l3"`
 }
 
 // RFCStagesConfig is the routing.rfc_stages namespace (RFC-012 stages 2-4,
