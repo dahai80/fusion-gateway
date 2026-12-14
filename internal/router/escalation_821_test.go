@@ -34,7 +34,10 @@ func Test821_TrustedEscalationSteersCloud(t *testing.T) {
     e.SetLocalReady(true)
 
     ctx := trustedCtx(cfg, "worker")
-    dec := e.Decide(ctx, &RouteRequest{Model: "glm-cloud/glm-5", EscalationFailures: 2, LastErrorCode: "context_overflow"})
+    // #833 fail-closed contract: legit infra failures must declare the
+    // "operational" class — unproven provenance is treated as
+    // security-classified and refused.
+    dec := e.Decide(ctx, &RouteRequest{Model: "glm-cloud/glm-5", EscalationFailures: 2, LastErrorCode: "context_overflow", LastErrorClass: "operational"})
     if dec == nil || dec.Backend != CloudBackend || dec.Reason != "escalation_failure_count" {
         t.Fatalf("trusted caller at threshold must steer cloud, got %+v", dec)
     }
@@ -111,7 +114,7 @@ func Test821_EscalationRespectsPrivacyGate(t *testing.T) {
     e.SetLocalReady(true)
 
     ctx := WithPrivacyPin(trustedCtx(cfg, "worker"), true, false)
-    dec := e.Decide(ctx, &RouteRequest{Model: "glm-cloud/glm-5", EscalationFailures: 5})
+    dec := e.Decide(ctx, &RouteRequest{Model: "glm-cloud/glm-5", EscalationFailures: 5, LastErrorClass: "operational"})
     if dec == nil || dec.Backend != LocalBackend {
         t.Fatalf("privacy pin must outrank escalation, got %+v", dec)
     }
@@ -140,7 +143,7 @@ func Test821_ThresholdZeroUsesDefault(t *testing.T) {
     if dec == nil || dec.Backend != LocalBackend {
         t.Fatalf("default threshold 2 must not fire at 1 failure, got %+v", dec)
     }
-    dec = e.Decide(ctx, &RouteRequest{Model: "glm-cloud/glm-5", EscalationFailures: 2})
+    dec = e.Decide(ctx, &RouteRequest{Model: "glm-cloud/glm-5", EscalationFailures: 2, LastErrorClass: "operational"})
     if dec == nil || dec.Backend != CloudBackend {
         t.Fatalf("default threshold 2 must fire at 2 failures, got %+v", dec)
     }

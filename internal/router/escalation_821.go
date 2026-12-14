@@ -49,6 +49,24 @@ func (e *Engine) escalationDecision(ctx context.Context, cfg *config.ConfigSnaps
         return nil
     }
 
+    // Guard-block gate (#833): failures classified as security/permission
+    // interceptions (fusion-guard deny, HIGH_RISK confirm-deny) are never
+    // escalatable — cloud must not become a bypass around a guard block.
+    // Fail closed: unproven provenance (no class declaration, unknown error
+    // code) is treated as security-classified. Only an explicit
+    // "operational" class clears the gate.
+    if blocked, reason := escalationGuardBlocked(req.LastErrorCode, req.LastErrorClass); blocked {
+        *receipt = append(*receipt, ReceiptEntry{
+            Candidate: "cloud",
+            Verdict:   "rejected",
+            Reason:    reason,
+        })
+        slog.Warn("escalation channel: cloud steering refused by guard-block gate",
+            "model", req.Model, "failures", req.EscalationFailures,
+            "last_error_code", req.LastErrorCode, "reason", reason)
+        return nil
+    }
+
     if !set.Cloud || !cloudUsable(cfg, req) {
         *receipt = append(*receipt, ReceiptEntry{
             Candidate: "cloud",

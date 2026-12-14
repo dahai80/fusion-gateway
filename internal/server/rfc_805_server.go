@@ -39,30 +39,33 @@ func tierHintFromReq(r *http.Request) string {
 }
 
 // escalationFromReq (#821): parse the X-Fusion-Escalation JSON header
-// {"attempt_idx":N,"consecutive_failures":N,"last_error_code":"..."}. The
-// values are forwarded verbatim; the router applies the trust gate (only
-// trusted-plane callers steer). Malformed JSON = no report, debug-logged.
-func escalationFromReq(r *http.Request) (failures int, lastErrCode string) {
+// {"attempt_idx":N,"consecutive_failures":N,"last_error_code":"...",
+// "last_error_class":"security"|"operational"}. The values are forwarded
+// verbatim; the router applies the trust gate (only trusted-plane callers
+// steer) and the #833 fail-closed guard-block gate. Malformed JSON = no
+// report, debug-logged.
+func escalationFromReq(r *http.Request) (failures int, lastErrCode string, lastErrClass string) {
     if r == nil {
-        return 0, ""
+        return 0, "", ""
     }
     raw := strings.TrimSpace(r.Header.Get("X-Fusion-Escalation"))
     if raw == "" {
-        return 0, ""
+        return 0, "", ""
     }
     var payload struct {
         AttemptIdx          int    `json:"attempt_idx"`
         ConsecutiveFailures int    `json:"consecutive_failures"`
         LastErrorCode       string `json:"last_error_code"`
+        LastErrorClass      string `json:"last_error_class"`
     }
     if err := json.Unmarshal([]byte(raw), &payload); err != nil {
         slog.Debug("malformed X-Fusion-Escalation header ignored", "error", err)
-        return 0, ""
+        return 0, "", ""
     }
     if payload.ConsecutiveFailures < 0 {
-        return 0, ""
+        return 0, "", ""
     }
-    return payload.ConsecutiveFailures, strings.TrimSpace(payload.LastErrorCode)
+    return payload.ConsecutiveFailures, strings.TrimSpace(payload.LastErrorCode), strings.TrimSpace(payload.LastErrorClass)
 }
 
 // deadlineFromReq (#823): X-Fusion-Deadline in ms, relative-to-now semantics

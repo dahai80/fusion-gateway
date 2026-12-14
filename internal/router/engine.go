@@ -109,6 +109,11 @@ type RouteRequest struct {
     // reports are ignored.
     EscalationFailures int
     LastErrorCode      string
+    // LastErrorClass (#833): caller-declared failure provenance from
+    // X-Fusion-Escalation ("security" | "operational"). Consumed by
+    // escalationGuardBlocked — only "operational" clears the fail-closed
+    // guard-block gate; absent/unknown provenance never escalates.
+    LastErrorClass string
     // ForceLocal (#822): server-side hard-budget downgrade — when non-empty
     // (reason string), the request is pinned to the local backend if the
     // #800 allowed set still permits it and the local breaker is not open;
