@@ -447,6 +447,13 @@ func (s *Server) registerShellRoutes(mux *http.ServeMux) {
 	// #815: REST-style GET list on the office plane — translated to the
 	// owner-scoped artifact.list method, same session auth + stamping.
 	mux.HandleFunc("GET /api/v1/office/artifacts", s.withShellSession(s.handleArtifactsOfficeList))
+	// #837: shell factory dashboard SSE — session-authed proxy to the
+	// fusion-supervisor admin face (/admin/api/stream/dashboard). Framing
+	// and heartbeats pass through verbatim; upstream 404 (supervisor
+	// stream not yet implemented) passes through so the shell degrades
+	// honestly. Credential stripping + error contract live in
+	// factory_dashboard_proxy.go.
+	mux.HandleFunc("GET /api/v1/factory/dashboard/stream", s.withShellSession(s.handleFactoryDashboardStream))
 	// #271: session-gated surface for the shell Settings → API Keys page.
 	// The master key can never reach a browser, so admin-role shell users
 	// manage K2 user keys through their session; the handlers are the K2
