@@ -118,6 +118,11 @@ type RouteRequest struct {
     // ms from X-Fusion-Deadline (0 = absent). Consumed by
     // internal/router/deadline_823.go — the privacy allowed set still wins.
     DeadlineMS int
+    // RequestClass (#825): caller-declared traffic class from
+    // X-Fusion-Request-Class ("batch" spills to cloud at the queue-pressure
+    // threshold; "interactive" or empty gets the relaxed 2x/elevated bar).
+    // Advisory only — memory-pressure CRITICAL spills both classes.
+    RequestClass string
 }
 
 type ClusterSelector interface {
@@ -174,6 +179,11 @@ type Engine struct {
     affinityMu sync.RWMutex
     hardwareMu sync.RWMutex
     inFlightMu sync.RWMutex
+    // #825 hysteresis sticky state for P1/P1.5 — own leaf lock, mutated only
+    // from decideLocked under breakerMu.RLock (never nested with breakerMu).
+    hysMu             sync.Mutex
+    hysSystemTripped  bool
+    hysMLXTripped     bool
 
     cfg             *config.ConfigSnapshot
     hwCollector     *hardware.Collector
@@ -1556,8 +1566,16 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
         return e.cloudOrFallbackLocked(cfg, req, snap, &RouteDecision{Backend: CloudBackend, Reason: "metrics_collection_error"})
     }
 
-    // P1: System memory overload
-    if hwMetrics.MemoryUsedRatio > cfg.Config.Routing.LocalPriority.MaxSystemMemoryRatio {
+    // #825: engine-signal admission (pressure CRITICAL / queue spill) runs
+    // before P1 so the engine's own verdict outranks the host-level ratios.
+    // Inert when routing.signals disabled or the gauges are absent.
+    if decision := e.signalsAdmissionLocked(cfg, req, snap, &hwMetrics, trips); decision != nil {
+        return decision
+    }
+
+    // P1: System memory overload (#825: hysteresis-wrapped — the sticky
+    // exit ratio keeps a signal oscillating inside the band from flapping).
+    if e.systemMemoryOffload(hwMetrics.MemoryUsedRatio, cfg) {
         *trips = append(*trips, "memory_overload")
         return e.cloudOrFallbackLocked(cfg, req, snap, &RouteDecision{Backend: CloudBackend, Reason: "memory_overload"})
     }
@@ -1566,10 +1584,11 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
     // GPU's allocated (wired) budget, not the instantaneous "in use" figure:
     // in-use collapses toward a few hundred MB on an idle machine, which made
     // a resident model's steady footprint look like a >ratio overload and
-    // diverted every request to the cloud backend (see #501).
+    // diverted every request to the cloud backend (see #501). #825:
+    // hysteresis-wrapped like P1.
     if hwMetrics.MLXActiveMemory > 0 && hwMetrics.GPUAllocMemory > 0 {
         mlxRatio := float64(hwMetrics.MLXActiveMemory) / float64(hwMetrics.GPUAllocMemory)
-        if mlxRatio > cfg.Config.Routing.LocalPriority.MaxMLXMemoryRatio {
+        if e.mlxMemoryOffload(mlxRatio, cfg) {
             return e.cloudOrFallbackLocked(cfg, req, snap, &RouteDecision{Backend: CloudBackend, Reason: "mlx_memory_overload"})
         }
     }
@@ -1628,6 +1647,13 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
             }
         }
         return e.cloudOrLocalLocked(req, snap, decision)
+    }
+
+    // #825: prefix-cache affinity — a warm KV prefix under NORMAL pressure
+    // beats the ratio heuristics below (the re-prefill is nearly free).
+    // Skipped entirely when routing.signals disabled or hit rate cold.
+    if decision := e.prefixAffinityLocked(cfg, req, &hwMetrics); decision != nil {
+        return decision
     }
 
     // P4.5: Output/Input ratio routing

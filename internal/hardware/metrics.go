@@ -42,6 +42,28 @@ type HardwareMetrics struct {
     // not yet expose the series, so pre-gauge engines keep current behavior.
     MLXTrainingActive bool
 
+    // #825 routing-signal gauges (fusion-mlx#1958 exports). All zero-value
+    // when the running fusion-mlx does not yet expose the series — every
+    // consumer treats zero as "no opinion" so older engines keep current
+    // routing behavior.
+    // MLXPrefixHitRate: worst-case (max) prefix-cache hit rate across engine
+    // series. Consumed by the #825 affinity arm only above a threshold.
+    MLXPrefixHitRate float64
+    // Metal wired/peak residency (max across series) — #826 estimator input.
+    MLXMetalPeakBytes  uint64
+    MLXMetalWiredBytes uint64
+    // Summed queued prompt tokens (waiting + prefilling) — queue pressure.
+    MLXQueuedPromptTokens uint64
+    // Free hot KV blocks (min across series; 0 = absent or exhausted —
+    // consumers must not distinguish, the #826 admission arm relies on
+    // memory_pressure_level instead).
+    MLXKVHotBlocksFree uint64
+    // Worst head-of-line wait in ms (max across series).
+    MLXHeadOfLineWaitMS float64
+    // Engine memory-pressure verdict: 0 normal/absent, 1 elevated, 2
+    // critical (one-hot series fusion_mlx_memory_pressure_level{level=...}).
+    MLXMemoryPressureLevel int
+
     // SpecMetrics (#752 R3): speculative-decode telemetry series scraped from
     // fusion-mlx /metrics — every dspark_serve_* / inkling2_serve_* metric
     // summed across label sets, name -> value. Nil/empty when spec decoding

@@ -228,6 +228,29 @@ routing:
         enabled: false
         on_miss: "serve_local"                # serve_local | reject_504
 
+    signals:
+        # gateway#825: consume the decision-grade fusion-mlx gauges
+        # (memory_pressure_level, queued_prompt_tokens, head_of_line_wait_ms,
+        # prefix_cache_hit_rate). Three arms: engine pressure CRITICAL
+        # refuses new local work; queue pressure spills batch traffic first
+        # (X-Fusion-Request-Class: batch); a warm prefix cache under NORMAL
+        # pressure pins prefix-heavy requests local (local_kv_hit). Absent
+        # gauges (older fusion-mlx) leave every arm inert.
+        enabled: false
+        prefix_hit_ratio: 0.6                 # affinity bonus threshold (0-1)
+        queued_prompt_tokens: 8192            # queue-pressure threshold (tokens)
+        head_of_line_wait_ms: 500             # queue-pressure threshold (ms, BOTH must exceed)
+
+    hysteresis:
+        # gateway#825: dual-threshold enter/exit pairs for P1/P1.5 memory
+        # overloads. Enter stays at local_priority.max_*_memory_ratio; once
+        # tripped, local stays offloaded until the ratio falls to the exit
+        # value, so a load signal oscillating inside the band does not flap
+        # routing every collector interval.
+        enabled: false
+        system_memory_exit_ratio: 0.74        # release P1 (must be < enter)
+        mlx_memory_exit_ratio: 0.62           # release P1.5 (must be < enter)
+
     intent_classifier:
         enabled: false                       # D4 semantic intent layer (issue #22)
         type: "router_light"                 # #191: "router_light" (1B LoRA, 30-50ms) or "laya" (sub-15ms via /v1/laya/decide)

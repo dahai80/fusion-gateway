@@ -108,6 +108,54 @@ func parsePrometheusMetrics(data string, m *HardwareMetrics) {
                     m.MLXTTFTP95Seconds = f
                 }
             }
+        case "fusion_mlx_prefix_cache_hit_rate":
+            // #825: affinity signal — max hit rate across engine series
+            // (float 0-1; parse the token directly, extractMetricValue
+            // would truncate to 0).
+            if f, ok := extractFloatToken(line); ok && f > m.MLXPrefixHitRate {
+                m.MLXPrefixHitRate = f
+            }
+        case "fusion_mlx_metal_peak_bytes":
+            // #825/#826: Metal residency — single-series gauges, max wins.
+            if val > m.MLXMetalPeakBytes {
+                m.MLXMetalPeakBytes = val
+            }
+        case "fusion_mlx_metal_wired_bytes":
+            if val > m.MLXMetalWiredBytes {
+                m.MLXMetalWiredBytes = val
+            }
+        case "fusion_mlx_queued_prompt_tokens":
+            // #825: queue pressure — mlx sums waiting + prefilling; additive
+            // across any per-model series like queue depth.
+            m.MLXQueuedPromptTokens += val
+        case "fusion_mlx_kv_hot_blocks_free":
+            // #825/#826: free hot KV blocks — min across series (the
+            // tightest engine bounds admission); 0 after the loop means
+            // absent OR exhausted (documented on the field).
+            if m.MLXKVHotBlocksFree == 0 || val < m.MLXKVHotBlocksFree {
+                m.MLXKVHotBlocksFree = val
+            }
+        case "fusion_mlx_head_of_line_wait_ms":
+            // #825: worst head-of-line wait across series (float ms).
+            if f, ok := extractFloatToken(line); ok && f > m.MLXHeadOfLineWaitMS {
+                m.MLXHeadOfLineWaitMS = f
+            }
+        case "fusion_mlx_memory_pressure_level":
+            // #825: engine's own pressure verdict, one-hot per level label
+            // (normal/elevated/critical, 1.0 on the active level). Keep the
+            // highest active level seen.
+            if val >= 1 {
+                switch {
+                case strings.Contains(line, `level="critical"`):
+                    if m.MLXMemoryPressureLevel < 2 {
+                        m.MLXMemoryPressureLevel = 2
+                    }
+                case strings.Contains(line, `level="elevated"`):
+                    if m.MLXMemoryPressureLevel < 1 {
+                        m.MLXMemoryPressureLevel = 1
+                    }
+                }
+            }
         default:
             // #752 R3: speculative-decode telemetry (dspark_serve /
             // inkling2_serve series — per-request accept counts, cycles).
@@ -145,4 +193,19 @@ func extractMetricValue(line string) (uint64, error) {
     }
 
     return strconv.ParseUint(valStr, 10, 64)
+}
+
+// extractFloatToken parses the trailing value token of a metric line as a
+// float64 without the uint64 truncation extractMetricValue applies — for
+// the fractional gauges (hit rates, wait ms) added by #825.
+func extractFloatToken(line string) (float64, bool) {
+    parts := strings.Fields(line)
+    if len(parts) < 2 {
+        return 0, false
+    }
+    f, err := strconv.ParseFloat(parts[len(parts)-1], 64)
+    if err != nil {
+        return 0, false
+    }
+    return f, true
 }
