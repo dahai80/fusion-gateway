@@ -387,6 +387,53 @@ type RoutingConfig struct {
 	Deadline                       DeadlineConfig            `mapstructure:"deadline"`
 	Signals                        SignalsConfig             `mapstructure:"signals"`
 	Hysteresis                     HysteresisConfig          `mapstructure:"hysteresis"`
+	AdmissionV2                    AdmissionV2Config         `mapstructure:"admission_v2"`
+	PrefixAffinity                 PrefixAffinityConfig      `mapstructure:"prefix_affinity"`
+}
+
+// AdmissionV2Config is the routing.admission_v2 namespace (gateway#826):
+// per-request KV footprint hard admission. Before selecting local, the
+// router estimates the request's peak KV increment as
+// 2 (K+V) x kv_layers x (prompt+max_output tokens) x kv_heads x head_dim x
+// dtype_bytes — the single formula fusion-mlx's memory monitor uses
+// (mlx memory_monitor.estimate_prompt_kv_bytes / #1957, two consumers one
+// formula) — and refuses local when live GPU headroom cannot hold
+// safety_margin + footprint. Geometry is hand-configured per model (mlx
+// does not export layers/kv_heads/head_dim over any API); models without a
+// geometry entry are a no-op. Opt-in (enabled=false default).
+type AdmissionV2Config struct {
+	Enabled bool `mapstructure:"enabled"`
+	// SafetyMarginBytes: reserve kept un-allocated on top of the estimate.
+	SafetyMarginBytes uint64 `mapstructure:"safety_margin_bytes"`
+	// KvGeometry: per-model KV geometry — keys are client-facing model ids.
+	KvGeometry map[string]KvGeometryConfig `mapstructure:"kv_geometry"`
+}
+
+// KvGeometryConfig is one model's KV geometry (mlx model.config fields).
+type KvGeometryConfig struct {
+	KvLayers   int `mapstructure:"kv_layers"`
+	KvHeads    int `mapstructure:"kv_heads"`
+	HeadDim    int `mapstructure:"head_dim"`
+	DtypeBytes int `mapstructure:"dtype_bytes"`
+}
+
+// PrefixAffinityConfig is the routing.prefix_affinity namespace
+// (gateway#826): request-prefix-hash affinity beyond session affinity.
+// The gateway hashes the head of each request's flattened prompt; repeats
+// of the same prefix within the TTL (same repo context / system prompt,
+// different sessions) accumulate hits, and a prefix with enough hits pins
+// local — only under NORMAL pressure, never fighting the memory guard.
+// Bounded map + TTL eviction, same discipline as the #805 warm-prefix map.
+// mlx does not export per-prefix hit sizes, so the gateway self-learns
+// from its own request stream. Opt-in (enabled=false default).
+type PrefixAffinityConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// MinHits: repeats required before the prefix earns the local pin.
+	MinHits int `mapstructure:"min_hits"`
+	// TTLSeconds: idle prefix entries evict after this.
+	TTLSeconds int `mapstructure:"ttl_seconds"`
+	// MaxEntries: map cap (oldest lastSeen evicted).
+	MaxEntries int `mapstructure:"max_entries"`
 }
 
 // SignalsConfig is the routing.signals namespace (gateway#825): consumption
@@ -2844,6 +2891,28 @@ func validate(cfg *Config) error {
 		}
 	}
 
+	// #826: admission v2 + prefix affinity sanity.
+	if cfg.Routing.AdmissionV2.Enabled {
+		av := cfg.Routing.AdmissionV2
+		if av.SafetyMarginBytes == 0 {
+			return fmt.Errorf("routing.admission_v2.safety_margin_bytes must be > 0 when enabled")
+		}
+		for model, g := range av.KvGeometry {
+			if g.KvLayers <= 0 || g.KvHeads <= 0 || g.HeadDim <= 0 || g.DtypeBytes <= 0 {
+				return fmt.Errorf("routing.admission_v2.kv_geometry[%q] fields must all be positive", model)
+			}
+		}
+	}
+	if cfg.Routing.PrefixAffinity.Enabled {
+		pa := cfg.Routing.PrefixAffinity
+		if pa.MinHits < 2 {
+			return fmt.Errorf("routing.prefix_affinity.min_hits must be >= 2 (a single observation is not affinity)")
+		}
+		if pa.TTLSeconds <= 0 || pa.MaxEntries <= 0 {
+			return fmt.Errorf("routing.prefix_affinity ttl_seconds/max_entries must be > 0 when enabled")
+		}
+	}
+
 	// G3: try_quota budget window sanity.
 	switch cfg.TryQuota.ResetWindow {
 	case "", "daily", "weekly", "monthly":
@@ -3829,6 +3898,17 @@ func DefaultConfig() Config {
 				Enabled:               false,
 				SystemMemoryExitRatio: 0.74,
 				MLXMemoryExitRatio:    0.62,
+			},
+			AdmissionV2: AdmissionV2Config{
+				Enabled:           false,
+				SafetyMarginBytes: 512 * 1024 * 1024,
+				KvGeometry:        map[string]KvGeometryConfig{},
+			},
+			PrefixAffinity: PrefixAffinityConfig{
+				Enabled:    false,
+				MinHits:    2,
+				TTLSeconds: 3600,
+				MaxEntries: 4096,
 			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,

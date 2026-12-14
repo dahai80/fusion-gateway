@@ -123,6 +123,10 @@ type RouteRequest struct {
     // threshold; "interactive" or empty gets the relaxed 2x/elevated bar).
     // Advisory only — memory-pressure CRITICAL spills both classes.
     RequestClass string
+    // PrefixHash (#826): SHA-256 head of the flattened prompt (see
+    // prefixHashForText) — repeats within the TTL earn the
+    // routing.prefix_affinity local pin. Empty = absent/disabled.
+    PrefixHash string
 }
 
 type ClusterSelector interface {
@@ -184,6 +188,8 @@ type Engine struct {
     hysMu             sync.Mutex
     hysSystemTripped  bool
     hysMLXTripped     bool
+    // #826: bounded request-prefix-hash affinity map (routing.prefix_affinity).
+    prefixAffinity *prefixAffinityState
 
     cfg             *config.ConfigSnapshot
     hwCollector     *hardware.Collector
@@ -290,6 +296,10 @@ func NewEngine(cfg *config.ConfigSnapshot, hwCollector *hardware.Collector) *Eng
         localModels:     func() map[string]bool { return nil },
         sessionAffinity: NewSessionAffinity(30 * time.Minute),
         classifier:      NoopClassifier{},
+        // #826: bounded prefix-hash map — always constructed so hot-reload
+        // can enable routing.prefix_affinity without a restart (the #617
+        // boot-time-state trap); disabled = observe is never called.
+        prefixAffinity: newPrefixAffinityState(cfg.Config.Routing.PrefixAffinity),
     }
 
     // Sub-task 3 (#102 ADR-001): opt-in local wait-queue, engaged ONLY in
@@ -1573,6 +1583,12 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
         return decision
     }
 
+    // #826: KV footprint hard admission — a request whose estimated KV
+    // increment does not fit live headroom never reaches P1's ratio checks.
+    if decision := e.admissionV2Locked(cfg, req, snap, &hwMetrics, budgetViewFromCtx(ctx)); decision != nil {
+        return decision
+    }
+
     // P1: System memory overload (#825: hysteresis-wrapped — the sticky
     // exit ratio keeps a signal oscillating inside the band from flapping).
     if e.systemMemoryOffload(hwMetrics.MemoryUsedRatio, cfg) {
@@ -1647,6 +1663,12 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
             }
         }
         return e.cloudOrLocalLocked(req, snap, decision)
+    }
+
+    // #826: request-prefix-hash affinity — repeated prompt heads converge
+    // to local under NORMAL pressure (no space_id required).
+    if decision := e.prefixAffinityV2Locked(cfg, req, &hwMetrics); decision != nil {
+        return decision
     }
 
     // #825: prefix-cache affinity — a warm KV prefix under NORMAL pressure
