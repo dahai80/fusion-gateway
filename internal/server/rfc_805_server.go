@@ -84,6 +84,17 @@ func deadlineFromReq(r *http.Request) int {
     return ms
 }
 
+// requestClassFromReq (#825): caller-declared traffic class from
+// X-Fusion-Request-Class. Only "batch" is actionable (queue-pressure spill
+// fires at the base threshold); anything else — interactive, unknown,
+// absent — normalizes to "interactive" semantics in the router.
+func requestClassFromReq(r *http.Request) string {
+    if r == nil {
+        return ""
+    }
+    return strings.TrimSpace(r.Header.Get("X-Fusion-Request-Class"))
+}
+
 // emitEscalationEvent (#821): ops_events trace when the escalation channel
 // fires, so the ecosystem can analyze local-failure loops. Metadata only.
 func (s *Server) emitEscalationEvent(ctx context.Context, decision *router.RouteDecision) {

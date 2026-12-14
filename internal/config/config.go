@@ -385,6 +385,42 @@ type RoutingConfig struct {
 	Escalation                     EscalationConfig          `mapstructure:"escalation"`
 	TaskBudget                     TaskBudgetConfig          `mapstructure:"task_budget"`
 	Deadline                       DeadlineConfig            `mapstructure:"deadline"`
+	Signals                        SignalsConfig             `mapstructure:"signals"`
+	Hysteresis                     HysteresisConfig          `mapstructure:"hysteresis"`
+}
+
+// SignalsConfig is the routing.signals namespace (gateway#825): consumption
+// of the decision-grade fusion-mlx gauges (memory_pressure_level,
+// queued_prompt_tokens, head_of_line_wait_ms, prefix_cache_hit_rate).
+// Three arms: engine memory-pressure CRITICAL refuses new local requests;
+// queue pressure (queued tokens AND head-of-line wait both over threshold)
+// spills batch traffic first; a high prefix-cache hit rate under NORMAL
+// pressure pins prefix-heavy requests local (local_kv_hit). Opt-in
+// (enabled=false default) = byte-identical legacy behavior; absent gauges
+// (older fusion-mlx binaries) leave every arm inert.
+type SignalsConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// PrefixHitRatio: affinity bonus threshold for fusion_mlx_prefix_cache_hit_rate.
+	PrefixHitRatio float64 `mapstructure:"prefix_hit_ratio"`
+	// QueuedPromptTokens + HeadOfLineWaitMS: queue-pressure thresholds —
+	// BOTH must exceed for a spill (one alone is noise).
+	QueuedPromptTokens uint64 `mapstructure:"queued_prompt_tokens"`
+	HeadOfLineWaitMS   float64 `mapstructure:"head_of_line_wait_ms"`
+}
+
+// HysteresisConfig is the routing.hysteresis namespace (gateway#825):
+// dual-threshold enter/exit pairs for the P1/P1.5 memory overloads. Enter
+// stays at the existing local_priority.max_*_memory_ratio; Exit is the
+// sticky release point — once tripped, local keeps diverting until the
+// ratio falls to Exit, so a load signal oscillating inside the band does
+// not flap routing every interval. Opt-in (enabled=false default) =
+// single-threshold legacy behavior. Exit must be < enter.
+type HysteresisConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// SystemMemoryExitRatio releases the P1 system-memory offload.
+	SystemMemoryExitRatio float64 `mapstructure:"system_memory_exit_ratio"`
+	// MLXMemoryExitRatio releases the P1.5 mlx-memory offload.
+	MLXMemoryExitRatio float64 `mapstructure:"mlx_memory_exit_ratio"`
 }
 
 // EscalationConfig is the routing.escalation namespace (gateway#821): the
@@ -2783,6 +2819,31 @@ func validate(cfg *Config) error {
 		}
 	}
 
+	// #825: routing signals sanity.
+	if cfg.Routing.Signals.Enabled {
+		sg := cfg.Routing.Signals
+		if sg.PrefixHitRatio <= 0 || sg.PrefixHitRatio >= 1 {
+			return fmt.Errorf("routing.signals.prefix_hit_ratio must be in (0, 1), got: %g", sg.PrefixHitRatio)
+		}
+		if sg.QueuedPromptTokens == 0 || sg.HeadOfLineWaitMS <= 0 {
+			return fmt.Errorf("routing.signals requires queued_prompt_tokens > 0 and head_of_line_wait_ms > 0 when enabled")
+		}
+	}
+
+	// #825: hysteresis sanity — exit must sit strictly below the enter
+	// thresholds or the band is empty and the sticky release never fires.
+	if cfg.Routing.Hysteresis.Enabled {
+		hy := cfg.Routing.Hysteresis
+		if hy.SystemMemoryExitRatio <= 0 || hy.SystemMemoryExitRatio >= cfg.Routing.LocalPriority.MaxSystemMemoryRatio {
+			return fmt.Errorf("routing.hysteresis.system_memory_exit_ratio must be in (0, max_system_memory_ratio), got: %g (enter %g)",
+				hy.SystemMemoryExitRatio, cfg.Routing.LocalPriority.MaxSystemMemoryRatio)
+		}
+		if hy.MLXMemoryExitRatio <= 0 || hy.MLXMemoryExitRatio >= cfg.Routing.LocalPriority.MaxMLXMemoryRatio {
+			return fmt.Errorf("routing.hysteresis.mlx_memory_exit_ratio must be in (0, max_mlx_memory_ratio), got: %g (enter %g)",
+				hy.MLXMemoryExitRatio, cfg.Routing.LocalPriority.MaxMLXMemoryRatio)
+		}
+	}
+
 	// G3: try_quota budget window sanity.
 	switch cfg.TryQuota.ResetWindow {
 	case "", "daily", "weekly", "monthly":
@@ -3757,6 +3818,17 @@ func DefaultConfig() Config {
 			Deadline: DeadlineConfig{
 				Enabled: false,
 				OnMiss:  "serve_local",
+			},
+			Signals: SignalsConfig{
+				Enabled:            false,
+				PrefixHitRatio:     0.6,
+				QueuedPromptTokens: 8192,
+				HeadOfLineWaitMS:   500,
+			},
+			Hysteresis: HysteresisConfig{
+				Enabled:               false,
+				SystemMemoryExitRatio: 0.74,
+				MLXMemoryExitRatio:    0.62,
 			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,

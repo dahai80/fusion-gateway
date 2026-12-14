@@ -371,6 +371,29 @@ Interactive callers (voice frontends, UI gates, auto-approvals) pass `X-Fusion-D
 | `routing.deadline.on_miss` | `serve_local` | `serve_local` \| `reject_504` when neither path can meet the deadline |
 
 
+### Engine signal consumption + hysteresis (gateway#825)
+
+The hardware collector now parses the decision-grade fusion-mlx gauges (`fusion_mlx_memory_pressure_level`, `fusion_mlx_queued_prompt_tokens`, `fusion_mlx_head_of_line_wait_ms`, `fusion_mlx_prefix_cache_hit_rate`, plus `metal_peak/wired_bytes` and `kv_hot_blocks_free` for the #826 estimator). Three consumption arms inside the legacy chain, all gated behind `routing.signals.enabled` (default off = byte-identical legacy):
+
+- **Hard admission** — engine pressure `CRITICAL` refuses new local requests for both traffic classes (reason `local_mem_pressure_offload`).
+- **Queue SLA spill** — queued prompt tokens AND head-of-line wait both over threshold spill traffic to cloud (`queue_sla_spillover`); callers declaring `X-Fusion-Request-Class: batch` spill at the base threshold, interactive traffic only at 2x or when pressure is already elevated.
+- **Prefix affinity** — a high prefix-cache hit rate under NORMAL pressure pins prefix-heavy requests local (`local_kv_hit`), overriding the output/input ratio heuristic (a warm KV prefix makes the local re-prefill nearly free). Never fights the memory guard.
+
+The receipt records each arm's verdict and the reasons ride `X-Route-Decision` + `route_reason` for fusion-event closed-loop calibration. All new gauges are treated as "no opinion" when absent (older fusion-mlx binaries keep current behavior).
+
+**Hysteresis** (`routing.hysteresis.enabled`, default off): P1/P1.5 memory overloads gain dual-threshold enter/exit pairs — enter stays at `local_priority.max_*_memory_ratio`, and once tripped, local stays offloaded until the ratio falls to `routing.hysteresis.*_exit_ratio`, so a load signal oscillating inside the band no longer flaps routing every collector interval. Exit must be strictly below enter (validated).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.signals.enabled` | `false` | Master switch for the three consumption arms |
+| `routing.signals.prefix_hit_ratio` | `0.6` | Prefix-cache hit-rate threshold for the `local_kv_hit` affinity pin |
+| `routing.signals.queued_prompt_tokens` | `8192` | Queue-pressure threshold (tokens; both thresholds must exceed) |
+| `routing.signals.head_of_line_wait_ms` | `500` | Queue-pressure threshold (ms) |
+| `routing.hysteresis.enabled` | `false` | Dual-threshold P1/P1.5 enter/exit pairs |
+| `routing.hysteresis.system_memory_exit_ratio` | `0.74` | Release the P1 offload (must be < enter) |
+| `routing.hysteresis.mlx_memory_exit_ratio` | `0.62` | Release the P1.5 offload (must be < enter) |
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.
