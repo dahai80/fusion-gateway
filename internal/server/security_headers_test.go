@@ -24,7 +24,10 @@ func Test674_SecurityHeadersStamped(t *testing.T) {
         "Referrer-Policy":         "no-referrer",
         "X-Content-Type-Options":  "nosniff",
         "X-Frame-Options":         "DENY",
-        "Permissions-Policy":      "interest-cohort=()",
+        // #814: interest-cohort dropped (feature removed in Chrome — it
+        // logged "Unrecognized feature" on every page load); aligned with
+        // the site-owned deny set.
+        "Permissions-Policy":      "camera=(), microphone=(), geolocation=()",
     }
     for k, want := range checks {
         if got := hdr.Get(k); got != want {

@@ -58,6 +58,7 @@ import (
 	redisstore "github.com/fusion-gateway/fusion-gateway/internal/store/redis"
 	"github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
 	"github.com/fusion-gateway/fusion-gateway/internal/traffic"
+	"github.com/fusion-gateway/fusion-gateway/internal/trafficx"
 	"github.com/fusion-gateway/fusion-gateway/internal/tryquota"
 
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -211,6 +212,15 @@ type Server struct {
 	// in Start (not New), so a service wired before Start would be lost —
 	// Start re-applies this field onto the fresh handler.
 	insightsSvc *insights.Service
+	// trafficSession is the API traffic record/replay layer (keploy-inspired,
+	// fusion-autotest#117 Phase 2 / KEPLOY_ADOPTION_PLAN). Wired lazily in
+	// withMiddleware from FUSION_GW_TRAFFIC_DIR / FUSION_GW_TRAFFIC_MODE;
+	// nil-safe — unset env means the traffic layer is fully off and the
+	// default request path is byte-identical to before. Replay mode is
+	// test-only: it short-circuits upstream calls and must never run on a
+	// production gateway.
+	trafficSession *trafficx.Session
+	trafficOnce    sync.Once
 	// eventRecorder is the fg_gateway_events audit sink (P3b-2) for anomaly
 	// ack/mute trails; same Start-time re-apply contract as insightsSvc.
 	eventRecorder insights.EventRecorder
@@ -1926,6 +1936,20 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		}
 
 		var final http.Handler = snapMiddleware(chain(handler))
+		// Traffic record/replay (fusion-autotest#117 Phase 2). Env-gated,
+		// lazy-init once; nil = off = zero behavior change. Record mode is
+		// observational; replay mode is test-only and short-circuits upstream
+		// calls (documented hazard: bypasses auth — never enable in prod).
+		s.trafficOnce.Do(func() {
+			sess, err := trafficx.FromEnv()
+			if err != nil {
+				slog.Error("traffic session init failed — layer off", "error", err)
+			}
+			s.trafficSession = sess
+		})
+		if s.trafficSession != nil {
+			final = s.trafficSession.Middleware(final)
+		}
 
 		// R2 (audit): a panic in any handler/middleware escaped withMiddleware
 		// with no recovery — Go's net/http top-level recover closed the

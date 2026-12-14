@@ -97,12 +97,23 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
     var provider adapter.Provider
     switch decision.Backend {
     case router.LocalBackend:
-        p, err := s.pool.GetByBackend("fusion-mlx")
-        if err != nil {
+        // #210 role-aware lookup: the local engine may be a typed fusion-mlx
+        // backend OR a shadow FusionMLXProvider over a local-classified
+        // openai-compatible backend. GetByBackend("fusion-mlx") is a strict
+        // NAME lookup and 503s on shadow-engine nodes even though the router
+        // just decided local (observed on the linux compat rig: hybrid-mode
+        // /v1/embeddings -> "Local embedding backend not available"). Fall
+        // back to the name lookup for pools that registered the provider
+        // under the conventional name without BuildProviders role resolution.
+        _, mlx := s.pool.FusionMLXName()
+        if mlx != nil {
+            provider = mlx
+        } else if p, err := s.pool.GetByBackend("fusion-mlx"); err == nil {
+            provider = p
+        } else {
             http.Error(w, `{"error":{"message":"Local embedding backend not available"}}`, http.StatusServiceUnavailable)
             return
         }
-        provider = p
 
     case router.ClusterBackend:
         if s.clusterDiscovery != nil && decision.NodeID != "" {
@@ -240,12 +251,17 @@ func (s *Server) handleRerank(w http.ResponseWriter, r *http.Request) {
     var provider adapter.Provider
     switch decision.Backend {
     case router.LocalBackend:
-        p, err := s.pool.GetByBackend("fusion-mlx")
-        if err != nil {
+        // #210 role-aware lookup (see /v1/embeddings above), name-lookup
+        // fallback for pools without BuildProviders role resolution.
+        _, mlx := s.pool.FusionMLXName()
+        if mlx != nil {
+            provider = mlx
+        } else if p, err := s.pool.GetByBackend("fusion-mlx"); err == nil {
+            provider = p
+        } else {
             http.Error(w, `{"error":{"message":"Local rerank backend not available"}}`, http.StatusServiceUnavailable)
             return
         }
-        provider = p
 
     case router.ClusterBackend:
         if s.clusterDiscovery != nil && decision.NodeID != "" {
