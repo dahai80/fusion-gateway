@@ -5,6 +5,8 @@ package server
 
 import (
     "context"
+    "crypto/sha256"
+    "encoding/hex"
     "encoding/json"
     "log/slog"
     "net/http"
@@ -93,6 +95,25 @@ func requestClassFromReq(r *http.Request) string {
         return ""
     }
     return strings.TrimSpace(r.Header.Get("X-Fusion-Request-Class"))
+}
+
+// prefixHashHeadLen bounds the hashed prompt head (#826): the first N
+// bytes of the flattened text carry the system prompt + repo context.
+const prefixHashHeadLen = 2048
+
+// prefixHashForText (#826): SHA-256 of the prompt head, hex-encoded.
+// Deterministic across sessions — identical system prompts in different
+// spaces produce the same hash and converge on the affinity map.
+func prefixHashForText(text string) string {
+    if text == "" {
+        return ""
+    }
+    head := text
+    if len(head) > prefixHashHeadLen {
+        head = head[:prefixHashHeadLen]
+    }
+    sum := sha256.Sum256([]byte(head))
+    return hex.EncodeToString(sum[:])
 }
 
 // emitEscalationEvent (#821): ops_events trace when the escalation channel

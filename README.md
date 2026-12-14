@@ -394,6 +394,23 @@ The receipt records each arm's verdict and the reasons ride `X-Route-Decision` +
 | `routing.hysteresis.mlx_memory_exit_ratio` | `0.62` | Release the P1.5 offload (must be < enter) |
 
 
+### Admission v2: KV footprint + prefix affinity (gateway#826)
+
+**KV footprint hard admission** (`routing.admission_v2`, default off): before selecting local, the router estimates the request's peak KV increment with the **same formula fusion-mlx's memory monitor uses** (single formula, two consumers — mlx #1957): `2 × kv_layers × (prompt + max_output tokens) × kv_heads × head_dim × dtype_bytes`. When live GPU headroom (`GPUAllocMemory − GPUInUseMemory`) cannot hold `safety_margin_bytes` + footprint, the request diverts to cloud with reason `kv_footprint_exceeded` (receipt records the local rejection). The chunked-prefill transient SDPA term is deliberately not modeled — it is per-chunk (bounded by the prefill step size) and covered by the safety margin. Geometry is hand-configured per model under `routing.admission_v2.kv_geometry` (mlx does not export layers/kv_heads/head_dim over any API); models without an entry are a no-op. Example: `kv_geometry: { "mlx-community/Qwen3.5-4B-MLX-4bit": { kv_layers: 36, kv_heads: 8, head_dim: 128, dtype_bytes: 2 } }` → ~144 KiB/token.
+
+**Request-prefix-hash affinity** (`routing.prefix_affinity`, default off): session affinity (P0.3) and the #805 warm-prefix stage only help requests sharing a `space_id`. Requests sharing a big prompt head across sessions — same repo context, same system prompt, different users — get no stickiness. The gateway hashes the first 2048 bytes of the flattened prompt; repeats within the TTL accumulate hits, and a prefix with `min_hits` (default 2) pins local under NORMAL pressure with reason `local_prefix_affinity` — never fighting the memory guard. Bounded map (`max_entries` 4096) + TTL eviction, same discipline as the #805 warm-prefix map. mlx does not export per-prefix hit sizes, so the gateway self-learns from its own request stream.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.admission_v2.enabled` | `false` | KV footprint hard admission master switch |
+| `routing.admission_v2.safety_margin_bytes` | `536870912` | Reserve kept un-allocated on top of the estimate (512 MiB) |
+| `routing.admission_v2.kv_geometry` | `{}` | Per-model KV geometry (kv_layers/kv_heads/head_dim/dtype_bytes) |
+| `routing.prefix_affinity.enabled` | `false` | Prefix-hash affinity master switch |
+| `routing.prefix_affinity.min_hits` | `2` | Repeats before the prefix earns the local pin (≥ 2) |
+| `routing.prefix_affinity.ttl_seconds` | `3600` | Idle prefix entries evict after this |
+| `routing.prefix_affinity.max_entries` | `4096` | Affinity map cap (oldest lastSeen evicted) |
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.

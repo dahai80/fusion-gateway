@@ -251,6 +251,28 @@ routing:
         system_memory_exit_ratio: 0.74        # release P1 (must be < enter)
         mlx_memory_exit_ratio: 0.62           # release P1.5 (must be < enter)
 
+    admission_v2:
+        # gateway#826: per-request KV footprint hard admission. The router
+        # estimates the request's peak KV increment with the same formula
+        # fusion-mlx uses (2 x kv_layers x tokens x kv_heads x head_dim x
+        # dtype_bytes) and refuses local when live GPU headroom cannot hold
+        # safety_margin + footprint. Models without a kv_geometry entry are
+        # a no-op. Defaults cover the chunked-prefill transient term.
+        enabled: false
+        safety_margin_bytes: 536870912        # 512 MiB reserve
+        kv_geometry: {}                       # e.g. model-id: {kv_layers: 36, kv_heads: 8, head_dim: 128, dtype_bytes: 2}
+
+    prefix_affinity:
+        # gateway#826: request-prefix-hash affinity beyond session affinity.
+        # Repeats of the same prompt head (same system prompt / repo context,
+        # different sessions) converge to local under NORMAL pressure.
+        # Bounded map + TTL eviction. mlx does not export per-prefix hit
+        # sizes, so the gateway self-learns from its own request stream.
+        enabled: false
+        min_hits: 2                           # repeats before the pin applies
+        ttl_seconds: 3600
+        max_entries: 4096
+
     intent_classifier:
         enabled: false                       # D4 semantic intent layer (issue #22)
         type: "router_light"                 # #191: "router_light" (1B LoRA, 30-50ms) or "laya" (sub-15ms via /v1/laya/decide)
