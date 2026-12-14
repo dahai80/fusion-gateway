@@ -109,6 +109,15 @@ type RouteRequest struct {
     // reports are ignored.
     EscalationFailures int
     LastErrorCode      string
+    // ForceLocal (#822): server-side hard-budget downgrade — when non-empty
+    // (reason string), the request is pinned to the local backend if the
+    // #800 allowed set still permits it and the local breaker is not open;
+    // otherwise it falls through to the normal chain.
+    ForceLocal string
+    // DeadlineMS (#823): the caller's relative remaining deadline budget in
+    // ms from X-Fusion-Deadline (0 = absent). Consumed by
+    // internal/router/deadline_823.go — the privacy allowed set still wins.
+    DeadlineMS int
 }
 
 type ClusterSelector interface {
@@ -979,6 +988,14 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     if hint := normalizeTierHint(req.TierHint); hint != "" {
         ctx = WithTierHint(ctx, hint)
     }
+    // #822: server-side hard-budget downgrade — force local when the
+    // allowed set permits and the local breaker is not open; otherwise
+    // fall through to the normal chain (the budget gate already decided
+    // this is a warn-only/fallback case, never a reject).
+    var budgetLocal *RouteDecision
+    if req.ForceLocal != "" && e.CircuitBreakerState(string(LocalBackend)) != StateOpen {
+        budgetLocal = &RouteDecision{Backend: LocalBackend, Reason: req.ForceLocal}
+    }
     // #821: the trusted escalation channel outranks the tier hint — a
     // looping task must reach a stronger model even if the caller also
     // asked for local_preferred.
@@ -986,6 +1003,9 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     // #820: tier hint steering runs before the RFC stages — an explicit
     // cloud_required/advisor pin is the caller's own contract decision.
     tierD := tierHintDecision(cfg, req, set, tierHintFromCtx(ctx), &receipt)
+    // #823: deadline-aware divert — an explicit latency contract from an
+    // authenticated caller outranks the opportunistic congestion stages.
+    deadlineD := e.deadlineDecision(cfg, req, set, &receipt)
     // #805: RFC-012 stages 2-4 run after the allowed-set gate and before
     // the legacy chain. A stage decision still passes through enforcePrivacy
     // (defense in depth — the stages already consult the allowed set).
@@ -993,10 +1013,14 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     ctx = stageCtx
     e.breakerMu.RLock()
     var decision *RouteDecision
-    if escD != nil {
+    if budgetLocal != nil {
+        decision = budgetLocal
+    } else if escD != nil {
         decision = escD
     } else if tierD != nil {
         decision = tierD
+    } else if deadlineD != nil {
+        decision = deadlineD
     } else if stageD != nil {
         decision = stageD
     } else {

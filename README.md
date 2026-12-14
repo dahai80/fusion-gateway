@@ -339,6 +339,38 @@ A long-running local task that keeps failing can report consecutive failures bac
 Each escalation steering decision also emits a `routing_escalation` ops event (source `gateway`, payload carries backend + reason) for the #689 ops flywheel.
 
 
+### Task budget ledger (gateway#822)
+
+Per-task aggregate budget: token/cost accumulation keyed by the trusted `X-Fusion-Work-Item` attribution (#790), closing the gap where one long-running agent task (one task id, many requests) had no budget while per-key/per-shell caps existed. **Callers must send `X-Fusion-Work-Item` to get budgeting** — untrusted or absent task ids are a no-op (no implicit per-IP accounting).
+
+Behavior:
+
+- **Soft warn** at `soft_ratio` (default 0.8) of the active ceiling: responses carry `X-Fusion-Budget-State: warn` + `X-Fusion-Budget-Remaining` (JSON: `tokens`, `cost_usd`); the advisor tier hint is downgraded to `local_preferred` (advisor auto-upgrade suppressed); a `task_budget_soft` ops event fires once per crossing. No request is rejected at soft level.
+- **Hard cutoff** at 100%: `hard_action` — `reject_402` (default: 402 with the #765 `insufficient_quota` envelope semantics, `error_code: task_budget_exceeded`), `fallback_local` (request pinned to local via the router's ForceLocal downgrade when the local breaker is closed), or `warn_only`. A `task_budget_hard` ops event fires once per crossing.
+- **Ledger**: in-memory, TTL (idle evict) + cap (oldest-evicted) bounded; debounced spend-flush projection every `flush_interval_seconds`. Durable per-request accounting already rides `fg_request_logs` (correlation columns carry `work_item_id` + tokens + cost) — the flush is observability, not a correctness dependency; the ledger resets on restart (fail-open).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.task_budget.enabled` | `false` | Master switch (off = byte-identical legacy behavior; hot-reloadable — the ledger is always constructed) |
+| `routing.task_budget.max_cost_usd` | `0` | Aggregate USD ceiling per task (0 = unlimited; at least one ceiling must be > 0 when enabled) |
+| `routing.task_budget.max_tokens` | `0` | Aggregate token ceiling per task (0 = unlimited) |
+| `routing.task_budget.soft_ratio` | `0.8` | Warn threshold as a fraction of the active ceiling, in (0, 1) |
+| `routing.task_budget.hard_action` | `reject_402` | `reject_402` \| `fallback_local` \| `warn_only` |
+| `routing.task_budget.ttl_seconds` | `3600` | Idle task entries evict after this |
+| `routing.task_budget.max_tasks` | `10000` | Ledger map cap (least-recently-seen evicted) |
+| `routing.task_budget.flush_interval_seconds` | `5` | Debounced flush projection cadence |
+
+
+### Deadline-aware divert (gateway#823)
+
+Interactive callers (voice frontends, UI gates, auto-approvals) pass `X-Fusion-Deadline: <ms>` — the caller's **relative remaining budget** in ms, measured from the moment the gateway reads it. The router forecasts the local TTFT as current fusion-mlx queue depth × recent TTFT p95 (existing `/metrics` scrape — no new exporter requirement) and, when the forecast alone exceeds the deadline, diverts to cloud with receipt reason `deadline_budget_exceeded` — but only when the #800 allowed set admits cloud. When neither path can make the deadline, `on_miss` governs: `serve_local` (default — best effort beats hard failure) or `reject_504` (`deadline_unreachable`). Deadline requests skip the warm-prefix stay-local pin (latency outranks cache warmth); the privacy allowed set still wins unconditionally. Streaming requests get the TTFT guarantee only — total duration depends on generation length and is not promised.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.deadline.enabled` | `false` | Master switch (off = header ignored, byte-identical legacy behavior) |
+| `routing.deadline.on_miss` | `serve_local` | `serve_local` \| `reject_504` when neither path can meet the deadline |
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.

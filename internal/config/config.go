@@ -383,6 +383,8 @@ type RoutingConfig struct {
 	RFCStages                      RFCStagesConfig           `mapstructure:"rfc_stages"`
 	Tiers                          TiersConfig               `mapstructure:"tiers"`
 	Escalation                     EscalationConfig          `mapstructure:"escalation"`
+	TaskBudget                     TaskBudgetConfig          `mapstructure:"task_budget"`
+	Deadline                       DeadlineConfig            `mapstructure:"deadline"`
 }
 
 // EscalationConfig is the routing.escalation namespace (gateway#821): the
@@ -395,6 +397,50 @@ type RoutingConfig struct {
 type EscalationConfig struct {
 	Enabled          bool `mapstructure:"enabled"`
 	FailureThreshold int  `mapstructure:"failure_threshold"`
+}
+
+// TaskBudgetConfig is the routing.task_budget namespace (gateway#822):
+// per-task (work-item) token/cost accumulation with a soft-warn and a hard
+// cutoff. Scoped to trusted task attribution (X-Fusion-Work-Item honored
+// only from master key / correlation.trusted_task_keys — the #790 rule);
+// untrusted or absent task ids are a no-op (no implicit per-IP accounting).
+// Opt-in (enabled=false default) = byte-identical legacy behavior.
+type TaskBudgetConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// MaxCostUSD / MaxTokens are the aggregate ceilings for one task. At
+	// least one must be > 0 when enabled.
+	MaxCostUSD float64 `mapstructure:"max_cost_usd"`
+	MaxTokens  int64   `mapstructure:"max_tokens"`
+	// SoftRatio: at ratio >= SoftRatio of the active ceiling the response
+	// carries X-Fusion-Budget-State: warn (no request is rejected).
+	SoftRatio float64 `mapstructure:"soft_ratio"`
+	// HardAction at 100%: reject_402 (default, #765 insufficient_quota
+	// envelope) | fallback_local (downgrade to local when the privacy
+	// allowed set permits) | warn_only.
+	HardAction string `mapstructure:"hard_action"`
+	// TTLSeconds: idle task entries evict after this; MaxTasks caps the map
+	// (oldest lastSeen evicted) — both bound the ledger.
+	TTLSeconds  int `mapstructure:"ttl_seconds"`
+	MaxTasks    int `mapstructure:"max_tasks"`
+	// FlushIntervalSeconds: debounced dirty-entry flush cadence (the #779
+	// store debounce pattern). Durable per-request accounting already rides
+	// fg_request_logs (work_item_id columns); the flush is a log/ops-event
+	// projection, not a correctness dependency.
+	FlushIntervalSeconds int `mapstructure:"flush_interval_seconds"`
+}
+
+// DeadlineConfig is the routing.deadline namespace (gateway#823):
+// deadline-aware divert. Interactive callers pass X-Fusion-Deadline
+// (relative remaining budget in ms); the router forecasts the local TTFT
+// (queue depth x recent TTFT p95) and diverts to cloud when the forecast
+// alone exceeds the deadline. OnMiss governs the neither-path-makes-it
+// case: serve_local (default — best effort beats hard failure) or
+// reject_504. Opt-in (enabled=false default) = byte-identical legacy
+// behavior; the privacy allowed set still wins unconditionally.
+type DeadlineConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// OnMiss: what to do when the deadline cannot be met on either path.
+	OnMiss string `mapstructure:"on_miss"`
 }
 
 // TiersConfig is the routing.tiers namespace (gateway#820): named model
@@ -2709,6 +2755,34 @@ func validate(cfg *Config) error {
 		}
 	}
 
+	// #822: task budget ledger sanity.
+	if cfg.Routing.TaskBudget.Enabled {
+		tb := cfg.Routing.TaskBudget
+		if tb.MaxCostUSD <= 0 && tb.MaxTokens <= 0 {
+			return fmt.Errorf("routing.task_budget requires max_cost_usd > 0 or max_tokens > 0 when enabled")
+		}
+		if tb.SoftRatio <= 0 || tb.SoftRatio >= 1 {
+			return fmt.Errorf("routing.task_budget.soft_ratio must be in (0, 1), got: %g", tb.SoftRatio)
+		}
+		switch tb.HardAction {
+		case "reject_402", "fallback_local", "warn_only":
+		default:
+			return fmt.Errorf("routing.task_budget.hard_action must be one of reject_402, fallback_local, warn_only, got: %q", tb.HardAction)
+		}
+		if tb.TTLSeconds < 0 || tb.MaxTasks < 0 {
+			return fmt.Errorf("routing.task_budget ttl_seconds/max_tasks must be >= 0")
+		}
+	}
+
+	// #823: deadline divert sanity.
+	if cfg.Routing.Deadline.Enabled {
+		switch cfg.Routing.Deadline.OnMiss {
+		case "serve_local", "reject_504":
+		default:
+			return fmt.Errorf("routing.deadline.on_miss must be one of serve_local, reject_504, got: %q", cfg.Routing.Deadline.OnMiss)
+		}
+	}
+
 	// G3: try_quota budget window sanity.
 	switch cfg.TryQuota.ResetWindow {
 	case "", "daily", "weekly", "monthly":
@@ -3669,6 +3743,20 @@ func DefaultConfig() Config {
 			Escalation: EscalationConfig{
 				Enabled:          false,
 				FailureThreshold: 2,
+			},
+			TaskBudget: TaskBudgetConfig{
+				Enabled:              false,
+				MaxCostUSD:           0,
+				MaxTokens:            0,
+				SoftRatio:            0.8,
+				HardAction:           "reject_402",
+				TTLSeconds:           3600,
+				MaxTasks:             10000,
+				FlushIntervalSeconds: 5,
+			},
+			Deadline: DeadlineConfig{
+				Enabled: false,
+				OnMiss:  "serve_local",
 			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,

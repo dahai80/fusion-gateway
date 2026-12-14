@@ -203,6 +203,31 @@ routing:
         enabled: false
         failure_threshold: 2
 
+    task_budget:
+        # gateway#822: per-task (X-Fusion-Work-Item) token/cost accumulation
+        # with soft-warn and hard cutoff. Scoped to trusted task attribution
+        # (master key / correlation.trusted_task_keys); untrusted or absent
+        # task ids are a no-op — callers must send the task header to get
+        # budgeting. At least one of max_cost_usd / max_tokens must be > 0.
+        enabled: false
+        max_cost_usd: 0                       # aggregate USD ceiling per task (0 = unlimited)
+        max_tokens: 0                         # aggregate token ceiling per task (0 = unlimited)
+        soft_ratio: 0.8                       # X-Fusion-Budget-State: warn at 80% (advisor auto-upgrade suppressed)
+        hard_action: "reject_402"             # reject_402 | fallback_local | warn_only
+        ttl_seconds: 3600                     # idle task entries evict after 1h
+        max_tasks: 10000                      # ledger map cap (oldest evicted)
+        flush_interval_seconds: 5             # debounced spend-flush projection cadence
+
+    deadline:
+        # gateway#823: deadline-aware divert. Interactive callers pass
+        # X-Fusion-Deadline (relative remaining budget in ms); the router
+        # forecasts the local TTFT (queue depth x recent TTFT p95) and
+        # diverts to cloud when the forecast alone exceeds the deadline and
+        # the cloud is in the allowed set. Deadline requests skip the
+        # warm-prefix stay-local pin; the privacy allowed set always wins.
+        enabled: false
+        on_miss: "serve_local"                # serve_local | reject_504
+
     intent_classifier:
         enabled: false                       # D4 semantic intent layer (issue #22)
         type: "router_light"                 # #191: "router_light" (1B LoRA, 30-50ms) or "laya" (sub-15ms via /v1/laya/decide)
