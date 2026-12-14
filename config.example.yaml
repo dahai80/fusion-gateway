@@ -273,6 +273,18 @@ routing:
         ttl_seconds: 3600
         max_entries: 4096
 
+    canary:
+        # gateway#836: nightly-flywheel canary adapters (fusion-trainer#181).
+        # The trainer registers a freshly gated LoRA adapter at a low traffic
+        # share via POST /admin/api/canary/register (same fg-key chain as the
+        # fine-tune proxy), promotes on the next day's gated eval via
+        # POST /admin/api/canary/promote, and DELETEs to roll back. Eligible
+        # sessions sample into the canary deterministically and stick there
+        # through share changes; promote pins the canary at 100% atomically.
+        # Only local fusion-mlx decisions are eligible (LoRA hot-mounts
+        # per request there). Registry persists to <store.data_dir>/canary.json.
+        enabled: false                        # off = registry inert, traffic unchanged
+
     intent_classifier:
         enabled: false                       # D4 semantic intent layer (issue #22)
         type: "router_light"                 # #191: "router_light" (1B LoRA, 30-50ms) or "laya" (sub-15ms via /v1/laya/decide)

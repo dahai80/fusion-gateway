@@ -15,6 +15,7 @@ var (
     requestDuration *prometheus.HistogramVec
     tokensTotal *prometheus.CounterVec
     routeDecisions *prometheus.CounterVec
+    canaryRouted *prometheus.CounterVec
     circuitBreakerState *prometheus.GaugeVec
     circuitBreakerTrips *prometheus.CounterVec
     hwMemoryUsedRatio prometheus.Gauge
@@ -101,6 +102,14 @@ func init() {
         Name: "fusion_gateway_route_decisions_total",
         Help: "Route decision counts",
     }, []string{"backend", "reason"})
+
+    // #836: canary sampling outcome per base model — variant=stable counts
+    // requests that sampled OUT of the canary so the share is reconstructible
+    // from /metrics alone.
+    canaryRouted = prometheus.NewCounterVec(prometheus.CounterOpts{
+        Name: "fusion_gateway_canary_routed_total",
+        Help: "Canary routing outcomes for local backend requests",
+    }, []string{"model", "variant"})
 
     circuitBreakerState = prometheus.NewGaugeVec(prometheus.GaugeOpts{
         Name: "fusion_gateway_circuit_breaker_state",
@@ -259,6 +268,7 @@ func init() {
     registry.MustRegister(
         requestsTotal, requestDuration, tokensTotal,
         routeDecisions, circuitBreakerState, circuitBreakerTrips,
+        canaryRouted,
         hwMemoryUsedRatio, hwSwapUsedBytes, hwSwapPageInRate, hwSwapPageOutRate,
         hwGPUDeviceUtilization, hwGPURendererUtilization, hwGPUTilerUtilization,
         hwGPUMemoryInUseBytes, hwGPUMemoryAllocBytes,
@@ -361,6 +371,13 @@ func RecordPersistDropped()  { persistDropped.Inc() }
 
 func UpdateCircuitBreakerState(backend string, state int) {
     circuitBreakerState.WithLabelValues(backend).Set(float64(state))
+}
+
+// CanaryRoutedTotal (#836): one canary sampling outcome — variant is
+// "sampled" | "sticky" | "stable" ("stable" only counted when a sticky key
+// was present so pure anonymous traffic does not double-count volume).
+func CanaryRoutedTotal(model, variant string) {
+    canaryRouted.WithLabelValues(model, variant).Inc()
 }
 
 func UpdateHardwareMetrics(

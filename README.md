@@ -423,6 +423,17 @@ A deterministic prompt whose first response carried a contract-violating (non-em
 | `cache.chat_models` | `[]` | Per-model cache allowlist for chat completions (empty = all) |
 
 
+### Sticky canary routing for nightly-flywheel adapters (gateway#836)
+
+fusion-trainer's NightlyFlywheel (fusion-trainer#181) registers each nightly-gated LoRA adapter as a sticky canary at a low traffic share, then promotes or rolls back on the next day's gated eval. The gateway now owns that split:
+
+- **Admin surface** (`/admin/api/canary/*`, same fg-key chain as the fine-tune proxy): `POST /admin/api/canary/register` `{model, adapter, traffic_share, sticky}`, `POST /admin/api/canary/promote` `{model, adapter}` (atomic share flip to 100% — no mixed-routing window), `DELETE /admin/api/canary/{adapter}` (rollback, clears sticky pins), `GET /admin/api/canary` (readback).
+- **Sampling**: local fusion-mlx decisions only (LoRA hot-mounts per request there; cloud untouched). New sessions sample deterministically — `sha256(model|key)` head against the share, so retries agree without map state. Sticky sessions (`SpaceID` key) stay pinned through share changes; a re-registration with a different adapter clears stale pins.
+- **Persistence**: the registry survives restarts via `<store.data_dir>/canary.json` (temp+rename; corrupt file = fail-open empty). `routing.canary.enabled=false` (default) keeps the registry answerable for the trainer but leaves traffic unchanged.
+- **Metrics**: `fusion_gateway_canary_routed_total{model, variant}` with `variant` = `sampled` | `sticky` | `stable` | `promoted`.
+
+#834's `/admin/api/routing/{canary,promote}` proposal is superseded by this namespace (noted on that issue).
+
 ### Shell factory dashboard stream proxy (gateway#837)
 
 The shell factory dashboard (MemoryLeaseMonitor / AdapterEvalCard / QuoteCalibrationCard) opens a shell-session-authenticated SSE at `GET /api/v1/factory/dashboard/stream`; the gateway proxies it to the fusion-supervisor admin face `GET /admin/api/stream/dashboard` (`catalog.supervisor_admin_url`, default `http://127.0.0.1:9100`). Framing and heartbeat comments pass through verbatim (`FlushInterval: -1`); client session credentials (Authorization / Cookie) are stripped before forwarding. Until supervisor implements the stream (supervisor#204) the upstream 404 passes through unchanged — the shell degrades honestly; an unreachable supervisor answers a 502 `supervisor_unreachable` envelope.
