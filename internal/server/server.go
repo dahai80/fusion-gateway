@@ -1458,6 +1458,15 @@ func (s *Server) Start() error {
 		// fg-key auth chain (withMiddleware). Gateway injects X-Fusion-Route
 		// internally — clients send nothing extra.
 		mux.HandleFunc("/admin/api/fine-tune/", s.withMiddleware(s.handleMLXAdminProxy))
+		// #836: nightly-flywheel canary surfaces — same fg-key chain as the
+		// fine-tune proxy (the trainer already holds it). Register/promote/
+		// delete mutate the engine-owned registry; GET is the ops readback.
+		// Sampled traffic stays unchanged while routing.canary.enabled=false,
+		// so the trainer's best-effort calls never 404 during rollout.
+		mux.HandleFunc("/admin/api/canary/register", s.withMiddleware(s.handleCanaryRegister))
+		mux.HandleFunc("/admin/api/canary/promote", s.withMiddleware(s.handleCanaryPromote))
+		mux.HandleFunc("/admin/api/canary/", s.withMiddleware(s.handleCanaryDelete))
+		mux.HandleFunc("/admin/api/canary", s.withMiddleware(s.handleCanaryList))
 		mux.Handle("/admin/", http.StripPrefix("/admin/", adminui.Handler()))
 	}
 

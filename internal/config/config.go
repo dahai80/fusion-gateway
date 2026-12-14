@@ -389,6 +389,18 @@ type RoutingConfig struct {
 	Hysteresis                     HysteresisConfig          `mapstructure:"hysteresis"`
 	AdmissionV2                    AdmissionV2Config         `mapstructure:"admission_v2"`
 	PrefixAffinity                 PrefixAffinityConfig      `mapstructure:"prefix_affinity"`
+	Canary                         CanaryConfig              `mapstructure:"canary"`
+}
+
+// CanaryConfig is the routing.canary namespace (gateway#836): sticky canary
+// routing for nightly-flywheel LoRA adapters. Off = the registry is inert
+// and every request routes on the legacy chain. The registry itself lives on
+// the engine and persists to <store.data_dir>/canary.json.
+type CanaryConfig struct {
+	// Enabled gates Apply — the admin registration routes stay answerable
+	// (so the trainer's best-effort call does not 404 during rollout) but
+	// sampled traffic is unchanged while off.
+	Enabled bool `mapstructure:"enabled"`
 }
 
 // AdmissionV2Config is the routing.admission_v2 namespace (gateway#826):
@@ -3923,6 +3935,9 @@ func DefaultConfig() Config {
 				MinHits:    2,
 				TTLSeconds: 3600,
 				MaxEntries: 4096,
+			},
+			Canary: CanaryConfig{
+				Enabled: false,
 			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,

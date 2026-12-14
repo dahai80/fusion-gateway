@@ -190,6 +190,10 @@ type Engine struct {
     hysMLXTripped     bool
     // #826: bounded request-prefix-hash affinity map (routing.prefix_affinity).
     prefixAffinity *prefixAffinityState
+    // #836: nightly-flywheel canary registry (routing.canary). Always
+    // constructed so hot-reload can enable routing.canary without a restart
+    // (#617 boot-time-state trap); disabled = Apply consults nothing.
+    canary *CanaryRegistry
 
     cfg             *config.ConfigSnapshot
     hwCollector     *hardware.Collector
@@ -300,6 +304,9 @@ func NewEngine(cfg *config.ConfigSnapshot, hwCollector *hardware.Collector) *Eng
         // can enable routing.prefix_affinity without a restart (the #617
         // boot-time-state trap); disabled = observe is never called.
         prefixAffinity: newPrefixAffinityState(cfg.Config.Routing.PrefixAffinity),
+        // #836: canary registry — persisted state restored when a data dir
+        // is configured (empty dir = in-memory only).
+        canary: newCanaryRegistry(cfg),
     }
 
     // Sub-task 3 (#102 ADR-001): opt-in local wait-queue, engaged ONLY in
@@ -1051,6 +1058,26 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     // breaker state the chain just used.
     decision = e.enforcePrivacy(cfg, req, pin, decision, set, &receipt)
     e.breakerMu.RUnlock()
+
+    // #836: canary sampling — only requests that already landed on the
+    // local fusion-mlx backend are eligible (LoRA adapters hot-mount there
+    // and mean nothing elsewhere). Runs after the privacy enforcement so a
+    // diverted/rejected decision is never touched. The sticky key is the
+    // cowork space id when present (P0.3 precedent); anonymous local
+    // requests sample per-request only when share >= 1.
+    if decision != nil && !decision.Rejected && decision.Backend == LocalBackend && decision.Adapter == "" {
+        if cfg.Config.Routing.Canary.Enabled && e.canary != nil {
+            if adapter, variant := e.canary.Apply(req.Model, req.SpaceID); adapter != "" {
+                decision.Adapter = adapter
+                decision.Reason = "canary_" + variant
+                observability.CanaryRoutedTotal(req.Model, variant)
+                slog.Info("canary adapter sampled",
+                    "model", req.Model, "adapter", adapter, "variant", variant)
+            } else if variant == "none" && req.SpaceID != "" {
+                observability.CanaryRoutedTotal(req.Model, "stable")
+            }
+        }
+    }
     // enforcePrivacy may have extended the receipt via the pointer (cluster
     // conversion + pick, or the reject shape) — adopt its version so the
     // close-out below appends to the full trail, not a stale slice.
