@@ -167,6 +167,16 @@ func (e *Engine) rfcStagesDecision(ctx context.Context, cfg *config.ConfigSnapsh
         ctx = WithRFCStayLocal(ctx)
     }
 
+    // #820: local_preferred hint outranks the cloud-divert stages (4a/4b/3)
+    // — the caller explicitly asked to keep this request on the local
+    // ladder. Protective overload stages (P1/P1.5/P2) still apply in the
+    // legacy chain, and privacy still wins unconditionally; only the
+    // opportunistic cost/latency diverts are suppressed. The warm-prefix
+    // affinity stage below still runs (it pins local, same direction).
+    if tierHintFromCtx(ctx) == TierHintLocalPreferred {
+        return nil, ctx
+    }
+
     // Stage 4a: capability escalation — predicted context beyond the local
     // attention knee goes to cloud when the cloud is in the allowed set.
     if hasBudget && budget.InputTokens >= escal && set.Cloud && cloudUsable(cfg, req) {
