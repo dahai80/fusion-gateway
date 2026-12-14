@@ -234,7 +234,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             HarnessState: harnessStateFromReq(r),
             TierHint:     tierHintFromReq(r),
         }
-        routeReq.EscalationFailures, routeReq.LastErrorCode = escalationFromReq(r)
+        routeReq.EscalationFailures, routeReq.LastErrorCode, routeReq.LastErrorClass = escalationFromReq(r)
         routeReq.DeadlineMS = deadlineFromReq(r)
         routeReq.RequestClass = requestClassFromReq(r)
         routeReq.PrefixHash = prefixHashForText(routeReq.Text)
@@ -1734,7 +1734,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         HarnessState: harnessStateFromReq(r),
         TierHint:     tierHintFromReq(r),
     }
-    routeReq.EscalationFailures, routeReq.LastErrorCode = escalationFromReq(r)
+    routeReq.EscalationFailures, routeReq.LastErrorCode, routeReq.LastErrorClass = escalationFromReq(r)
     routeReq.DeadlineMS = deadlineFromReq(r)
     routeReq.RequestClass = requestClassFromReq(r)
     routeReq.PrefixHash = prefixHashForText(routeReq.Text)
