@@ -172,7 +172,12 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         decision = mmDecision
     } else {
         escFailures, escLastErr := escalationFromReq(r)
-        decision = s.router.Decide(ctx, &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r), EscalationFailures: escFailures, LastErrorCode: escLastErr})
+        routeReq := &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r), EscalationFailures: escFailures, LastErrorCode: escLastErr, DeadlineMS: deadlineFromReq(r)}
+        // #822: task-budget gate (soft header / hard action) before routing.
+        if !s.taskBudgetAdmit(ctx, w, routeReq) {
+            return
+        }
+        decision = s.router.Decide(ctx, routeReq)
         s.emitEscalationEvent(ctx, decision)
     }
 

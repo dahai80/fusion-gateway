@@ -235,6 +235,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             TierHint:     tierHintFromReq(r),
         }
         routeReq.EscalationFailures, routeReq.LastErrorCode = escalationFromReq(r)
+        routeReq.DeadlineMS = deadlineFromReq(r)
+        // #822: task-budget gate (soft header / hard action) before routing.
+        if !s.taskBudgetAdmit(ctx, w, routeReq) {
+            return
+        }
         decision = s.router.Decide(ctx, routeReq)
         s.emitEscalationEvent(ctx, decision)
     }
@@ -1727,6 +1732,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         TierHint:     tierHintFromReq(r),
     }
     routeReq.EscalationFailures, routeReq.LastErrorCode = escalationFromReq(r)
+    routeReq.DeadlineMS = deadlineFromReq(r)
     decision := s.router.Decide(ctx, routeReq)
     s.emitEscalationEvent(ctx, decision)
 

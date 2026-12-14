@@ -8,6 +8,7 @@ import (
     "encoding/json"
     "log/slog"
     "net/http"
+    "strconv"
     "strings"
 
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
@@ -60,6 +61,27 @@ func escalationFromReq(r *http.Request) (failures int, lastErrCode string) {
         return 0, ""
     }
     return payload.ConsecutiveFailures, strings.TrimSpace(payload.LastErrorCode)
+}
+
+// deadlineFromReq (#823): X-Fusion-Deadline in ms, relative-to-now semantics
+// (remaining budget from the moment the gateway reads it). Malformed,
+// negative, or oversized values are ignored (0 = no deadline contract).
+// Honored from any authenticated caller — steering stays gated by the #800
+// allowed set, so it can only narrow the caller's own routing upward.
+func deadlineFromReq(r *http.Request) int {
+    if r == nil {
+        return 0
+    }
+    raw := strings.TrimSpace(r.Header.Get("X-Fusion-Deadline"))
+    if raw == "" {
+        return 0
+    }
+    ms, err := strconv.Atoi(raw)
+    if err != nil || ms <= 0 || ms > 24*60*60*1000 {
+        slog.Debug("malformed X-Fusion-Deadline header ignored", "value", raw)
+        return 0
+    }
+    return ms
 }
 
 // emitEscalationEvent (#821): ops_events trace when the escalation channel

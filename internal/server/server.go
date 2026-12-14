@@ -201,6 +201,11 @@ type Server struct {
 	// withMiddleware skips emission entirely when nil — the default request
 	// path is byte-identical to before.
 	opsEmitter ops.Sink
+	// taskLedger (#822): bounded in-memory per-task budget accumulator.
+	// Exists even when routing.task_budget is disabled (zero cost until
+	// first Add) so hot-reload can enable the feature without a restart.
+	// nil-safe: gates and the record sink skip when nil.
+	taskLedger *TaskBudgetLedger
 	// feedbackStore is the fusion_ops.feedback ingest (fusion-site#215),
 	// wired by main.go when the ops DSN is present; nil keeps the endpoint
 	// answering 503.
@@ -511,6 +516,10 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 	tc := taskContextForSink(ctx, keyName, isMaster, trustedKeys)
 	billed := s.costTracker.RecordWithTask(keyName, backend, model, promptTokens, completionTokens, trafficFeaturesFromLog(ctx), tc.toCostTask(), tc.IdempotencyKey)
 	s.chargeQuota(keyName, teamID, billed)
+	// #822: accumulate the accounted call into the per-task budget ledger
+	// (trusted work-item attribution only; no-op when the feature is off or
+	// the call was unattributed).
+	s.taskBudgetRecord(ctx, tc.WorkItemID, promptTokens, completionTokens, billed)
 	// Shell-plane daily ledger (#779 Phase 1): admission charged the
 	// estimated input tokens (enforceShellRateLimit); completion tokens are
 	// charged here once the response finished, so the web_shell daily cap
@@ -1021,6 +1030,7 @@ func New(
 		oauth2States:      make(map[string]oauth2StateEntry),
 		mcpHandler:        initMCPHandler(cfg),
 		taskRegistry:      NewTaskRegistry(),
+		taskLedger:        newTaskBudgetLedgerFromConfig(cfg),
 		activeReqs:        newActiveRequests(),
 		shutdownCtx:       shutdownCtx,
 		shutdownCancel:    shutdownCancel,

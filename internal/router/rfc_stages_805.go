@@ -222,8 +222,9 @@ func (e *Engine) rfcStagesDecision(ctx context.Context, cfg *config.ConfigSnapsh
     // on local fusion-mlx sticks to it; switching would drop the prefix and
     // pay a full re-prefill on the next turn. The local node is always
     // inside the allowed set (privacy excludes cloud / LAN-cluster, not the
-    // local node), so no set check is needed here.
-    if req.SpaceID != "" && req.Model != "" {
+    // local node), so no set check is needed here. #823: deadline requests
+    // skip the pin — latency outranks cache warmth.
+    if req.SpaceID != "" && req.Model != "" && !deadlineActive(cfg, req) {
         cached := e.warmPrefixFor(req.SpaceID, req.Model)
         if cached > st.WarmPrefixMinTokens && e.localUsable(cfg, req, snap) {
             *receipt = append(*receipt, ReceiptEntry{
