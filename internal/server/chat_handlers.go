@@ -234,7 +234,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             HarnessState: harnessStateFromReq(r),
             TierHint:     tierHintFromReq(r),
         }
+        routeReq.EscalationFailures, routeReq.LastErrorCode = escalationFromReq(r)
         decision = s.router.Decide(ctx, routeReq)
+        s.emitEscalationEvent(ctx, decision)
     }
 
     // §13.2: a qualified model id pins the backend deterministically
@@ -1724,7 +1726,9 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         HarnessState: harnessStateFromReq(r),
         TierHint:     tierHintFromReq(r),
     }
+    routeReq.EscalationFailures, routeReq.LastErrorCode = escalationFromReq(r)
     decision := s.router.Decide(ctx, routeReq)
+    s.emitEscalationEvent(ctx, decision)
 
     // §13.2: qualified model pin (mirror /v1/chat/completions).
     decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
