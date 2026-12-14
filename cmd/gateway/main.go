@@ -20,6 +20,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 	"github.com/fusion-gateway/fusion-gateway/internal/correlation"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
+	"github.com/fusion-gateway/fusion-gateway/internal/fusevent"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
 	"github.com/fusion-gateway/fusion-gateway/internal/lifecycle"
@@ -637,6 +638,20 @@ func run(configPath string) error {
 	// (cancel + join) each before returning — prior safeGo-with-defer-cancel
 	// pattern raced a mid-write stop. These are stopped in shutdown order below.
 	var bgWorkers []*lifecycle.Worker
+
+	// #832: routing-decision events to the fusion-event UDS bus. Opt-in via
+	// routing_events.enabled + socket_path (validated at load). Fire-and-
+	// forget: a full queue or unreachable socket drops + counts, routing
+	// never blocks. Flushing stops with the lifecycle bgWorker shutdown.
+	if snap.Config.RoutingEvents.Enabled {
+		feClient := fusevent.New(snap.Config.RoutingEvents.SocketPath, snap.Config.RoutingEvents.MaxQueue)
+		feClient.Start(context.Background())
+		routerEngine.SetRoutingEventSink(feClient)
+		bgWorkers = append(bgWorkers, feClient.Worker())
+		slog.Info("routing event emission enabled",
+			"socket_path", snap.Config.RoutingEvents.SocketPath,
+			"max_queue", snap.Config.RoutingEvents.MaxQueue)
+	}
 
 	// #755 (flywheel correlation layer): opt-in transport-side request
 	// metadata logging keyed by correlation id. Default off = no store, no

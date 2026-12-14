@@ -199,6 +199,9 @@ type Engine struct {
     // constructed so hot-reload can enable routing.canary without a restart
     // (#617 boot-time-state trap); disabled = Apply consults nothing.
     canary *CanaryRegistry
+    // #832: optional routing-decision event sink (fusion-event UDS bus).
+    // Nil = emission disabled; wired once at startup by main.go.
+    routingEventSink RoutingEventSink
 
     cfg             *config.ConfigSnapshot
     hwCollector     *hardware.Collector
@@ -1119,6 +1122,11 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
         slog.Warn("routing decision latency above acceptance target",
             "decide_ms", ms, "reason", decision.Reason)
     }
+
+    // #832: one structured routing-decision event to the fusion-event bus
+    // (opt-in sink; nil = no-op). Fires after the full decision shape is
+    // final (tier, adapter, cost, receipt) and before admission.
+    e.emitRoutingEvent(ctx, req, decision)
 
     // Apply deferred trip calls outside read lock (use e.Trip for proper locking)
     for _, reason := range trips {

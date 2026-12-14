@@ -571,6 +571,16 @@ correlation:
     # from any other credential is ignored (unattributed bucket).
     trusted_task_keys: []
 
+# gateway#832: structured routing-decision events to the fusion-event UDS
+# bus (JSON-RPC 2.0 event.publish, reserved gateway.* kinds). One event
+# per routing decision: trace_id, tier, routing_reason (frozen taxonomy),
+# backend, escalate_from, deadline_ms, outcome. Fire-and-forget — full
+# queue drops + counts, the routing hot path never blocks. Default off.
+routing_events:
+    enabled: false
+    # socket_path: "/tmp/fusion-event.sock"   # fusion-event daemon UDS socket
+    max_queue: 512
+
 cors:
     allowed_origins:
         - "*"
