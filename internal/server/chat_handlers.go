@@ -1273,7 +1273,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     }
     // Cache lookup
     var cacheKey string
-    if s.cache != nil && !bypass {
+    if s.cache != nil && !bypass && s.cacheModelCacheable(req.Model) {
         cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
             "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop)
         if cached, ok := s.cache.Get(cacheKey); ok {
@@ -1319,7 +1319,8 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // such requests. Nil-temperature requests keep the cache so the
     // default-path dedup behavior is unchanged.
     semanticSkip := semanticCacheOptedOut(ctx) ||
-        (req.Temperature != nil && *req.Temperature > 0)
+        (req.Temperature != nil && *req.Temperature > 0) ||
+        !s.cacheModelCacheable(req.Model) // #829: per-model cache allowlist
     semanticKey := semanticCacheKey{}
     if !semanticSkip {
         semanticKey = s.semanticCachePrompt(req)
@@ -1863,6 +1864,16 @@ func cacheWorthyChatResponse(resp *adapter.ChatResponse) bool {
     if resp == nil || len(resp.Choices) == 0 {
         return false
     }
+    // #829: a non-stop finish reason means the payload is not a complete
+    // generation — "length" (max_tokens truncation, the #510 poison shape's
+    // sibling) or a vendor anomaly marker. Caching a truncated body pins
+    // every identical retry to it for the full TTL. "tool_calls" is a
+    // complete generation (the OpenAI convention for tool-call turns) and
+    // stays cacheable; empty finish_reason (older providers that never set
+    // it) keeps the legacy behavior.
+    if fr := resp.Choices[0].FinishReason; fr != "" && fr != "stop" && fr != "tool_calls" {
+        return false
+    }
     switch msg := resp.Choices[0].Message.(type) {
     case map[string]interface{}:
         if tc, present := msg["tool_calls"]; present && tc != nil {
@@ -1877,6 +1888,21 @@ func cacheWorthyChatResponse(resp *adapter.ChatResponse) bool {
         }
     }
     return true
+}
+
+// cacheModelCacheable (#829): the per-model chat-cache allowlist.
+// cache.chat_models empty (default) = every model cacheable — byte-identical
+// legacy. Non-empty: exact / "*" / trailing-"*" match (same convention as
+// routing.cloud_models, router.ModelAllowedByCloudList). A non-cacheable
+// model skips exact-cache lookup/store, the semantic cache, and the
+// coalescer publish entirely — identical retries always fetch fresh, so a
+// vendor that returns contract-violating payloads can never pin them.
+func (s *Server) cacheModelCacheable(model string) bool {
+    patterns := s.cfg.Config.Cache.ChatModels
+    if len(patterns) == 0 {
+        return true
+    }
+    return router.ModelAllowedByCloudList(model, patterns)
 }
 
 // stampRouteInfo records route context (model, channel, backend) on the

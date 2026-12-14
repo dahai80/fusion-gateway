@@ -411,6 +411,18 @@ The receipt records each arm's verdict and the reasons ride `X-Route-Decision` +
 | `routing.prefix_affinity.max_entries` | `4096` | Affinity map cap (oldest lastSeen evicted) |
 
 
+### Response-cache poisoning guard (gateway#829)
+
+A deterministic prompt whose first response carried a contract-violating (non-empty but unusable) payload was pinned to it for the full cache TTL — identical retries replayed the bad payload instantly and only a prompt-text change could bust it (k12 quiz 502). Two guards:
+
+- **Non-stop finish reasons are never cached** — `length` (max_tokens truncation) or a vendor anomaly marker means the payload is not a complete generation. Empty `finish_reason` (older providers) keeps the legacy behavior; tool-call-only responses with `stop` stay cacheable.
+- **Per-model cache allowlist** (`cache.chat_models`, default empty = every model cacheable, byte-identical legacy): only models matching an entry (exact, `*`, or trailing-`*` prefix — the `routing.cloud_models` convention) are cached or served from cache for chat completions. Non-matching models skip the exact cache, the semantic cache, and the coalescer publish entirely — identical retries always fetch fresh. Restrict caching to stable local models (e.g. `["local-*"]`) when a cloud vendor is known to return unusable payloads.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `cache.chat_models` | `[]` | Per-model cache allowlist for chat completions (empty = all) |
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.
