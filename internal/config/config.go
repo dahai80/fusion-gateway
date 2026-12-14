@@ -382,6 +382,19 @@ type RoutingConfig struct {
 	PrivacyConstraints             PrivacyConstraintsConfig  `mapstructure:"privacy_constraints"`
 	RFCStages                      RFCStagesConfig           `mapstructure:"rfc_stages"`
 	Tiers                          TiersConfig               `mapstructure:"tiers"`
+	Escalation                     EscalationConfig          `mapstructure:"escalation"`
+}
+
+// EscalationConfig is the routing.escalation namespace (gateway#821): the
+// trusted escalation channel. A caller that reports consecutive failures
+// (X-Fusion-Escalation) at or above FailureThreshold is steered to cloud —
+// honored ONLY from the trusted plane (master key or correlation
+// trusted_task_keys, same rule as the #800 data-taint flag): an anonymous
+// header must never push traffic onto paid cloud models. Opt-in
+// (enabled=false default) = byte-identical legacy behavior.
+type EscalationConfig struct {
+	Enabled          bool `mapstructure:"enabled"`
+	FailureThreshold int  `mapstructure:"failure_threshold"`
 }
 
 // TiersConfig is the routing.tiers namespace (gateway#820): named model
@@ -2689,6 +2702,13 @@ func validate(cfg *Config) error {
 		}
 	}
 
+	// #821: escalation channel sanity.
+	if cfg.Routing.Escalation.Enabled {
+		if cfg.Routing.Escalation.FailureThreshold < 0 {
+			return fmt.Errorf("routing.escalation.failure_threshold must be >= 0, got: %d", cfg.Routing.Escalation.FailureThreshold)
+		}
+	}
+
 	// G3: try_quota budget window sanity.
 	switch cfg.TryQuota.ResetWindow {
 	case "", "daily", "weekly", "monthly":
@@ -3645,6 +3665,10 @@ func DefaultConfig() Config {
 				DivertOnTrainingActive:      true,
 				EscalationContextTokens:     65536,
 				StayLocalBandMinTokens:      32768,
+			},
+			Escalation: EscalationConfig{
+				Enabled:          false,
+				FailureThreshold: 2,
 			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,

@@ -325,6 +325,20 @@ Unknown hint values are ignored with a warning (never fail the request). The pic
 | `routing.tiers.l0` / `l1` / `l2` / `l3` | empty | Model names per tier group; matched by exact or bare name (provider-prefixed aliases resolve) |
 
 
+### Trusted escalation channel (gateway#821)
+
+A long-running local task that keeps failing can report consecutive failures back to the gateway through the `X-Fusion-Escalation` request header — a JSON object: `{"attempt_idx": 3, "consecutive_failures": 3, "last_error_code": "context_overflow"}`. When `consecutive_failures` reaches `routing.escalation.failure_threshold`, the router steers the request to cloud (receipt reason `escalation_failure_count`) instead of letting the loop burn local quota one 200-OK at a time. The channel outranks the tier hint (a looping task reaches a stronger model even under `local_preferred`) but never the privacy gate: a `local_only` pin rejects the cloud candidate with receipt reason `escalation_cloud_not_allowed`.
+
+**Trust gate** — identical to the #800 data-taint rule: the header is honored only from the master key or a `correlation.trusted_task_keys` caller. An anonymous header is ignored (logged, no receipt entry) so an untrusted client can never push traffic onto paid cloud models. Transient-error retry stays the caller's job; the gateway acts only on the reported count.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.escalation.enabled` | `false` | Master switch (off = byte-identical legacy behavior) |
+| `routing.escalation.failure_threshold` | `2` | Consecutive failures reported before cloud steering fires; `<= 0` after hot-reload falls back to `2` |
+
+Each escalation steering decision also emits a `routing_escalation` ops event (source `gateway`, payload carries backend + reason) for the #689 ops flywheel.
+
+
 ### Identity proxy bounds (env-tunable, gateway#794)
 
 The auth portal's identity hop bounds are compile-time constants by default; deployments whose identity service sits behind a WAN tunnel (cross-region PG replica, cold starts, migrations) raise them via environment variables. Invalid or empty values log a warning and fall back to the defaults — existing deployments see zero behavior change.

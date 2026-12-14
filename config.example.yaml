@@ -194,6 +194,15 @@ routing:
         escalation_context_tokens: 65536
         stay_local_band_min_tokens: 32768
 
+    escalation:
+        # gateway#821: trusted escalation channel. Callers reporting N
+        # consecutive failures (X-Fusion-Escalation JSON header) at or above
+        # failure_threshold steer to cloud — honored ONLY from the trusted
+        # plane (master key or correlation.trusted_task_keys); an anonymous
+        # header is ignored. Privacy pin and cloud allowlist still win.
+        enabled: false
+        failure_threshold: 2
+
     intent_classifier:
         enabled: false                       # D4 semantic intent layer (issue #22)
         type: "router_light"                 # #191: "router_light" (1B LoRA, 30-50ms) or "laya" (sub-15ms via /v1/laya/decide)

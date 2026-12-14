@@ -5,10 +5,15 @@ package server
 
 import (
     "context"
+    "encoding/json"
+    "log/slog"
     "net/http"
     "strings"
 
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
+    "github.com/fusion-gateway/fusion-gateway/internal/middleware"
+    "github.com/fusion-gateway/fusion-gateway/internal/ops"
+    "github.com/fusion-gateway/fusion-gateway/internal/router"
 )
 
 // harnessStateFromReq (#805): RFC stage-4b transition context from the
@@ -28,6 +33,54 @@ func tierHintFromReq(r *http.Request) string {
         return ""
     }
     return strings.TrimSpace(r.Header.Get("X-Fusion-Tier"))
+}
+
+// escalationFromReq (#821): parse the X-Fusion-Escalation JSON header
+// {"attempt_idx":N,"consecutive_failures":N,"last_error_code":"..."}. The
+// values are forwarded verbatim; the router applies the trust gate (only
+// trusted-plane callers steer). Malformed JSON = no report, debug-logged.
+func escalationFromReq(r *http.Request) (failures int, lastErrCode string) {
+    if r == nil {
+        return 0, ""
+    }
+    raw := strings.TrimSpace(r.Header.Get("X-Fusion-Escalation"))
+    if raw == "" {
+        return 0, ""
+    }
+    var payload struct {
+        AttemptIdx          int    `json:"attempt_idx"`
+        ConsecutiveFailures int    `json:"consecutive_failures"`
+        LastErrorCode       string `json:"last_error_code"`
+    }
+    if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+        slog.Debug("malformed X-Fusion-Escalation header ignored", "error", err)
+        return 0, ""
+    }
+    if payload.ConsecutiveFailures < 0 {
+        return 0, ""
+    }
+    return payload.ConsecutiveFailures, strings.TrimSpace(payload.LastErrorCode)
+}
+
+// emitEscalationEvent (#821): ops_events trace when the escalation channel
+// fires, so the ecosystem can analyze local-failure loops. Metadata only.
+func (s *Server) emitEscalationEvent(ctx context.Context, decision *router.RouteDecision) {
+    if s.opsEmitter == nil || decision == nil || decision.Reason != "escalation_failure_count" {
+        return
+    }
+    tenantHash := ""
+    if lease := middleware.IdentityLeaseFromContext(ctx); lease != nil && lease.TenantID != "" {
+        tenantHash = ops.TenantHash(lease.TenantID)
+    }
+    s.opsEmitter.Emit(ops.Event{
+        Source:     "gateway",
+        TenantHash: tenantHash,
+        EventType:  "routing_escalation",
+        Payload: map[string]any{
+            "backend": string(decision.Backend),
+            "reason":  decision.Reason,
+        },
+    })
 }
 
 // recordWarmPrefix (#805): feed the engine's per-session warm-prefix table

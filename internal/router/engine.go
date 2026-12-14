@@ -103,6 +103,12 @@ type RouteRequest struct {
     // advisor / cloud_required; auto and unknown = no hint). Steering is
     // deterministic — see internal/router/tiers_820.go.
     TierHint string
+    // EscalationFailures / LastErrorCode (#821): the calling harness's
+    // consecutive-failure report from X-Fusion-Escalation. Honored only
+    // from the trusted plane (router-side trust gate); untrusted callers'
+    // reports are ignored.
+    EscalationFailures int
+    LastErrorCode      string
 }
 
 type ClusterSelector interface {
@@ -973,6 +979,10 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     if hint := normalizeTierHint(req.TierHint); hint != "" {
         ctx = WithTierHint(ctx, hint)
     }
+    // #821: the trusted escalation channel outranks the tier hint — a
+    // looping task must reach a stronger model even if the caller also
+    // asked for local_preferred.
+    escD := e.escalationDecision(ctx, cfg, req, set, &receipt)
     // #820: tier hint steering runs before the RFC stages — an explicit
     // cloud_required/advisor pin is the caller's own contract decision.
     tierD := tierHintDecision(cfg, req, set, tierHintFromCtx(ctx), &receipt)
@@ -983,7 +993,9 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     ctx = stageCtx
     e.breakerMu.RLock()
     var decision *RouteDecision
-    if tierD != nil {
+    if escD != nil {
+        decision = escD
+    } else if tierD != nil {
         decision = tierD
     } else if stageD != nil {
         decision = stageD
