@@ -661,7 +661,7 @@ func (s *Server) resolveCloudProvider(decision *router.RouteDecision, req *adapt
         if req.RouteHealthModel == "" {
             req.RouteHealthModel = originalModel
         }
-        req.Model = applyCloudModelMapping(snap, req.Model, cloudBackend)
+        req.Model = s.applyCloudModelMapping(req.Model, cloudBackend)
         // #363 F5: a local-only model name reaching a cloud backend unmapped
         // (no routing.fallback.model_mapping entry) cannot be served — the
         // cloud responds with an error/empty stream and the request is wasted
@@ -691,15 +691,13 @@ func (s *Server) resolveCloudProvider(decision *router.RouteDecision, req *adapt
 // added aliases take effect after /admin/config/reload (which calls
 // config.Reload) — see issue #57.
 func (s *Server) applyCloudModelMapping(model, cloudBackend string) string {
-    return applyCloudModelMapping(s.snapshot(), model, cloudBackend)
-}
-
-func applyCloudModelMapping(snap *config.ConfigSnapshot, model, cloudBackend string) string {
-    fallback := snap.Config.Routing.Fallback
-    if model == "" || !fallback.Enabled {
+    if model == "" {
         return model
     }
-    mapped, ok := fallback.ModelMapping[model]
+    if !s.cfg.Config.Routing.Fallback.Enabled || s.cfg.Config.Routing.Fallback.ModelMapping == nil {
+        return model
+    }
+    mapped, ok := s.cfg.Config.Routing.Fallback.ModelMapping[model]
     if !ok || strings.TrimSpace(mapped) == "" {
         return model
     }
@@ -707,7 +705,7 @@ func applyCloudModelMapping(snap *config.ConfigSnapshot, model, cloudBackend str
         "local_model", model,
         "cloud_model", mapped,
         "cloud_backend", cloudBackend,
-        "config_version", snap.Version,
+        "config_version", s.cfg.Version,
     )
     return mapped
 }
@@ -944,7 +942,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     // providers report cached_tokens cumulatively per chunk, so max (not sum).
     var cachedTokens int
     var lastChunkID string
-    terminalUsage := streamTerminalUsage{allowMLXInline: decision.Backend == router.LocalBackend && adapter.IsFusionMLXStreamProvider(provider)}
+    var terminalUsage streamTerminalUsage
     upstreamDone := false
 
     // F4 fix: idle watchdog + keepalive + timing summary, mirroring

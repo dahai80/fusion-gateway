@@ -439,7 +439,7 @@ The receipt records each arm's verdict and the reasons ride `X-Route-Decision` +
 
 ### Exact-usage stream terminator (gateway#844)
 
-OpenAI-compatible chat streams emit at most one authoritative usage frame immediately before `[DONE]`. The gateway preserves the upstream empty-choices frame, including prompt, completion, and any cache or reasoning token details the provider reports. If local Fusion-MLX attaches usage marked `provenance: final` to its finish chunk, the gateway moves that usage to an empty-choices frame after confirmed upstream `[DONE]`, without dropping the finish event. It does not substitute admission estimates or partial counts. Missing usage, timeout, and truncated upstream streams can end without usage; callers must not read that as zero. Resumable streams record the same terminal frames for replay. Native Anthropic `/v1/messages` keeps its own `message_start` and `message_delta` usage fields.
+OpenAI-compatible chat streams emit at most one authoritative usage frame immediately before `[DONE]`. The gateway preserves the upstream empty-choices frame, including prompt, completion, and any cache or reasoning token details the provider reports. It does not substitute admission estimates or partial counts. Missing usage, timeout, and truncated upstream streams can end without usage; callers must not read that as zero. Resumable streams record the same terminal frames for replay. Native Anthropic `/v1/messages` keeps its own `message_start` and `message_delta` usage fields.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
@@ -507,18 +507,14 @@ protect the config:
   the gateway comes up and logs the recovery loudly. The same recovery runs
   on hot-reload, so an external edit that breaks the file mid-flight is
   healed without a restart.
-- `start.sh` preflights with `--check-config` before a normal start and before
-  a blue-green handover. This check is strictly read-only: it parses the active
-  file, reports the original YAML error (including duplicate keys and line
-  numbers), and exits **78** (`EX_CONFIG`) on failure. It never restores,
-  quarantines, or refreshes `.lastgood`, so a broken operator edit cannot be
-  silently discarded and reported as `config OK`.
-- Normal service startup and hot-reload retain the recovery behavior above;
-  fusion-supervisor can distinguish a failed preflight from a crash — see
-  [fusion-supervisor#47](https://github.com/dahai80/fusion-supervisor/issues/47).
+- When recovery is impossible (no backup, or the backup is broken too), the
+  process exits with **78** (`EX_CONFIG`) instead of the generic 1, and
+  `start.sh` preflights with `--check-config` (same exit code) so
+  fusion-supervisor can distinguish config-fatal from a crash and back off —
+  see [fusion-supervisor#47](https://github.com/dahai80/fusion-supervisor/issues/47).
 
 ```bash
-./fusion-gateway --check-config --config config.yaml   # exit 0 = ok, 78 = config-fatal
+./fusion-gateway --check-config config.yaml   # exit 0 = ok, 78 = config-fatal
 ```
 
 `config.yaml.lastgood` and `config.yaml.corrupt-*` are gitignored; inspect
@@ -2507,8 +2503,6 @@ When multiple cloud backends are available, select a strategy via `cloud_routing
 | `weight` | Weighted random selection via `cloud_weights` config |
 | `least-busy` | Route to backend with fewest tracked samples |
 | `usage` | Route to backend with fewest selections since process start |
-
-`routing.fallback.cloud_default` and the keys in `cloud_routing.cloud_weights` name entries in `backends`, not model IDs. Startup and reload warn about missing or disabled defaults and positively weighted backends. Requests that need a missing default return HTTP 503 instead of being balanced to another provider. If all positively weighted backends are gone, the weight strategy keeps the configured default rather than switching to round-robin. Explicit routes, such as a model alias qualified as `backend/model`, still use their selected backend when allowed by routing policy.
 
 Latency tracking uses quickselect algorithm for efficient P95 calculation (configurable window size, default 1000 samples).
 
