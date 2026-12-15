@@ -1907,6 +1907,12 @@ config.example.yaml   示例配置
 | 3 | **PRD 对照核对收口** | schema 列、persistence 配置默认值、§8 全部 admin 端点、§13 模型身份、§14.2 规则引擎、§15.1 检测器、§15.3 定期报告逐项核对一致；有意偏差（`/admin/api/insights/*` 命名空间、Prometheus 秒制指标名、顶层 `file_log.*`）已记录在方案落地进度注记中。剩余方案项为跨仓或上游阻塞（fusion-mlx#1381）。 |
 | 4 | **Helm chart 同步** | `deploy/helm/fusion-gateway/Chart.yaml` version/appVersion 升至 0.9.79。 |
 
+`config.yaml.lastgood` 和 `config.yaml.corrupt-*` 已加入 gitignore；隔离副本用于追查坏配置来源。
+
+### 配置预检与恢复边界（#852）
+
+`start.sh` 在普通启动及蓝绿 handover 前执行 `./fusion-gateway --check-config --config config.yaml`。该预检严格只读活动文件：重复 YAML 键等错误显示原始键名和行号并 exit 78，不恢复、不隔离、不刷新 `.lastgood`，也不会把备份误报为 `config OK`。正常服务启动与热重载仍执行 last-good 自愈恢复；需要回滚时由操作员显式处理，不掩盖刚写入的错误编辑。
+
 ### v0.9.78 — shell RBAC 用户角色校验
 
 | # | 条目 | 详情 |

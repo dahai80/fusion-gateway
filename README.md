@@ -507,14 +507,18 @@ protect the config:
   the gateway comes up and logs the recovery loudly. The same recovery runs
   on hot-reload, so an external edit that breaks the file mid-flight is
   healed without a restart.
-- When recovery is impossible (no backup, or the backup is broken too), the
-  process exits with **78** (`EX_CONFIG`) instead of the generic 1, and
-  `start.sh` preflights with `--check-config` (same exit code) so
-  fusion-supervisor can distinguish config-fatal from a crash and back off —
-  see [fusion-supervisor#47](https://github.com/dahai80/fusion-supervisor/issues/47).
+- `start.sh` preflights with `--check-config` before a normal start and before
+  a blue-green handover. This check is strictly read-only: it parses the active
+  file, reports the original YAML error (including duplicate keys and line
+  numbers), and exits **78** (`EX_CONFIG`) on failure. It never restores,
+  quarantines, or refreshes `.lastgood`, so a broken operator edit cannot be
+  silently discarded and reported as `config OK`.
+- Normal service startup and hot-reload retain the recovery behavior above;
+  fusion-supervisor can distinguish a failed preflight from a crash — see
+  [fusion-supervisor#47](https://github.com/dahai80/fusion-supervisor/issues/47).
 
 ```bash
-./fusion-gateway --check-config config.yaml   # exit 0 = ok, 78 = config-fatal
+./fusion-gateway --check-config --config config.yaml   # exit 0 = ok, 78 = config-fatal
 ```
 
 `config.yaml.lastgood` and `config.yaml.corrupt-*` are gitignored; inspect

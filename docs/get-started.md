@@ -35,7 +35,7 @@ go build -o fusion-gateway ./cmd/gateway
 ./start.sh start
 ```
 
-`start.sh` 行为：源码新于二进制时自动 `go build`；启动前 `--check-config` 预检（致命错误 exit 78）；`config.yaml` 损坏时自动从 `config.yaml.lastgood` 恢复，坏文件隔离为 `config.yaml.corrupt-*`。
+`start.sh` 行为：源码新于二进制时自动 `go build`；启动及蓝绿 handover 前用 `--check-config` 严格只读预检活动文件，重复键等致命错误显示键名/行号并 exit 78，不读取或修改备份。正常服务启动及热重载时才从 `config.yaml.lastgood` 恢复损坏文件，并将坏文件隔离为 `config.yaml.corrupt-*`。
 
 确认点：
 

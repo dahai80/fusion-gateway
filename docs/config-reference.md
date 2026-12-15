@@ -55,5 +55,5 @@ source_of_truth:
 
 - config.Load 启动即拒绝占位密钥（`fg-*`、`*-change-me`、`your-*-key`）。
 - `persistence.enabled` 翻转经热更新无效，必须重启。
-- `config.yaml` 损坏时 start.sh 自动从 `config.yaml.lastgood` 恢复，坏文件隔离为 `config.yaml.corrupt-<timestamp>`；`--check-config` 预检致命错误 exit 78。
+- `start.sh` 启动及蓝绿 handover 前用 `--check-config` 严格只读预检活动配置：重复键等错误直接显示键名和行号并 exit 78，不恢复、不隔离、不刷新 `config.yaml.lastgood`。正常服务启动及热重载才从 last-good 恢复损坏文件，并将其隔离为 `config.yaml.corrupt-<timestamp>`。
 - 容器部署用 `config.container.yaml`（auth 关、0.0.0.0），生产切勿原样上公网。

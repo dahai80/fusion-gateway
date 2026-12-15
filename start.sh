@@ -30,6 +30,9 @@ HEALTH_URL="${FUSION_GW_HEALTH_URL:-http://127.0.0.1:11432/healthz}"
 mkdir -p "$LOG_DIR"
 
 # Load .env (FUSION_GW_PG_DSN etc.). Real env wins over the file.
+# fusion-supervisor strips the stale inherited MLX credential before invoking
+# this script (fusion-supervisor#208), allowing the current service file to
+# supply the rotated value without weakening config conflict validation.
 if [ -f "$SCRIPT_DIR/.env" ]; then
     while IFS='=' read -r key value; do
         case "$key" in
@@ -89,15 +92,15 @@ ensure_binary() {
     fi
 }
 
-# Preflight: validate the config before launching. The binary self-heals a
-# corrupt config.yaml from config.yaml.lastgood (--check-config runs the same
-# recovery), so this fails only when recovery is impossible too. Exit 78
-# (EX_CONFIG) so fusion-supervisor can distinguish config-fatal from a crash.
+# Preflight strictly validates the active file without changing it or its
+# last-good backup. Recovery belongs to the normal service boot path only.
+# Exit 78 (EX_CONFIG) lets fusion-supervisor distinguish config-fatal from a
+# crash and avoids launching a blue-green handover from a discarded edit.
 check_config() {
     if ! "$BINARY" --check-config "$CONFIG"; then
         echo "ERROR: config check failed for $CONFIG" >&2
-        echo "       The gateway auto-restores from $CONFIG.lastgood when possible." >&2
-        echo "       Fix the config (see config.yaml.corrupt-* quarantined copies) and retry." >&2
+        echo "       Fix the active file; preflight does not restore or quarantine it." >&2
+        echo "       Inspect existing config.yaml.corrupt-* copies for earlier recovery events." >&2
         exit 78
     fi
 }
@@ -361,6 +364,7 @@ reuse_port_enabled() {
 # the historical outage, never to a dead gateway.
 restart_bluegreen() {
     ensure_binary || { echo "ERROR: build failed, no restart" >&2; exit 78; }
+    check_config
     local old_pid new_pid i
     old_pid="$(get_pid 2>/dev/null)" || old_pid=""
     if [ -z "$old_pid" ]; then
