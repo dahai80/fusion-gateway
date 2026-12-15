@@ -139,21 +139,10 @@ func Test837_UpstreamUnreachable(t *testing.T) {
     }
 }
 
-// Test837_DefaultBaseWhenUnset: empty config falls back to the loopback
-// supervisor default instead of erroring.
 func Test837_DefaultBaseWhenUnset(t *testing.T) {
+    // Verify URL resolution without contacting a live supervisor on port 9100.
     s := factory837Server(t, "")
-    if s.cfg.Config.Catalog.SupervisorAdminURL != "" {
-        t.Fatalf("setup expects empty url")
-    }
-    req := httptest.NewRequest(http.MethodGet, "/api/v1/factory/dashboard/stream", nil)
-    req.Header.Set("Authorization", "Bearer "+factory837Token(t, s))
-    rec := httptest.NewRecorder()
-    // No upstream on the default port is expected here: the assertion is
-    // only that the handler resolves a target and answers 502 (not 500
-    // misconfigured, not a panic).
-    factory837Mux(s).ServeHTTP(rec, req)
-    if rec.Code == http.StatusInternalServerError {
-        t.Fatalf("default base resolved to misconfigured: %s", rec.Body.String())
+    if got, want := s.factoryDashboardSupervisorBase(), "http://127.0.0.1:9100"; got != want {
+        t.Fatalf("supervisor base = %q, want %q", got, want)
     }
 }
