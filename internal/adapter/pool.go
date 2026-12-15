@@ -4,6 +4,7 @@ import (
     "context"
     "fmt"
     "log/slog"
+    "maps"
     "sort"
     "sync"
     "time"
@@ -68,6 +69,12 @@ func (p *Pool) ListProviders() []string {
         names = append(names, name)
     }
     return names
+}
+
+func (p *Pool) SnapshotProviders() map[string]Provider {
+    p.mu.RLock()
+    defer p.mu.RUnlock()
+    return maps.Clone(p.providers)
 }
 
 // IsLocalProvider reports whether the named provider is a local backend

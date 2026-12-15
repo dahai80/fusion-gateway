@@ -87,6 +87,40 @@ func loadCapturingWarns(t *testing.T) string {
     return buf.String()
 }
 
+func Test854_LoadWarnsOnStaleCloudReferences(t *testing.T) {
+    var buf bytes.Buffer
+    old := slog.Default()
+    slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+    t.Cleanup(func() { slog.SetDefault(old) })
+    path := writeTempYAML(t, `
+routing:
+    fallback:
+        cloud_default: removed
+cloud_routing:
+    strategy: weight
+    cloud_weights:
+        disabled: 100
+        enabled: 1
+backends:
+    disabled: {type: openai, enabled: false}
+    enabled: {type: openai, enabled: true}
+`)
+    if _, err := Load(path); err != nil {
+        t.Fatalf("stale cloud references must not prevent startup: %v", err)
+    }
+    for _, want := range []string{
+        "key=routing.fallback.cloud_default backend=removed",
+        "key=cloud_routing.cloud_weights backend=disabled",
+    } {
+        if !strings.Contains(buf.String(), want) {
+            t.Errorf("expected warning containing %q, got %s", want, buf.String())
+        }
+    }
+    if strings.Contains(buf.String(), "key=cloud_routing.cloud_weights backend=enabled") {
+        t.Errorf("enabled backend must not trigger a stale weight warning: %s", buf.String())
+    }
+}
+
 // audit 1019: each of these keys shipped in config.yaml but has no matching
 // mapstructure field — warnUnknownKeys must surface every one at load time.
 func TestWarnUnknownKeys_FlagsAuditKeys(t *testing.T) {

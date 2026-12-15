@@ -607,36 +607,54 @@ func (s *Server) resolveCloudProvider(decision *router.RouteDecision, req *adapt
         cloudBackend = decision.CloudTarget
         slog.Info("using explicit cloud target", "cloud_target", cloudBackend)
     }
+    snap := s.snapshot()
+    cloudDefault := snap.Config.Routing.Fallback.CloudDefault
     if cloudBackend == "" {
-        cloudBackend = s.cfg.Config.Routing.Fallback.CloudDefault
+        cloudBackend = cloudDefault
     }
     if cloudBackend == "" {
         cloudBackend = "openai"
     }
 
-    // Cloud strategy: if multiple cloud backends available, let strategy decide
-    // — but only for requests that arrived WITHOUT an explicit cloud target.
-    if s.cloudStrategy != nil && !explicitTarget && cloudBackend == s.cfg.Config.Routing.Fallback.CloudDefault {
-        var availableBackends []string
-        for _, name := range s.pool.ListProviders() {
-            if p, ok := s.pool.Get(name); ok {
+    var provider adapter.Provider
+    if s.cloudStrategy == nil || explicitTarget || cloudDefault == "" {
+        provider, _ = s.pool.Get(cloudBackend)
+    } else {
+        // Validate the default against the same pool snapshot used to select
+        // candidates; reload must not remove it between those reads.
+        providers := s.pool.SnapshotProviders()
+        provider = providers[cloudBackend]
+        if provider != nil {
+            availableBackends := make([]string, 0, len(providers))
+            for name, p := range providers {
                 if p.Name() != "fusion-mlx" {
                     availableBackends = append(availableBackends, name)
                 }
             }
-        }
-        if len(availableBackends) > 1 {
-            selected := s.cloudStrategy.Select(availableBackends)
-            if selected != "" {
-                slog.Info("cloud strategy selected backend", "strategy", s.cfg.Config.CloudRouting.Strategy, "backend", selected)
-                cloudBackend = selected
+            if len(availableBackends) > 1 {
+                if selected := s.cloudStrategy.Select(availableBackends); selected != "" {
+                    slog.Info("cloud strategy selected backend", "strategy", snap.Config.CloudRouting.Strategy, "backend", selected)
+                    cloudBackend = selected
+                    provider = providers[selected]
+                }
             }
         }
+    }
+    if provider == nil {
+        key := "routing.fallback.cloud_default"
+        if explicitTarget && decision.Reason != "overflow_cooldown" {
+            key = "cloud_target"
+        }
+        slog.Error("cloud backend not available", "key", key, "backend", cloudBackend)
+        if w != nil {
+            http.Error(w, `{"error":{"message":"Cloud backend not available","type":"server_error"}}`, http.StatusServiceUnavailable)
+        }
+        return nil
     }
 
     if req != nil {
         originalModel := req.Model
-        req.Model = s.applyCloudModelMapping(req.Model, cloudBackend)
+        req.Model = applyCloudModelMapping(snap, req.Model, cloudBackend)
         // #363 F5: a local-only model name reaching a cloud backend unmapped
         // (no routing.fallback.model_mapping entry) cannot be served — the
         // cloud responds with an error/empty stream and the request is wasted
@@ -654,15 +672,7 @@ func (s *Server) resolveCloudProvider(decision *router.RouteDecision, req *adapt
         }
     }
 
-    p, ok := s.pool.Get(cloudBackend)
-    if !ok {
-        slog.Error("cloud backend not available", "backend", cloudBackend)
-        if w != nil {
-            http.Error(w, `{"error":{"message":"Cloud backend not available","type":"server_error"}}`, http.StatusServiceUnavailable)
-        }
-        return nil
-    }
-    return p
+    return provider
 }
 
 // applyCloudModelMapping maps a client-supplied model name to the cloud
@@ -674,13 +684,15 @@ func (s *Server) resolveCloudProvider(decision *router.RouteDecision, req *adapt
 // added aliases take effect after /admin/config/reload (which calls
 // config.Reload) — see issue #57.
 func (s *Server) applyCloudModelMapping(model, cloudBackend string) string {
-    if model == "" {
+    return applyCloudModelMapping(s.snapshot(), model, cloudBackend)
+}
+
+func applyCloudModelMapping(snap *config.ConfigSnapshot, model, cloudBackend string) string {
+    fallback := snap.Config.Routing.Fallback
+    if model == "" || !fallback.Enabled {
         return model
     }
-    if !s.cfg.Config.Routing.Fallback.Enabled || s.cfg.Config.Routing.Fallback.ModelMapping == nil {
-        return model
-    }
-    mapped, ok := s.cfg.Config.Routing.Fallback.ModelMapping[model]
+    mapped, ok := fallback.ModelMapping[model]
     if !ok || strings.TrimSpace(mapped) == "" {
         return model
     }
@@ -688,7 +700,7 @@ func (s *Server) applyCloudModelMapping(model, cloudBackend string) string {
         "local_model", model,
         "cloud_model", mapped,
         "cloud_backend", cloudBackend,
-        "config_version", s.cfg.Version,
+        "config_version", snap.Version,
     )
     return mapped
 }
