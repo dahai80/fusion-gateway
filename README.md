@@ -439,11 +439,11 @@ The receipt records each arm's verdict and the reasons ride `X-Route-Decision` +
 
 ### Exact-usage stream terminator (gateway#844)
 
-Every clean OpenAI-compat chat stream now ends with an exact-usage terminator frame before `[DONE]` — an empty-choices chunk carrying `prompt_tokens`, `prompt_tokens_details.cached_tokens` (#421 max-per-chunk capture), and locally counted `completion_tokens`. Callers get exact counts at stream end with zero additional API calls; downstream budget guards (fusion-cowork `TokenBudgetGuard`, cowork#803) consume these instead of estimating. `stream_options.include_usage` callers keep the identical frame; the kill switch restores the old include_usage-only behavior for strict clients. The Anthropic `/v1/messages` path needs no terminator — usage rides the native `message_start` / `message_delta` frames.
+OpenAI-compatible chat streams emit at most one authoritative usage frame immediately before `[DONE]`. The gateway preserves the upstream empty-choices frame, including prompt, completion, and any cache or reasoning token details the provider reports. It does not substitute admission estimates or partial counts. Missing usage, timeout, and truncated upstream streams can end without usage; callers must not read that as zero. Resumable streams record the same terminal frames for replay. Native Anthropic `/v1/messages` keeps its own `message_start` and `message_delta` usage fields.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `routing.stream.terminator_usage` | `true` | Always emit the exact-usage terminator; `false` = include_usage-only (strict clients) |
+| `routing.stream.terminator_usage` | `true` | Emit authoritative terminal usage when available, including when the caller omits `stream_options.include_usage`. The gateway requests usage from local MLX when enabled. `false` requires an explicit downstream `include_usage: true`. |
 
 ### Response-cache poisoning guard (gateway#829)
 

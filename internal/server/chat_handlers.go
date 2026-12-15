@@ -788,7 +788,10 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     // StreamChat receives wdCtx so the upstream goroutine honors the cancel.
     wdCtx, wdCancel := context.WithCancel(ctx)
     defer wdCancel()
-    ch, err := provider.StreamChat(wdCtx, req)
+    streamCfg := s.snapshot().Config.Routing.Stream
+    _, isBridge := w.(*anthropicSSEBridge)
+    wantUsage := isBridge || streamCfg.TerminatorUsageEnabled() || (req.StreamOptions != nil && req.StreamOptions.IncludeUsage)
+    ch, err := streamChatWithUsage(wdCtx, provider, req, wantUsage, decision.Backend == router.LocalBackend)
     if err != nil {
         // #363 F4: if the PARENT request ctx is already dead, the client is
         // gone (CC abort / disconnect) — the establish error is a cancel
@@ -921,10 +924,9 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     // #421: max upstream prompt-cache hit tokens seen in any usage chunk —
     // providers report cached_tokens cumulatively per chunk, so max (not sum).
     var cachedTokens int
-    includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
     var lastChunkID string
-    var lastChunkModel string
-    var lastChunkCreated int64
+    var terminalUsage streamTerminalUsage
+    upstreamDone := false
 
     // F4 fix: idle watchdog + keepalive + timing summary, mirroring
     // handleStreamAnthropicMessages (issue #69/#81). The prior plain
@@ -938,7 +940,6 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     // OpenAI-compat SSE has no native ping event, so keepalive emits an SSE
     // comment line (`: keepalive\n\n`) the client ignores but that keeps bytes
     // flowing so a slow-but-live upstream is not timed out.
-    streamCfg := s.cfg.Config.Routing.Stream
     streamStart := time.Now()
     // Plan §5.2: per-stream TTFT/TPOT capture (request start = handler
     // start, so queue/route time counts toward TTFT). G10: also collect
@@ -960,6 +961,9 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     sawFinishReason := false
 
     writeChunk := func(chunk adapter.StreamChunk) bool {
+        if !isBridge {
+            chunk = withoutInlineStreamUsage(chunk)
+        }
         // E1 (audit): when the provider carried the verbatim upstream bytes
         // (Raw), emit them directly — skipping the per-frame json.Marshal the
         // audit found burning ~1-2 cores of pure serialization at ~50
@@ -1007,13 +1011,18 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
             // [DONE] after the usage chunk) and do not count as a chunk.
             if string(chunk.Raw) == "[DONE]" {
                 sawFinishReason = true
+                upstreamDone = true
+                terminalUsage.ambiguous = terminalUsage.ambiguous || chunk.UsageUnreliable
                 goto streamDone
             }
-            if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-                outputTokens += chunk.Usage.CompletionTokens
+            if chunk.Usage != nil && chunk.Usage.CompletionTokens > outputTokens {
+                outputTokens = chunk.Usage.CompletionTokens
             }
             if c := chunk.Usage.CachedTokenCount(); c > cachedTokens {
                 cachedTokens = c
+            }
+            if !isBridge && terminalUsage.observe(chunk) {
+                continue
             }
             if !sawFinishReason {
                 for _, c := range chunk.Choices {
@@ -1024,8 +1033,6 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                 }
             }
             lastChunkID = chunk.ID
-            lastChunkModel = chunk.Model
-            lastChunkCreated = chunk.Created
             chunkCount++
             chunkNow := time.Now()
             lastChunkAt = chunkNow
@@ -1046,7 +1053,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     } else {
         ticker := time.NewTicker(streamCfg.KeepaliveInterval)
         defer ticker.Stop()
-        lastChunkAt = time.Now()
+        lastUpstreamAt := time.Now()
         watchdogTripped := false
         done := false
         for !done {
@@ -1056,17 +1063,23 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     done = true
                     break
                 }
+                lastUpstreamAt = time.Now()
                 // #363 F3: explicit [DONE] sentinel from parseSSEStream —
                 // terminal marker, not forwarded or counted (see above).
                 if string(chunk.Raw) == "[DONE]" {
                     sawFinishReason = true
+                    upstreamDone = true
+                    terminalUsage.ambiguous = terminalUsage.ambiguous || chunk.UsageUnreliable
                     goto streamDone
                 }
-                if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-                    outputTokens += chunk.Usage.CompletionTokens
+                if chunk.Usage != nil && chunk.Usage.CompletionTokens > outputTokens {
+                    outputTokens = chunk.Usage.CompletionTokens
                 }
                 if c := chunk.Usage.CachedTokenCount(); c > cachedTokens {
                     cachedTokens = c
+                }
+                if !isBridge && terminalUsage.observe(chunk) {
+                    continue
                 }
                 if !sawFinishReason {
                     for _, c := range chunk.Choices {
@@ -1077,8 +1090,6 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     }
                 }
                 lastChunkID = chunk.ID
-                lastChunkModel = chunk.Model
-                lastChunkCreated = chunk.Created
                 chunkCount++
                 lastChunkAt = time.Now()
                 timing.observe(lastChunkAt, len(chunk.Raw))
@@ -1090,10 +1101,10 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     done = true
                 }
             case <-ticker.C:
-                if !watchdogTripped && time.Since(lastChunkAt) >= streamCfg.IdleTimeout {
+                if !watchdogTripped && time.Since(lastUpstreamAt) >= streamCfg.IdleTimeout {
                     slog.Warn("stream chat idle watchdog tripped, cancelling upstream",
                         "provider", provider.Name(), "model", req.Model,
-                        "idle", time.Since(lastChunkAt), "threshold", streamCfg.IdleTimeout)
+                        "idle", time.Since(lastUpstreamAt), "threshold", streamCfg.IdleTimeout)
                     watchdogTripped = true
                     endReason = "watchdog_tripped"
                     wdCancel()
@@ -1191,33 +1202,9 @@ streamDone:
         return
     }
 
-    // #844: exact-usage stream terminator — sent before [DONE] on every
-    // clean stream end (not only include_usage callers), carrying prompt /
-    // cached / completion counts. Downstream budget guards consume exact
-    // numbers at stream end, zero extra API calls. Kill switch:
-    // routing.stream.terminator_usage=false restores include_usage-only.
-    if includeUsage || streamCfg.TerminatorUsageEnabled() {
-        usageChunk := adapter.StreamChunk{
-            ID:      lastChunkID,
-            Object:  "chat.completion.chunk",
-            Created: lastChunkCreated,
-            Model:   lastChunkModel,
-            Choices: []adapter.ChoiceDelta{},
-            Usage: &adapter.UsageResponse{
-                PromptTokens:     budget.InputTokens,
-                CompletionTokens: outputTokens,
-                TotalTokens:      budget.InputTokens + outputTokens,
-                // #844/#421: cached_tokens rides prompt_tokens_details for
-                // prefix-cache billing accuracy.
-                PromptTokensDetails: &adapter.PromptTokensDetails{
-                    CachedTokens: cachedTokens,
-                },
-            },
-        }
-        usageData, _ := json.Marshal(usageChunk)
-        fmt.Fprintf(w, "data: %s\n\n", usageData)
-        if canFlush {
-            flusher.Flush()
+    if wantUsage && !isBridge {
+        if data := terminalUsage.frame(upstreamDone && endReason == "done"); len(data) != 0 {
+            writeChunk(adapter.StreamChunk{Raw: data})
         }
     }
 

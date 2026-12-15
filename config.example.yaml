@@ -330,7 +330,7 @@ routing:
         resume_max_events: 256              # Per-stream rolling-window cap in events; oldest trimmed beyond this
         resume_max_bytes: 1048576           # Per-stream rolling-window cap in bytes (1 MiB); trims oldest when exceeded
         resume_ttl: 10m                     # Buffer retention after stream open; a reconnect past this cannot resume and must restart
-        terminator_usage: true              # gateway#844: always emit the exact-usage SSE terminator (empty choices + prompt/cached/completion) before [DONE] on the OpenAI-compat stream, not only for include_usage callers. false = include_usage-only (strict clients)
+        terminator_usage: true              # Emit authoritative upstream usage before [DONE] when available; false requires include_usage: true
 
 cache:
     enabled: true
