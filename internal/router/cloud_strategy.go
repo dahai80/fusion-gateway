@@ -3,6 +3,7 @@ package router
 import (
     "log/slog"
     "math/rand"
+    "slices"
     "sync"
     "time"
 
@@ -60,29 +61,40 @@ func (cs *CloudStrategy) Select(backends []string) string {
     if len(backends) == 0 {
         return ""
     }
+    cs.mu.RLock()
+    cfg := cs.cfg
+    cs.mu.RUnlock()
+
+    // Check before cooldown filtering: cooldown is temporary, removal is not.
+    if cfg.Strategy == "weight" && !slices.ContainsFunc(backends, func(name string) bool {
+        return cfg.CloudWeights[name] > 0
+    }) {
+        for _, weight := range cfg.CloudWeights {
+            if weight > 0 {
+                slog.Warn("no cloud backend matches a configured positive weight; keeping the default backend",
+                    "key", "cloud_routing.cloud_weights")
+                return ""
+            }
+        }
+    }
     if len(backends) == 1 {
         cs.recordUsage(backends[0])
         return backends[0]
     }
 
-    cs.mu.RLock()
-    strategy := cs.cfg.Strategy
-    cooldownOn := cs.cfg.CooldownSeconds > 0
-    cs.mu.RUnlock()
-
     candidates := backends
-    if cooldownOn {
+    if cfg.CooldownSeconds > 0 {
         candidates = cs.filterCooled(backends)
     }
 
     var chosen string
-    switch strategy {
+    switch cfg.Strategy {
     case "latency":
         chosen = cs.selectByLatency(candidates)
     case "cost":
         chosen = cs.selectByCost(candidates)
     case "weight":
-        chosen = cs.selectByWeight(candidates)
+        chosen = cs.selectByWeight(candidates, cfg.CloudWeights)
     case "least-busy":
         chosen = cs.selectLeastBusy(candidates)
     case "usage":
@@ -246,11 +258,7 @@ func (cs *CloudStrategy) selectByCost(backends []string) string {
     return best
 }
 
-func (cs *CloudStrategy) selectByWeight(backends []string) string {
-    cs.mu.RLock()
-    weights := cs.cfg.CloudWeights
-    cs.mu.RUnlock()
-
+func (cs *CloudStrategy) selectByWeight(backends []string, weights map[string]int) string {
     if len(weights) == 0 {
         return cs.selectRoundRobin(backends)
     }

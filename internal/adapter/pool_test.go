@@ -100,6 +100,21 @@ func TestPool_ListProviders(t *testing.T) {
     }
 }
 
+func Test854_ProviderSnapshotSurvivesRebuild(t *testing.T) {
+    p := NewPool()
+    p.Register("removed", &dummyProvider{name: "removed"}, config.BackendConfig{Type: "dummy"})
+    before := p.SnapshotProviders()
+    if err := p.BuildProviders(&config.ConfigSnapshot{}); err != nil {
+        t.Fatal(err)
+    }
+    if _, ok := p.Get("removed"); ok {
+        t.Fatal("reload must remove the provider from the pool")
+    }
+    if before["removed"] == nil {
+        t.Fatal("reload changed the provider snapshot already held by a request")
+    }
+}
+
 func TestPool_IsLocalProvider(t *testing.T) {
     slog.Info("test Pool_IsLocalProvider")
     p := NewPool()

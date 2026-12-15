@@ -2504,6 +2504,8 @@ When multiple cloud backends are available, select a strategy via `cloud_routing
 | `least-busy` | Route to backend with fewest tracked samples |
 | `usage` | Route to backend with fewest selections since process start |
 
+`routing.fallback.cloud_default` and the keys in `cloud_routing.cloud_weights` name entries in `backends`, not model IDs. Startup and reload warn about missing or disabled defaults and positively weighted backends. Requests that need a missing default return HTTP 503 instead of being balanced to another provider. If all positively weighted backends are gone, the weight strategy keeps the configured default rather than switching to round-robin. Explicit routes, such as a model alias qualified as `backend/model`, still use their selected backend when allowed by routing policy.
+
 Latency tracking uses quickselect algorithm for efficient P95 calculation (configurable window size, default 1000 samples).
 
 ### Per-Deployment Cooldown

@@ -2936,6 +2936,15 @@ func validate(cfg *Config) error {
 		return fmt.Errorf("cloud_routing.failure_threshold must be within [0, 100], got: %d", cfg.CloudRouting.FailureThreshold)
 	}
 
+    if name := cfg.Routing.Fallback.CloudDefault; name != "" && !cfg.Backends[name].Enabled {
+        slog.Warn("cloud backend reference is missing or disabled", "key", "routing.fallback.cloud_default", "backend", name)
+    }
+    for name, weight := range cfg.CloudRouting.CloudWeights {
+        if weight > 0 && !cfg.Backends[name].Enabled {
+            slog.Warn("cloud backend reference is missing or disabled", "key", "cloud_routing.cloud_weights", "backend", name)
+        }
+    }
+
 	// #564: pricing sanity — negative USD prices are always a config typo,
 	// never a discount.
 	for name, p := range cfg.Pricing.ModelPricing {

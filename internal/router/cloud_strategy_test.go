@@ -115,6 +115,18 @@ func TestCloudStrategy_WeightUsesConfig(t *testing.T) {
     }
 }
 
+func Test854_RemovedWeightedBackendDoesNotRebalance(t *testing.T) {
+    cs := NewCloudStrategy(config.CloudRoutingConfig{
+        Strategy: "weight", CloudWeights: map[string]int{"removed": 100},
+    }, nil)
+    if got := cs.Select([]string{"removed", "default", "other"}); got != "removed" {
+        t.Fatalf("expected configured weighted backend, got %q", got)
+    }
+    if got := cs.Select([]string{"default", "other"}); got != "" {
+        t.Fatalf("expected no strategy override after removal, got %q", got)
+    }
+}
+
 func TestCloudStrategy_WeightFallsBackToRoundRobin(t *testing.T) {
     t.Parallel()
     lt := NewLatencyTracker(1000)

@@ -8963,6 +8963,7 @@ func TestChatCompletions_CloudStrategyRoundRobin(t *testing.T) {
     s := newTestServer()
     s.pool.Register("cloud-a", mp1, config.BackendConfig{Type: "openai-compatible", BaseURL: "http://localhost:0", Enabled: true})
     s.pool.Register("cloud-b", mp2, config.BackendConfig{Type: "openai-compatible", BaseURL: "http://localhost:0", Enabled: true})
+    s.cfg.Config.Routing.Fallback.CloudDefault = "cloud-a"
     s.router.SetLocalReady(false)
     lt := router.NewLatencyTracker(10000)
     cs := router.NewCloudStrategy(config.CloudRoutingConfig{Strategy: "round-robin"}, lt)
