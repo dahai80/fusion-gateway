@@ -1,3 +1,18 @@
+---
+doc_id: fusion-gateway/guide
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "权威流式用量实施计划", en: "Authoritative Stream Usage Implementation Plan" }
+audience: engineer
+status: draft
+version: 0.9.245
+updated: 2026-12-15
+owner: "@dahai"
+source_of_truth:
+  - docs/superpowers/plans/2026-12-15-authoritative-stream-usage.md
+---
 # Authoritative Stream Usage Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox syntax for tracking.
