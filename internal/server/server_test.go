@@ -7440,7 +7440,7 @@ func TestStreamChat_DegradedFallback(t *testing.T) {
     slog.Info("TestStreamChat_DegradedFallback", "code", rec.Code)
 }
 
-func TestStreamChat_IncludeUsage(t *testing.T) {
+func TestStreamChat_IncludeUsageDoesNotPromoteInlineSnapshots(t *testing.T) {
     ch := make(chan adapter.StreamChunk, 3)
     ch <- adapter.StreamChunk{ID: "u1", Object: "chat.completion.chunk", Model: "test-model", Created: 1234, Choices: []adapter.ChoiceDelta{{Index: 0, Delta: adapter.ChatMessage{Role: "assistant", Content: "hi"}}}, Usage: &adapter.UsageResponse{CompletionTokens: 5}}
     fr := "stop"
@@ -7453,10 +7453,13 @@ func TestStreamChat_IncludeUsage(t *testing.T) {
     rec := httptest.NewRecorder()
     s.handleChatCompletions(rec, req)
     body := rec.Body.String()
-    if !strings.Contains(body, "usage") {
-        t.Fatalf("expected usage data in stream, got: %s", body[:min(len(body), 200)])
+    if rec.Code != http.StatusOK || !strings.Contains(body, `"finish_reason":"stop"`) || !strings.HasSuffix(body, "data: [DONE]\n\n") {
+        t.Fatalf("expected content stream and legacy terminator, got %d: %s", rec.Code, body)
     }
-    slog.Info("TestStreamChat_IncludeUsage", "code", rec.Code)
+    if strings.Contains(body, `"usage":`) {
+        t.Fatalf("inline snapshots without upstream [DONE] must not become exact usage: %s", body)
+    }
+    slog.Info("TestStreamChat_IncludeUsageDoesNotPromoteInlineSnapshots", "code", rec.Code)
 }
 
 // --- Additional coverage: handleEmbeddings - cluster sharding ---
