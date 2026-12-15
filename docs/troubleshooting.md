@@ -25,7 +25,7 @@ source_of_truth:
 | 症状 | 原因 | 处置 |
 |---|---|---|
 | 启动被拒，提示占位密钥 | config.Load 拒绝 `fg-*`/`*-change-me`/`your-*-key` 类占位值 | `.env` 或 config.yaml 放真实 master_key / admin jwt_secret |
-| 启动 exit 78 | `--check-config` 预检失败（配置致命错误） | 按日志修配置；无法修复时从 `config.yaml.lastgood` 恢复（start.sh 会自动做，坏文件隔离为 `config.yaml.corrupt-*`） |
+| 启动或蓝绿重启 exit 78 | `--check-config` 严格只读预检发现活动配置错误 | 按日志中的键名/行号修复活动文件；预检不恢复、不隔离、不更新 last-good。如需人工回滚，先保存现场再复制 `config.yaml.lastgood`；正常启动/热重载的自动恢复事件隔离在 `config.yaml.corrupt-*` |
 | `/v1/models` 返回空（#29） | 多为 fusion-mlx route_guard 403；或二进制过期 | 核对 `backends.fusion-mlx.api_key`、`negotiation.route_header: X-Fusion-Route`；重建二进制。客户端不得发送 X-Fusion-Route |
 | 管理 API 返回 SPA HTML（#30） | 二进制过期，新路由被 SPA 兜底吞掉 | `go build -o fusion-gateway ./cmd/gateway` 重建后重启；start.sh 源码更新会自动重建 |
 | `/v1/chat/completions` 429 | 滑动窗口 rpm/tpm 触发 | 按响应头 `Retry-After` 重试；调 key 的限额或换 key |

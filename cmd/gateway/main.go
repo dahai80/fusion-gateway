@@ -356,7 +356,9 @@ func main() {
 	}
 
 	if *checkConfig {
-		if _, err := config.LoadWithRecovery(*configPath); err != nil {
+		// Preflight is deliberately read-only: recovery would replace the active
+		// file and report the backup as a valid operator edit.
+		if _, err := config.Load(*configPath); err != nil {
 			slog.Error("config check failed", "path", *configPath, "error", err)
 			os.Exit(config.ExitCodeConfigFatal)
 		}

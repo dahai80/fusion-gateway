@@ -25,6 +25,18 @@ on tag push; this file is the maintained, human-curated counterpart.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Strict active-config preflight and blue-green restart guard (#852)**:
+  `--check-config` now reports the original YAML parse/validation error and
+  exits 78 without restoring, quarantining, or refreshing the last-good backup.
+  `start.sh restart` performs the same read-only preflight before launching a
+  blue-green handover. Normal service startup and hot-reload retain recovery.
+- **Cloud backend reference validation (#854)**: missing configured fallback
+  backends now fail visibly rather than being silently sent to an unrelated
+  weighted provider. Hot-reload decisions use one provider-map snapshot, and
+  invalid fallback/weighted references log warnings.
+
 ### Fixed (semantic cache content-sensitive keying + no-store opt-out) — #423
 
 - **Root cause**: the semantic cache embedded the full message text, so a
