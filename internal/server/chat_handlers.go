@@ -334,6 +334,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         // engine (FUSION_LORA_INPLACE_SWAP=1 = ms-scale, no base reload).
         if decision.Adapter != "" {
             req.Adapters = decision.Adapter
+            // #834: carry the canary outcome on the request context so the
+            // outbound fusion-mlx call is stamped with X-Fusion-Adapter-Id +
+            // X-Fusion-Canary-Group (eval verdict attribution).
+            if variant, ok := strings.CutPrefix(decision.Reason, "canary_"); ok {
+                ctx = adapter.WithCanarySelection(ctx, decision.Adapter, variant)
+            }
             slog.Info("lora adapter hot-swap on local backend",
                 "adapter", decision.Adapter,
                 "model", req.Model,
