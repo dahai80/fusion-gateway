@@ -327,6 +327,7 @@ func parseSSEStream(ctx context.Context, body io.Reader, ch chan<- StreamChunk) 
     // F1 fix: proper SSE line-by-line parsing — json.Decoder.Decode() fails on "data: " prefix
     buf := make([]byte, 4096)
     var lineBuf []byte
+    usageUnreliable := false
     const maxLineSize = 1 << 20 // 1 MiB cap per line to prevent unbounded growth
     for {
         n, err := body.Read(buf)
@@ -363,12 +364,16 @@ func parseSSEStream(ctx context.Context, body io.Reader, ch chan<- StreamChunk) 
                 // (clean) from "closed without any terminal" (truncated).
                 // Handlers must NOT re-emit this frame — the handler appends
                 // its own [DONE] after the usage chunk.
-                ch <- StreamChunk{Raw: json.RawMessage("[DONE]")}
+                select {
+                case ch <- StreamChunk{Raw: json.RawMessage("[DONE]"), UsageUnreliable: usageUnreliable}:
+                case <-ctx.Done():
+                }
                 return
             }
             var chunk StreamChunk
             if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-                slog.Warn("sse unmarshal error", "error", err, "data", data)
+                usageUnreliable = true
+                slog.Warn("sse unmarshal error", "error", err)
                 continue
             }
             // E1 (audit): carry the verbatim upstream bytes so the server

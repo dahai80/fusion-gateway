@@ -300,7 +300,10 @@ type StreamChunk struct {
     ModelVersion string        `json:"model_version,omitempty"`
     Choices      []ChoiceDelta `json:"choices"`
     Usage        *UsageResponse `json:"usage,omitempty"`
+    Error        json.RawMessage `json:"error,omitempty"`
     Degraded     bool           `json:"degraded,omitempty"`
+    // UsageUnreliable is set on the upstream [DONE] marker after a malformed frame.
+    UsageUnreliable bool `json:"-"`
     // E1 (audit): Raw carries the verbatim upstream SSE data bytes for
     // OpenAI-wire-format providers (fusion-mlx, openai_compatible). When set,
     // the server forward loop emits Raw directly instead of re-marshaling the

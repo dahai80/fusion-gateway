@@ -98,7 +98,10 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         owner = p.Subject()
     }
     buf := s.streamBuffers.Open(sid, owner)
-    ch, err := provider.StreamChat(liveCtx, req)
+    streamCfg := s.snapshot().Config.Routing.Stream
+    _, isBridge := w.(*anthropicSSEBridge)
+    wantUsage := isBridge || streamCfg.TerminatorUsageEnabled() || (req.StreamOptions != nil && req.StreamOptions.IncludeUsage)
+    ch, err := streamChatWithUsage(liveCtx, provider, req, wantUsage, decision.Backend == router.LocalBackend)
     if err != nil {
         // RR4 slot-full diversion mirrors the plain path.
         if errors.Is(err, adapter.ErrLocalSlotFull) && decision.Backend == router.LocalBackend {
@@ -147,18 +150,12 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     w.Header().Set("X-Fusion-Stream-Resume-URL", "/v1/stream/"+sid+"/events")
     flusher, canFlush := w.(http.Flusher)
 
-    streamCfg := s.snapshot().Config.Routing.Stream
     streamStart := time.Now()
     var firstChunkAt time.Time
     var lastChunkAt time.Time
     chunkCount := 0
     outputTokens := 0
-    var lastChunkID string
-    var lastChunkModel string
-    var lastChunkCreated int64
-    includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
-    // #844: max cached tokens seen (cumulative per chunk upstream — max not sum).
-    var cachedTokens int
+    var terminalUsage streamTerminalUsage
     endReason := "ch_closed_no_done"
     clientGone := false
 
@@ -229,38 +226,44 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     // survives the disconnect. Channel close finalizes the buffer. The keepalive
     // + watchdog tick share this loop so lastChunkAt/chunkCount are touched on
     // this goroutine only (no race).
+    consumeChunk := func(chunk adapter.StreamChunk) bool {
+        if string(chunk.Raw) == "[DONE]" {
+            endReason = "done"
+            terminalUsage.ambiguous = terminalUsage.ambiguous || chunk.UsageUnreliable
+            return false
+        }
+        lastChunkAt = time.Now()
+        if chunk.Usage != nil && chunk.Usage.CompletionTokens > outputTokens {
+            outputTokens = chunk.Usage.CompletionTokens
+        }
+        if !isBridge && terminalUsage.observe(chunk) {
+            return true
+        }
+        chunkCount++
+        if firstChunkAt.IsZero() {
+            firstChunkAt = lastChunkAt
+        }
+        if !isBridge {
+            chunk = withoutInlineStreamUsage(chunk)
+        }
+        data := chunk.Raw
+        if len(data) == 0 {
+            var err error
+            data, err = json.Marshal(chunk)
+            if err != nil {
+                slog.Error("resumable stream marshal chunk failed", "sid", sid, "error", err)
+                data = []byte(`{"error":"marshal_failed"}`)
+            }
+        }
+        _, frame := buf.Append(data)
+        writeFrameClient(frame)
+        return true
+    }
     if tickInterval <= 0 {
         for chunk := range ch {
-            chunkCount++
-            lastChunkAt = time.Now()
-            if firstChunkAt.IsZero() {
-                firstChunkAt = lastChunkAt
+            if !consumeChunk(chunk) {
+                break
             }
-            if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-                outputTokens += chunk.Usage.CompletionTokens
-            }
-            if c := chunk.Usage.CachedTokenCount(); c > cachedTokens {
-                cachedTokens = c
-            }
-            lastChunkID = chunk.ID
-            lastChunkModel = chunk.Model
-            lastChunkCreated = chunk.Created
-            // E1 (audit): emit verbatim upstream bytes when present (Raw),
-            // else marshal. Same passthrough as the live chat_handlers
-            // writeChunk — keeps the buffered+replayed bytes faithful to the
-            // upstream and skips the per-frame marshal on the OpenAI-wire
-            // path. Chunks built in-process (no Raw) still marshal.
-            data := chunk.Raw
-            if len(data) == 0 {
-                var err error
-                data, err = json.Marshal(chunk)
-                if err != nil {
-                    slog.Error("resumable stream marshal chunk failed", "sid", sid, "error", err)
-                    data = []byte(`{"error":"marshal_failed"}`)
-                }
-            }
-            _, frame := buf.Append(data)
-            writeFrameClient(frame)
         }
     } else {
         ticker := time.NewTicker(tickInterval)
@@ -276,35 +279,10 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
                     done = true
                     break
                 }
-                chunkCount++
-                lastChunkAt = time.Now()
-                if firstChunkAt.IsZero() {
-                    firstChunkAt = lastChunkAt
-                }
-                if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-                    outputTokens += chunk.Usage.CompletionTokens
-                }
-                if c := chunk.Usage.CachedTokenCount(); c > cachedTokens {
-                    cachedTokens = c
-                }
-                // E1 (audit): Raw passthrough — see the no-ticker branch above.
-                data := chunk.Raw
-                if len(data) == 0 {
-                    var err error
-                    data, err = json.Marshal(chunk)
-                    if err != nil {
-                        slog.Error("resumable stream marshal chunk failed", "sid", sid, "error", err)
-                        data = []byte(`{"error":"marshal_failed"}`)
-                    }
-                }
-                _, frame := buf.Append(data)
-                writeFrameClient(frame)
+                done = !consumeChunk(chunk)
             case <-ticker.C:
                 if !watchdogTripped {
                     idle := time.Since(lastChunkAt)
-                    if chunkCount == 0 {
-                        idle = time.Since(streamStart)
-                    }
                     if streamCfg.IdleTimeout > 0 && idle >= streamCfg.IdleTimeout {
                         slog.Warn("resumable stream idle watchdog tripped",
                             "sid", sid, "model", req.Model, "idle", idle, "threshold", streamCfg.IdleTimeout)
@@ -326,36 +304,21 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         }
     }
 
-    // Pump closed: finalize the buffer so replay waiters drain and exit.
-    buf.MarkFinalized()
     liveCancel()
-
-    // Terminal: only if the client is still connected. A disconnected client
-    // gets nothing — its reconnect will replay from the buffer.
-    if !clientGone && ctx.Err() == nil {
-        // #844: exact-usage terminator on every clean resume end (kill switch
-        // routing.stream.terminator_usage=false restores include_usage-only).
-        if includeUsage || streamCfg.TerminatorUsageEnabled() {
-            usageChunk := adapter.StreamChunk{
-                ID:      lastChunkID,
-                Object:  "chat.completion.chunk",
-                Created: lastChunkCreated,
-                Model:   lastChunkModel,
-                Choices: []adapter.ChoiceDelta{},
-                Usage: &adapter.UsageResponse{
-                    PromptTokens:     budget.InputTokens,
-                    CompletionTokens: outputTokens,
-                    TotalTokens:      budget.InputTokens + outputTokens,
-                    PromptTokensDetails: &adapter.PromptTokensDetails{
-                        CachedTokens: cachedTokens,
-                    },
-                },
-            }
-            usageData, _ := json.Marshal(usageChunk)
-            _, usageFrame := buf.Append(usageData)
+    // Commit terminal frames before waking replay waiters as finalized, even
+    // when the original client no longer has a writable connection.
+    var usageFrame []byte
+    if wantUsage && !isBridge {
+        if data := terminalUsage.frame(endReason == "done"); len(data) != 0 {
+            _, usageFrame = buf.Append(data)
+        }
+    }
+    _, doneFrame := buf.Append([]byte("[DONE]"))
+    buf.MarkFinalized()
+    if ctx.Err() == nil {
+        if len(usageFrame) != 0 {
             writeFrameClient(usageFrame)
         }
-        _, doneFrame := buf.Append([]byte("[DONE]"))
         writeFrameClient(doneFrame)
     }
 
