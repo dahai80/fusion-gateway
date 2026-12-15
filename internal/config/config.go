@@ -1501,6 +1501,109 @@ type Config struct {
 	// /distributed/{rest} — engines stay loopback-only (fusion-mlx#1492).
 	// Default empty peers = no routes registered (fail-closed, zero change).
 	Distributed DistributedConfig `mapstructure:"distributed"`
+	// RoutingEvents is the routing_events.* namespace (#832): opt-in
+	// structured routing-decision emission to the fusion-event UDS bus
+	// (event.publish, reserved gateway.* kinds). Default off — zero
+	// behavior change, no socket dialed.
+	RoutingEvents RoutingEventsConfig `mapstructure:"routing_events"`
+}
+
+// RoutingEventsConfig points the #832 routing-decision emitter at the
+// fusion-event daemon UDS socket. The client is fire-and-forget: a full
+// queue drops and counts, never blocks the routing hot path.
+type RoutingEventsConfig struct {
+	// Enabled master switch (default false).
+	Enabled bool `mapstructure:"enabled"`
+	// SocketPath is the fusion-event UDS socket (JSON-RPC 2.0, NDJSON
+	// framed). Required when enabled.
+	SocketPath string `mapstructure:"socket_path"`
+	// MaxQueue bounds the in-flight event buffer (default 512). Overflow
+	// drops are counted, never blocking.
+	MaxQueue int `mapstructure:"max_queue"`
+}
+
+// RoutingReasonTaxonomy (#832): the frozen routing_reason taxonomy — the
+// closed set of routing decision reasons downstream analytics may depend
+// on. New reasons MUST be added here (and to KnownRoutingReasons via
+// AllRoutingReasons) when a new steering path lands; unknown values
+// normalize to "other".
+var RoutingReasonTaxonomy = []string{
+	// Local preference / availability
+	"local_priority",
+	"local_exclusive_model",
+	"local_exclusive_model_breaker_open",
+	"local_not_ready",
+	"local_kv_hit",
+	"local_prefix_affinity",
+	"warm_prefix_affinity",
+	"local_mem_pressure_offload",
+	"empty_prompt_local",
+	"embedding_local_priority",
+	"embedding_local_unavailable",
+	"embedding_local_unavailable_no_cloud_fallback",
+	"rerank_local_available",
+	"rerank_cloud_default",
+	// Capacity / hardware pressure
+	"memory_overload",
+	"mlx_memory_overload",
+	"gpu_memory_low",
+	"swap_thrashing",
+	"concurrent_limit",
+	"queue_sla_spillover",
+	"metrics_collection_error",
+	// Budget / deadline / footprint
+	"token_budget_exceeded",
+	"token_budget_missing",
+	"kv_footprint_exceeded",
+	"deadline_budget_exceeded",
+	"deadline_unreachable",
+	"output_input_ratio_exceeded",
+	"ratio_tier_matched",
+	// Steering channels
+	"tier_hint_advisor",
+	"tier_hint_cloud_required",
+	"tier_hint_privacy_gate",
+	"tier_hint_cloud_not_usable",
+	"escalation_failure_count",
+	"escalation_cloud_not_allowed",
+	"harness_degrade_escalation",
+	"context_capability_escalation",
+	// Canary / supply / model availability
+	"canary_sampled",
+	"canary_sticky",
+	"models_supply_miss",
+	"model_not_available_locally",
+	"cloud_models_allowlist_miss",
+	"cloud_models_allowlist_miss_model_unavailable",
+	// Breakers / cluster / mode / privacy
+	"circuit_breaker_open",
+	"cluster_fallback",
+	"half_open_probe_busy",
+	"half_open_probe_busy_no_cloud_fallback",
+	"mode_local",
+	"mode_cloud",
+	"privacy_trusted_lan",
+	"privacy_no_allowed_backend",
+	"laya_guard_blocked",
+}
+
+// knownRoutingReasons is the lookup set built from RoutingReasonTaxonomy.
+var knownRoutingReasons = func() map[string]bool {
+	m := make(map[string]bool, len(RoutingReasonTaxonomy))
+	for _, r := range RoutingReasonTaxonomy {
+		m[r] = true
+	}
+	return m
+}()
+
+// NormalizeRoutingReason (#832): taxonomy values pass through; anything
+// else (including dynamic reason strings) normalizes to "other" so
+// downstream analytics can rely on a closed set.
+func NormalizeRoutingReason(reason string) string {
+	if knownRoutingReasons[reason] {
+		return reason
+	}
+	return "other"
 }
 
 // ArtifactsEngineConfig points the /api/v1/artifacts JSON-RPC proxy at the
@@ -2984,6 +3087,11 @@ func validate(cfg *Config) error {
 
 	// #772: distributed.* namespace. Same repair-in-place contract.
 	if err := validateDistributed(cfg); err != nil {
+		return err
+	}
+
+	// #832: routing_events.* namespace. Same repair-in-place contract.
+	if err := ValidateRoutingEvents(cfg); err != nil {
 		return err
 	}
 

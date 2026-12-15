@@ -325,6 +325,30 @@ Unknown hint values are ignored with a warning (never fail the request). The pic
 | `routing.tiers.l0` / `l1` / `l2` / `l3` | empty | Model names per tier group; matched by exact or bare name (provider-prefixed aliases resolve) |
 
 
+### Routing-decision events to fusion-event (gateway#832)
+
+Every routing decision can be emitted as one structured event to the [fusion-event](https://github.com/dahai80/fusion-event) daemon's UDS bus (JSON-RPC 2.0 `event.publish`, reserved `gateway.*` kinds per fusion-event#19). This closes the full-loop trace: which tier was chosen, why we escalated, what deadline applied — replayable downstream with the same `trace_id` (the request's `X-Request-ID`) that joins `fg_request_logs`.
+
+| Field | Meaning |
+|-------|---------|
+| `trace_id` | Request `X-Request-ID` (replay join key) |
+| `model` / `tier` | Requested model + picked model's #820 tier label |
+| `routing_reason` / `reason_taxonomy` | Raw reason + the frozen closed-set taxonomy value (`NormalizeRoutingReason`, unknown → `other`) |
+| `backend` / `cloud_target` / `adapter` | Decided backend, cloud provider, canary/LoRA adapter |
+| `escalate_from` | Escalation reason when the #821/#805 channel fired |
+| `deadline_ms` | Caller's remaining deadline (#823) |
+| `outcome` | `dispatched` or `rejected` (decide-time hook; completion cost/outcome stays in `fg_request_logs`, join by `trace_id`) |
+
+Events land on `gateway.tier.served` (normal decisions) or `gateway.escalation.fired` (escalation-fired decisions). Payloads are metadata-only string maps, 16KB cap, enforced client-side. Emission is fire-and-forget: a full queue or unreachable socket drops + counts — the routing hot path never blocks.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing_events.enabled` | `false` | Master switch (off = no socket dialed, zero change) |
+| `routing_events.socket_path` | — | fusion-event daemon UDS socket; **required** when enabled (validated at load) |
+| `routing_events.max_queue` | `512` | In-flight event buffer; overflow drops are counted |
+
+Requires a restart (the sink is wired once at startup; hot-reload does not apply — same contract as `ops.enabled`).
+
 ### Trusted escalation channel (gateway#821)
 
 A long-running local task that keeps failing can report consecutive failures back to the gateway through the `X-Fusion-Escalation` request header — a JSON object: `{"attempt_idx": 3, "consecutive_failures": 3, "last_error_code": "context_overflow", "last_error_class": "operational"}`. When `consecutive_failures` reaches `routing.escalation.failure_threshold`, the router steers the request to cloud (receipt reason `escalation_failure_count`) instead of letting the loop burn local quota one 200-OK at a time. The channel outranks the tier hint (a looping task reaches a stronger model even under `local_preferred`) but never the privacy gate: a `local_only` pin rejects the cloud candidate with receipt reason `escalation_cloud_not_allowed`.
