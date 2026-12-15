@@ -4,9 +4,16 @@ import (
     "time"
 )
 
+const (
+    TelemetrySourceHTTP         = "http_poll"
+    TelemetrySourceSHM          = "shm"
+    TelemetrySourceStaleFallback = "stale_fallback"
+)
+
 type HardwareMetrics struct {
     CollectTime     time.Time
     CollectionError error
+    TelemetrySource string
 
     // System memory (gopsutil - reliable)
     TotalMemory     uint64
@@ -60,6 +67,12 @@ type HardwareMetrics struct {
     MLXKVHotBlocksFree uint64
     // Worst head-of-line wait in ms (max across series).
     MLXHeadOfLineWaitMS float64
+    MLXHeadOfLineWaitP50MS float64
+    MLXHeadOfLineWaitP95MS float64
+    MLXHeadroomBytes      uint64
+    MLXKVColdTierBytes    uint64
+    MLXRunningBatch       int
+    MLXMaxBatch           int
     // Engine memory-pressure verdict: 0 normal/absent, 1 elevated, 2
     // critical (one-hot series fusion_mlx_memory_pressure_level{level=...}).
     MLXMemoryPressureLevel int

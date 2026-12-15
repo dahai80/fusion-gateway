@@ -1014,6 +1014,10 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     // lock-free, then take breakerMu for the dispatch. The IntentResult is
     // threaded back into decideLocked.
     snap := e.snapshotWiring()
+    hwMetrics := hardware.HardwareMetrics{}
+    if snap.hwCollector != nil {
+        hwMetrics = snap.hwCollector.RouteMetricsForDecision()
+    }
     intentResult := e.classifyIntentUnlocked(ctx, cfg, req, snap.classifier, snap.heuristicClassifier)
 
     // RFC-012 2b (#800): allowed backend set FIRST — privacy pin resolved
@@ -1069,7 +1073,7 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     } else if stageD != nil {
         decision = stageD
     } else {
-        decision = e.decideLocked(ctx, cfg, req, &trips, intentResult, snap)
+        decision = e.decideLocked(ctx, cfg, req, &trips, intentResult, snap, hwMetrics)
     }
     // #800: enforce the allowed set INSIDE the same RLock — the conversion
     // may need tryClusterLocked (breakerMu held) and must see the same
@@ -1128,6 +1132,12 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     decision.Tier = tierForModel(cfg, req.Model)
     decision.EstCostUSD = estimatePickedCost(ctx, cfg, decision)
     decision.DecideMS = float64(time.Since(started).Nanoseconds()) / 1e6
+    telemetrySource := hwMetrics.TelemetrySource
+    if telemetrySource == "" {
+        telemetrySource = hardware.TelemetrySourceHTTP
+    }
+    slog.Info("routing decision telemetry",
+        "routing_reason", decision.Reason, "telemetry_source", telemetrySource)
     if ms := decision.DecideMS; ms > 50 {
         slog.Warn("routing decision latency above acceptance target",
             "decide_ms", ms, "reason", decision.Reason)
@@ -1404,7 +1414,7 @@ func (e *Engine) tryLocalClusterHALocked(cfg *config.ConfigSnapshot, model strin
     return &RouteDecision{Backend: ClusterBackend, Reason: "ha_routing:mac", NodeID: nodeID}
 }
 
-func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, req *RouteRequest, trips *[]string, intent *IntentResult, snap routeSnapshot) *RouteDecision {
+func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, req *RouteRequest, trips *[]string, intent *IntentResult, snap routeSnapshot, hwMetrics hardware.HardwareMetrics) *RouteDecision {
 
     // Fast path: embedding/rerank request type routing
     switch req.Type {
@@ -1619,7 +1629,6 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
     }
 
     // P0.5: Hardware metrics collection error
-    hwMetrics := snap.hwCollector.Latest()
     if hwMetrics.CollectionError != nil && cfg.Config.Hardware.CollectionErrorProtection {
         slog.Error("hardware metrics collection error, refusing local routing",
             "error", hwMetrics.CollectionError)

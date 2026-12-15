@@ -343,6 +343,14 @@ type AgentTaskConfig struct {
 	ReaperInterval time.Duration `mapstructure:"reaper_interval"`
 }
 
+type RouteTelemetryConfig struct {
+	// SHMEnabled is intentionally opt-in. The publisher must be local because
+	// both the shared-memory snapshot and transition socket live on this host.
+	SHMEnabled bool `mapstructure:"shm_enabled"`
+	// StaleMS bounds publisher monotonic-clock age before /metrics fallback.
+	StaleMS int `mapstructure:"stale_ms"`
+}
+
 type RoutingConfig struct {
 	Mode         string `mapstructure:"mode"`
 	DefaultModel string `mapstructure:"default_model"`
@@ -390,6 +398,7 @@ type RoutingConfig struct {
 	AdmissionV2                    AdmissionV2Config         `mapstructure:"admission_v2"`
 	PrefixAffinity                 PrefixAffinityConfig      `mapstructure:"prefix_affinity"`
 	Canary                         CanaryConfig              `mapstructure:"canary"`
+	Telemetry                      RouteTelemetryConfig       `mapstructure:"telemetry"`
 }
 
 // CanaryConfig is the routing.canary namespace (gateway#836): sticky canary
@@ -2927,6 +2936,9 @@ func validate(cfg *Config) error {
 	if cfg.Routing.TokenThreshold <= 0 {
 		return fmt.Errorf("token_threshold must be positive, got: %d", cfg.Routing.TokenThreshold)
 	}
+	if cfg.Routing.Telemetry.StaleMS < 0 {
+		return fmt.Errorf("routing.telemetry.stale_ms must be non-negative, got: %d", cfg.Routing.Telemetry.StaleMS)
+	}
 
 	// G1: cloud_routing cooldown sanity (EI8: numeric range checks).
 	if cfg.CloudRouting.CooldownSeconds < 0 || cfg.CloudRouting.CooldownSeconds > 3600 {
@@ -4011,6 +4023,10 @@ func DefaultConfig() Config {
 			Mode:                           "hybrid",
 			DefaultModel:                   "",
 			TokenThreshold:                 8000,
+			Telemetry: RouteTelemetryConfig{
+				SHMEnabled: false,
+				StaleMS:    250,
+			},
 			OutputInputRatioThreshold:      0.6,
 			OutputInputRatioMinInputTokens: 32,
 			RFCStages: RFCStagesConfig{

@@ -451,6 +451,9 @@ func run(configPath string) error {
 	autoStarted := autoStartLocal(as)
 
 	hwCollector := hardware.NewCollector(&snap.Config.Hardware)
+	if err := hwCollector.ConfigureRouteTelemetry(snap.Config.Routing.Telemetry, "", ""); err != nil {
+		return fmt.Errorf("configure routing telemetry: %w", err)
+	}
 	hwCtx, hwCancel := context.WithCancel(context.Background())
 	defer hwCancel()
 	hwCollector.Start(hwCtx)
@@ -714,6 +717,7 @@ func run(configPath string) error {
 		routerEngine.SetLocalInFlight(mlxProvider.InFlight)
 		routerEngine.SetLocalModels(mlxProvider.ModelSet)
 		routerEngine.SetLocalReady(true)
+		wireRouteModelReload(pool.GetFusionMLX, hwCollector)
 		slog.Info("wired local provider to router engine")
 
 		// EI10: model-set refresh is a tracked lifecycle.Worker (joined on shutdown).
@@ -870,6 +874,7 @@ func run(configPath string) error {
 			routerEngine.SetLocalInFlight(mlxProvider.InFlight)
 			routerEngine.SetLocalModels(mlxProvider.ModelSet)
 			routerEngine.SetLocalReady(true)
+			wireRouteModelReload(pool.GetFusionMLX, hwCollector)
 		}
 		routerEngine.SetCloudEmbeddingCapable(pool.EmbeddingCapable())
 		// Stream D: rebuild the adapter index if the fusion-mlx backend config
