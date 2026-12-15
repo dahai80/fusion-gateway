@@ -103,21 +103,6 @@ jobs:
           # Sanity: the SBOM is valid JSON and non-empty.
           test -s fusion-gateway-sbom.cyclonedx.json
 
-      # Enterprise integrity: sha256 checksums of every release artifact, so a
-      # downstream consumer can verify a download against a signed/published
-      # digest. shasum ships with macOS — no install step. Captured AFTER all
-      # artifacts (binary tarball, SBOM, changelog) exist so every file in the
-      # release has a matching line in checksums.txt.
-      - name: Generate checksums
-        run: |
-          shasum -a 256 \
-            fusion-gateway-darwin-arm64.tar.gz \
-            fusion-gateway-windows-amd64.zip \
-            fusion-gateway-linux-amd64.tar.gz \
-            fusion-gateway-sbom.cyclonedx.json \
-            CHANGELOG.md > checksums.txt
-          cat checksums.txt
-
       - name: Generate changelog
         id: changelog
         run: |
@@ -135,6 +120,21 @@ jobs:
             git log --pretty=format:"- %s (%h)" "${RANGE}"
           } > CHANGELOG.md
           echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
+
+      # Enterprise integrity: sha256 checksums of every release artifact, so a
+      # downstream consumer can verify a download against a signed/published
+      # digest. shasum ships with macOS — no install step. Captured AFTER all
+      # artifacts (binary tarball, SBOM, changelog) exist so every file in the
+      # release has a matching line in checksums.txt.
+      - name: Generate checksums
+        run: |
+          shasum -a 256 \
+            fusion-gateway-darwin-arm64.tar.gz \
+            fusion-gateway-windows-amd64.zip \
+            fusion-gateway-linux-amd64.tar.gz \
+            fusion-gateway-sbom.cyclonedx.json \
+            CHANGELOG.md > checksums.txt
+          cat checksums.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
