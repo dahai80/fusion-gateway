@@ -15,6 +15,29 @@ import (
 
 type fusionHeadersKey struct{}
 
+// canarySelectionKey (#834): gateway-set only — the canary adapter resolved
+// by the routing engine for this request (chat_handlers.go) so every outbound
+// upstream call carries X-Fusion-Adapter-Id + X-Fusion-Canary-Group and
+// fusion-eval verdicts can attribute results per adapter/variant. Never read
+// from client headers.
+type canarySelectionKey struct{}
+
+// WithCanarySelection stamps the canary routing outcome onto the context.
+// adapter is the LoRA adapter id being hot-mounted; group is the routing
+// variant ("sticky" | "sampled"). An empty adapter stores nothing —
+// non-canary requests must not carry the headers.
+func WithCanarySelection(ctx context.Context, adapter, group string) context.Context {
+    if adapter == "" {
+        return ctx
+    }
+    return context.WithValue(ctx, canarySelectionKey{}, canarySelection{Adapter: adapter, Group: group})
+}
+
+type canarySelection struct {
+    Adapter string
+    Group   string
+}
+
 var fusionPassthroughHeaders = []string{
     "X-Fusion-Project-Id",
     "X-Fusion-Chat-Id",
@@ -81,6 +104,17 @@ func InjectFusionHeaders(ctx context.Context, req *http.Request) {
     // omits the header.
     if principal, _ := ctx.Value(principalCtxKey{}).(string); principal != "" {
         req.Header.Set("X-Fusion-Principal", principal)
+    }
+    // #834: canary attribution headers — X-Fusion-Adapter-Id names the LoRA
+    // adapter hot-mounted for this request, X-Fusion-Canary-Group the routing
+    // variant that selected it ("sticky" | "sampled"). Set only by the
+    // gateway from the routing decision (WithCanarySelection), so eval
+    // verdicts aggregate per adapter/variant without trusting client input.
+    if sel, _ := ctx.Value(canarySelectionKey{}).(canarySelection); sel.Adapter != "" {
+        req.Header.Set("X-Fusion-Adapter-Id", sel.Adapter)
+        if sel.Group != "" {
+            req.Header.Set("X-Fusion-Canary-Group", sel.Group)
+        }
     }
     // #157 items 2+3: forward identity lease scheduling signals so fusion-mlx
     // can apply VRAM priority + KV cache-tag isolation on its side. The
