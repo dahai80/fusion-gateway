@@ -1,3 +1,18 @@
+---
+doc_id: fusion-gateway/guide
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "OpenAI 流式用量修复设计", en: "Authoritative OpenAI Stream Usage Hotfix" }
+audience: engineer
+status: draft
+version: 0.9.245
+updated: 2026-12-15
+owner: "@dahai"
+source_of_truth:
+  - docs/superpowers/specs/2026-12-15-authoritative-stream-usage-design.md
+---
 # Authoritative OpenAI Stream Usage Hotfix
 
 ## Problem
