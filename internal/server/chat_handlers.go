@@ -925,7 +925,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     // providers report cached_tokens cumulatively per chunk, so max (not sum).
     var cachedTokens int
     var lastChunkID string
-    var terminalUsage streamTerminalUsage
+    terminalUsage := streamTerminalUsage{allowMLXInline: decision.Backend == router.LocalBackend && adapter.IsFusionMLXStreamProvider(provider)}
     upstreamDone := false
 
     // F4 fix: idle watchdog + keepalive + timing summary, mirroring

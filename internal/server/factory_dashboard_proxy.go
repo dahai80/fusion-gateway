@@ -15,6 +15,14 @@ import (
 // shell degrades honestly.
 const factoryDashboardStreamPath = "/admin/api/stream/dashboard"
 
+func (s *Server) factoryDashboardSupervisorBase() string {
+    snap := s.snapshot()
+    if snap != nil && snap.Config.Catalog.SupervisorAdminURL != "" {
+        return strings.TrimRight(snap.Config.Catalog.SupervisorAdminURL, "/")
+    }
+    return "http://127.0.0.1:9100"
+}
+
 // handleFactoryDashboardStream (#837): shell-session-authenticated SSE
 // proxy to fusion-supervisor GET /admin/api/stream/dashboard. Preserves
 // text/event-stream framing and heartbeats verbatim (FlushInterval -1 =
@@ -22,11 +30,7 @@ const factoryDashboardStreamPath = "/admin/api/stream/dashboard"
 // Cookie) are stripped before forwarding — the supervisor admin face is
 // loopback-trust and must never see gateway session tokens.
 func (s *Server) handleFactoryDashboardStream(w http.ResponseWriter, r *http.Request) {
-    snap := s.snapshot()
-    base := "http://127.0.0.1:9100"
-    if snap != nil && snap.Config.Catalog.SupervisorAdminURL != "" {
-        base = strings.TrimRight(snap.Config.Catalog.SupervisorAdminURL, "/")
-    }
+    base := s.factoryDashboardSupervisorBase()
     target, err := url.Parse(base)
     if err != nil {
         slog.Error("factory dashboard proxy: bad supervisor admin url", "url", base, "error", err)

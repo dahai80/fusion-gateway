@@ -439,7 +439,7 @@ The receipt records each arm's verdict and the reasons ride `X-Route-Decision` +
 
 ### Exact-usage stream terminator (gateway#844)
 
-OpenAI-compatible chat streams emit at most one authoritative usage frame immediately before `[DONE]`. The gateway preserves the upstream empty-choices frame, including prompt, completion, and any cache or reasoning token details the provider reports. It does not substitute admission estimates or partial counts. Missing usage, timeout, and truncated upstream streams can end without usage; callers must not read that as zero. Resumable streams record the same terminal frames for replay. Native Anthropic `/v1/messages` keeps its own `message_start` and `message_delta` usage fields.
+OpenAI-compatible chat streams emit at most one authoritative usage frame immediately before `[DONE]`. The gateway preserves the upstream empty-choices frame, including prompt, completion, and any cache or reasoning token details the provider reports. If local Fusion-MLX attaches usage marked `provenance: final` to its finish chunk, the gateway moves that usage to an empty-choices frame after confirmed upstream `[DONE]`, without dropping the finish event. It does not substitute admission estimates or partial counts. Missing usage, timeout, and truncated upstream streams can end without usage; callers must not read that as zero. Resumable streams record the same terminal frames for replay. Native Anthropic `/v1/messages` keeps its own `message_start` and `message_delta` usage fields.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
