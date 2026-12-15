@@ -437,6 +437,14 @@ The receipt records each arm's verdict and the reasons ride `X-Route-Decision` +
 | `routing.prefix_affinity.max_entries` | `4096` | Affinity map cap (oldest lastSeen evicted) |
 
 
+### Exact-usage stream terminator (gateway#844)
+
+Every clean OpenAI-compat chat stream now ends with an exact-usage terminator frame before `[DONE]` — an empty-choices chunk carrying `prompt_tokens`, `prompt_tokens_details.cached_tokens` (#421 max-per-chunk capture), and locally counted `completion_tokens`. Callers get exact counts at stream end with zero additional API calls; downstream budget guards (fusion-cowork `TokenBudgetGuard`, cowork#803) consume these instead of estimating. `stream_options.include_usage` callers keep the identical frame; the kill switch restores the old include_usage-only behavior for strict clients. The Anthropic `/v1/messages` path needs no terminator — usage rides the native `message_start` / `message_delta` frames.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.stream.terminator_usage` | `true` | Always emit the exact-usage terminator; `false` = include_usage-only (strict clients) |
+
 ### Response-cache poisoning guard (gateway#829)
 
 A deterministic prompt whose first response carried a contract-violating (non-empty but unusable) payload was pinned to it for the full cache TTL — identical retries replayed the bad payload instantly and only a prompt-text change could bust it (k12 quiz 502). Two guards:

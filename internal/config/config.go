@@ -762,6 +762,20 @@ type StreamConfig struct {
 	// cannot exhaust FDs/goroutines against cloud providers. Acquired at stream
 	// handler entry; excess requests get 429. 0 = unlimited (back-compat).
 	MaxConcurrentStreams int `mapstructure:"max_concurrent_streams"`
+	// TerminatorUsage (#844): always emit the exact-usage SSE terminator
+	// chunk (empty choices + prompt/cached/completion tokens) before [DONE]
+	// on the OpenAI-compat chat stream — not only when the caller set
+	// stream_options.include_usage. Downstream budget guards (fusion-cowork
+	// TokenBudgetGuard) get exact counts at stream end with zero additional
+	// API calls. Default true; false restores include_usage-only semantics
+	// for strict clients.
+	TerminatorUsage *bool `mapstructure:"terminator_usage"`
+}
+
+// TerminatorUsageEnabled resolves the #844 kill switch: default on when
+// unset (nil), honoring an explicit false.
+func (c StreamConfig) TerminatorUsageEnabled() bool {
+	return c.TerminatorUsage == nil || *c.TerminatorUsage
 }
 
 type CacheConfig struct {

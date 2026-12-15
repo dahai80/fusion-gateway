@@ -1191,8 +1191,12 @@ streamDone:
         return
     }
 
-    // Send usage chunk if stream_options.include_usage was requested
-    if includeUsage {
+    // #844: exact-usage stream terminator — sent before [DONE] on every
+    // clean stream end (not only include_usage callers), carrying prompt /
+    // cached / completion counts. Downstream budget guards consume exact
+    // numbers at stream end, zero extra API calls. Kill switch:
+    // routing.stream.terminator_usage=false restores include_usage-only.
+    if includeUsage || streamCfg.TerminatorUsageEnabled() {
         usageChunk := adapter.StreamChunk{
             ID:      lastChunkID,
             Object:  "chat.completion.chunk",
@@ -1203,6 +1207,11 @@ streamDone:
                 PromptTokens:     budget.InputTokens,
                 CompletionTokens: outputTokens,
                 TotalTokens:      budget.InputTokens + outputTokens,
+                // #844/#421: cached_tokens rides prompt_tokens_details for
+                // prefix-cache billing accuracy.
+                PromptTokensDetails: &adapter.PromptTokensDetails{
+                    CachedTokens: cachedTokens,
+                },
             },
         }
         usageData, _ := json.Marshal(usageChunk)

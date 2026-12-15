@@ -157,6 +157,8 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     var lastChunkModel string
     var lastChunkCreated int64
     includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
+    // #844: max cached tokens seen (cumulative per chunk upstream — max not sum).
+    var cachedTokens int
     endReason := "ch_closed_no_done"
     clientGone := false
 
@@ -237,6 +239,9 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
             if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
                 outputTokens += chunk.Usage.CompletionTokens
             }
+            if c := chunk.Usage.CachedTokenCount(); c > cachedTokens {
+                cachedTokens = c
+            }
             lastChunkID = chunk.ID
             lastChunkModel = chunk.Model
             lastChunkCreated = chunk.Created
@@ -279,9 +284,9 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
                 if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
                     outputTokens += chunk.Usage.CompletionTokens
                 }
-                lastChunkID = chunk.ID
-                lastChunkModel = chunk.Model
-                lastChunkCreated = chunk.Created
+                if c := chunk.Usage.CachedTokenCount(); c > cachedTokens {
+                    cachedTokens = c
+                }
                 // E1 (audit): Raw passthrough — see the no-ticker branch above.
                 data := chunk.Raw
                 if len(data) == 0 {
@@ -328,7 +333,9 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     // Terminal: only if the client is still connected. A disconnected client
     // gets nothing — its reconnect will replay from the buffer.
     if !clientGone && ctx.Err() == nil {
-        if includeUsage {
+        // #844: exact-usage terminator on every clean resume end (kill switch
+        // routing.stream.terminator_usage=false restores include_usage-only).
+        if includeUsage || streamCfg.TerminatorUsageEnabled() {
             usageChunk := adapter.StreamChunk{
                 ID:      lastChunkID,
                 Object:  "chat.completion.chunk",
@@ -339,6 +346,9 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
                     PromptTokens:     budget.InputTokens,
                     CompletionTokens: outputTokens,
                     TotalTokens:      budget.InputTokens + outputTokens,
+                    PromptTokensDetails: &adapter.PromptTokensDetails{
+                        CachedTokens: cachedTokens,
+                    },
                 },
             }
             usageData, _ := json.Marshal(usageChunk)
