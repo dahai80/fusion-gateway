@@ -123,8 +123,16 @@ func (u *streamTerminalUsage) observe(chunk adapter.StreamChunk) bool {
 }
 
 func equalStreamUsageObjects(first, second []byte) bool {
-    decode := func(raw []byte) (any, error) {
-        var frame struct{ Usage any }
+    // Compare accounting fields, not MLX-specific timing and provenance.
+    type counters struct {
+        Prompt int `json:"prompt_tokens"`
+        Completion int `json:"completion_tokens"`
+        Total int `json:"total_tokens"`
+        PromptDetails any `json:"prompt_tokens_details"`
+        CompletionDetails any `json:"completion_tokens_details"`
+    }
+    decode := func(raw []byte) (counters, error) {
+        var frame struct{ Usage counters }
         decoder := json.NewDecoder(bytes.NewReader(raw))
         decoder.UseNumber()
         err := decoder.Decode(&frame)

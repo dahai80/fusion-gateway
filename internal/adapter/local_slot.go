@@ -30,6 +30,19 @@ func WrapLocalSlot(p Provider, mlx *FusionMLXProvider) Provider {
     return &localSlotProvider{inner: p, mlx: mlx}
 }
 
+// IsFusionMLXStreamProvider recognizes the typed adapter or the conventional
+// MLX backend after the pool classifies it as local and wraps slot accounting.
+func IsFusionMLXStreamProvider(p Provider) bool {
+    switch p.(type) {
+    case *FusionMLXProvider:
+        return true
+    case *localSlotProvider:
+        return p.Name() == "fusion-mlx"
+    default:
+        return false
+    }
+}
+
 // Unwrap exposes the underlying provider so interface assertions (e.g. the
 // Images check in the image handler, or MessagesProvider in /v1/messages)
 // resolve to the wrapped provider's real type — a decorator without Unwrap

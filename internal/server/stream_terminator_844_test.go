@@ -28,7 +28,7 @@ type disconnectedWriter844 struct{ *httptest.ResponseRecorder }
 func (w disconnectedWriter844) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 type streamCase844 struct {
-    enabled, includeUsage, resume, disconnect, ticker, cloud, watchdog, localCompatible, typedNonlocal bool
+    enabled, includeUsage, resume, disconnect, ticker, cloud, watchdog, localCompatible, typedNonlocal, unclassifiedMLX bool
 }
 
 func runStream844(t *testing.T, tc streamCase844, frames ...string) (body string, upstreamUsage bool) {
@@ -75,6 +75,9 @@ func runStream844(t *testing.T, tc streamCase844, frames ...string) (body string
     }
     if tc.cloud {
         provider = adapter.NewOpenAICompatibleProvider("test-cloud", upstreamConfig)
+    }
+    if tc.unclassifiedMLX {
+        provider = adapter.NewOpenAICompatibleProvider("fusion-mlx", upstreamConfig)
     }
     if tc.cloud || tc.typedNonlocal {
         decision.Backend = router.CloudBackend
@@ -159,7 +162,7 @@ func Test844_TerminatorMLXFinalInline(t *testing.T) {
     const finalUsage = `{"prompt_tokens":30,"completion_tokens":3,"total_tokens":33,"prompt_tokens_details":{"cached_tokens":0},"generation_duration":7.04,"provenance":"final"}`
     const final = `{"id":"c844","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":` + finalUsage + `}`
     const want = `{"choices":[],"id":"c844","model":"test-model","object":"chat.completion.chunk","usage":` + finalUsage + `}`
-    const standard = `{"id":"c844","choices":[],"usage":{"provenance":"final","generation_duration":7.04,"total_tokens":33,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":0},"prompt_tokens":30}}`
+    const standard = `{"id":"c844","choices":[],"usage":{"total_tokens":33,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":0},"prompt_tokens":30}}`
     for _, tc := range []struct {
         name string
         settings streamCase844
@@ -171,6 +174,7 @@ func Test844_TerminatorMLXFinalInline(t *testing.T) {
         {"resume", streamCase844{enabled: true, resume: true, disconnect: true}, []string{data844, final, done844}, want},
         {"cloud", streamCase844{includeUsage: true, cloud: true}, []string{data844, final, done844}, ""},
         {"typed_nonlocal", streamCase844{includeUsage: true, typedNonlocal: true}, []string{data844, final, done844}, ""},
+        {"unclassified_mlx_name", streamCase844{includeUsage: true, unclassifiedMLX: true}, []string{data844, final, done844}, ""},
         {"matching_standard", streamCase844{enabled: true}, []string{data844, final, standard, done844}, standard},
         {"matching_standard_resume", streamCase844{enabled: true, resume: true, disconnect: true}, []string{data844, final, standard, done844}, standard},
         {"conflicting_standard", streamCase844{enabled: true}, []string{data844, final, strings.Replace(standard, `"cached_tokens":0`, `"cached_tokens":1`, 1), done844}, ""},
