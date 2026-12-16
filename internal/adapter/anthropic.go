@@ -122,6 +122,7 @@ type AnthropicThinkingConfig struct {
 
 type AnthropicRequest struct {
     Model       string                   `json:"model"`
+    RouteHealthModel string              `json:"-"`
     Messages    []AnthropicMessage       `json:"messages"`
     System      interface{}              `json:"system,omitempty"`
     MaxTokens   int                      `json:"max_tokens"`
@@ -693,6 +694,10 @@ func parseAnthropicStreamEvents(ctx context.Context, body io.Reader, ch chan<- A
             var event AnthropicStreamEvent
             if err := json.Unmarshal([]byte(data), &event); err != nil {
                 slog.Warn("anthropic stream event unmarshal error", "error", err)
+                select {
+                case ch <- AnthropicStreamEvent{Type: "error"}:
+                case <-ctx.Done():
+                }
                 continue
             }
             // N3: keep the verbatim upstream payload so the forward loop can
@@ -711,6 +716,10 @@ func parseAnthropicStreamEvents(ctx context.Context, body io.Reader, ch chan<- A
         if err != nil {
             if err != io.EOF && !errors.Is(err, context.Canceled) {
                 slog.Error("anthropic stream event read error", "error", err)
+                select {
+                case ch <- AnthropicStreamEvent{Type: "error"}:
+                case <-ctx.Done():
+                }
             } else {
                 slog.Debug("anthropic stream event read ended", "error", err)
             }

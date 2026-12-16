@@ -44,6 +44,13 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 
     ctx := adapter.WithFusionHeaders(r.Context(), r)
 
+    // Empty native and OpenAI-bridge requests use the same healthy default
+    // selection as chat. Explicit model requests remain fail-visible below.
+    if err := s.backfillDefaultModel(ctx, &antReq.Model); err != nil {
+        writeDefaultModelUnavailable(w, r, err)
+        return
+    }
+
     // Inject token budget so the router's P4 token-budget tier evaluates
     // instead of defaulting every /v1/messages request to cloud with
     // reason "token_budget_missing". Without this, short prompts waste cloud
@@ -208,6 +215,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         return
     }
 
+    routeHealthModel := antReq.Model
+    antReq.RouteHealthModel = routeHealthModel
     var provider adapter.Provider
     if decision.Backend == router.LocalBackend {
         provider, _ = s.pool.Get("fusion-mlx")
@@ -271,12 +280,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         ctx = withSemanticCacheOptOut(ctx)
     }
 
-    // H2 fix: the cloud provider may be wrapped by cloudTrackingProvider
-    // (decorator that does NOT redeclare MessagesProvider). Resolve the
-    // MessagesProvider assertion through the Unwrap chain so bedrock/vertex/
-    // foundry's native Anthropic passthrough is used, not the lossy OpenAI
-    // conversion path. Without this, Claude tool_use/thinking events are
-    // silently dropped on every cloud /v1/messages request (audit H2).
+    // H2 fix: WrapCloudTracking preserves MessagesProvider directly, so native
+    // Anthropic passthrough and route-health recording both stay active. Keep
+    // the Unwrap chain for any other decorator that only exposes Unwrap.
     msgProv := resolveMessagesProvider(provider)
     if msgProv != nil {
         if antReq.Stream {
@@ -301,6 +307,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         }
     } else {
         chatReq := adapter.AnthropicToOpenAIChatRequest(&antReq)
+        if decision.Backend != router.LocalBackend {
+            chatReq.RouteHealthModel = routeHealthModel
+        }
         chatReq.Stream = antReq.Stream
         start := time.Now()
         // #351 follow-up: seed the estimated input count (tokenizer count from

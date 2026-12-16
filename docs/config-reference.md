@@ -40,6 +40,16 @@ source_of_truth:
 | `store` | memory\|redis，data_dir 磁盘持久化 |
 | `usage_alerts` / `mcp` / `browser` / `web_shell` / `service_routes` / `auth_portal` / `try_quota` | 用量告警、MCP、浏览器调度、web-shell、服务路由、认证门户、试用配额 |
 
+## Empty-model default health (#857)
+
+For an empty request model only, `routing.default_model` is resolved against `models.aliases` and `models.supply`. A cloud sibling with a successful content/tool-call response and accepted terminal finish in the last 15 minutes outranks an unverified configured default. Recent evidence is in-memory and expires; no evidence preserves the configured default. An arbitrary unverified sibling is never selected, and a cloud default never switches to a local provider. If every available eligible sibling recently failed, resolution returns HTTP 503 with error code `default_model_unavailable`. Explicit model selections remain fail-visible and never use this fallback.
+
+`routing.fallback.model_mapping` changes only the upstream wire model. Route-health identity retains the resolved canonical model, including native Anthropic and OpenAI-compatible `/v1/messages` paths. Empty responses, `length`/`max_tokens` truncation, stream errors, and canceled contexts do not count as healthy completion.
+
+## No-local-provider cloud-breaker behavior (#857)
+
+When a cloud circuit breaker is open, the router may fall back to the local `fusion-mlx` provider **only if that provider is actually wired and ready**. Nodes without a `fusion-mlx` backend (pure cloud-only Linux nodes) never fall back to a nonexistent local provider: the cloud decision is preserved and the request fails visibly with the upstream cloud error. `pool.GetFusionMLX()` returning nil marks the local provider as unavailable; `router.SetLocalProviderAvailable(false)` is wired at startup and on every hot reload.
+
 ## 环境变量覆盖
 
 | 变量 | 说明 |

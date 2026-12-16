@@ -2655,6 +2655,22 @@ func Test394_CloudBreakerOpenLocalModelStillFallsBack(t *testing.T) {
     }
 }
 
+func Test857_CloudBreakerOpenWithoutLocalProviderKeepsCloud(t *testing.T) {
+    cfg := defaultTestSnapshot()
+    cfg.Config.Routing.TokenThreshold = 100
+    hw := hardware.NewCollector(&cfg.Config.Hardware)
+    e := NewEngine(cfg, hw)
+    e.SetLocalProviderAvailable(false)
+    e.Trip("cloud", "cloud unreachable")
+    budget := tokenizer.TokenBudget{InputTokens: 200, TotalBudget: 300}
+    ctx := tokenizer.WithTokenBudget(context.Background(), budget)
+    ctx = config.WithSnapshot(ctx, cfg)
+    dec := e.Decide(ctx, &RouteRequest{Model: "glm-5"})
+    if dec.Backend != CloudBackend {
+        t.Fatalf("node without a local provider must not route to nonexistent local backend, got %s: %s", dec.Backend, dec.Reason)
+    }
+}
+
 // Test394_CloudBreakerOpenUnknownModelSetFallsBackLocal verifies the
 // conservative default: when the local model set is unavailable (nil), the
 // engine cannot prove the model is cloud-only, so the RC2 local fallback

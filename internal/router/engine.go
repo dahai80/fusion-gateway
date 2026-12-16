@@ -223,6 +223,7 @@ type Engine struct {
     localReady      bool
     localInFlight   func() int64
     localModels     func() map[string]bool
+    localProviderReady bool
     // cloudEmbeddingCapable (#750): wired from the adapter pool — true when
     // at least one cloud (non-local, non-anthropic-protocol) provider can
     // serve /v1/embeddings + /v1/rerank. False (default) means a blind
@@ -281,6 +282,7 @@ type routeSnapshot struct {
     localReady          bool
     localInFlight       func() int64
     localModels         func() map[string]bool
+    localProviderReady  bool
     hwCollector         *hardware.Collector
     sessionAffinity     *SessionAffinity
     classifier          IntentClassifier
@@ -306,6 +308,7 @@ func NewEngine(cfg *config.ConfigSnapshot, hwCollector *hardware.Collector) *Eng
         localReady:      false,
         localInFlight:   func() int64 { return 0 },
         localModels:     func() map[string]bool { return nil },
+    localProviderReady: true,
         sessionAffinity: NewSessionAffinity(30 * time.Minute),
         classifier:      NoopClassifier{},
         // #826: bounded prefix-hash map — always constructed so hot-reload
@@ -637,6 +640,12 @@ func (e *Engine) QueueTimeout() time.Duration {
         return 5 * time.Second
     }
     return t
+}
+
+func (e *Engine) SetLocalProviderAvailable(available bool) {
+    e.inFlightMu.Lock()
+    e.localProviderReady = available
+    e.inFlightMu.Unlock()
 }
 
 func (e *Engine) SetLocalModels(fn func() map[string]bool) {
@@ -977,6 +986,7 @@ func (e *Engine) snapshotWiring() routeSnapshot {
         localReady:          e.localReady,
         localInFlight:       e.localInFlight,
         localModels:         e.localModels,
+        localProviderReady: e.localProviderReady,
         classifier:          e.classifier,
         heuristicClassifier: e.heuristicClassifier,
         adapterLookup:       e.adapterLookup,
@@ -1991,7 +2001,7 @@ func (e *Engine) cloudOrLocalLocked(req *RouteRequest, snap routeSnapshot, cloud
     // tells them apart for the log (open = cloud known-down, half_open =
     // recovery probe in flight).
     breakerState := e.breakers["cloud"].State().String()
-    if localModels := snap.localModels(); localModels != nil && !localModels[req.Model] {
+    if localModels := snap.localModels(); !snap.localProviderReady || localModels != nil && !localModels[req.Model] {
         slog.Warn("cloud breaker not admitting but model not servable locally, keeping cloud decision",
             "original_reason", cloudDecision.Reason, "model", req.Model,
             "breaker_state", breakerState)
