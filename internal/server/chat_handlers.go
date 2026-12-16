@@ -209,6 +209,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
     budget := s.tokEngine.EstimateBudget(inputTokens, req.MaxTokens, req.Model, req.Tools != nil, req.Stream)
     ctx = tokenizer.WithTokenBudget(ctx, budget)
+    ctx = harnessWithStart(ctx, time.Now())
+    if !s.preLLMHarness(ctx, w, r, &req, budget) {
+        return
+    }
 
     // RC3: reject oversized requests before the cloud call instead of letting the
     // cloud model 400 (ContextWindowExceededError) and masking it as a 502.
@@ -825,6 +829,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
             if decision.Backend == router.LocalBackend {
                 s.router.ReleaseProbe(string(decision.Backend))
             }
+            s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, true, "client_canceled")
             return
         }
         // RR4: ErrLocalSlotFull is an expected diversion (local hard cap
@@ -888,6 +893,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                 s.recordCloudOverflowEvent("ceiling_reached", string(decision.Backend), "", req.Model, 0)
                 s.stampRouteInfo(ctx, req, decision, provider.Name())
                 http.Error(w, `{"error":{"message":"cloud overflow daily cost ceiling reached (routing.fallback.overflow.cost_ceiling) and the local backend also failed","type":"server_error"}}`, http.StatusServiceUnavailable)
+                s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
                 return
             } else {
                 // #389: multimodal + no cloud VLM configured → diverting would
@@ -925,6 +931,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         // error_message all empty) — the non-stream path stamps at its error
         // exit, the stream path did not.
         s.stampRouteInfo(ctx, req, decision, provider.Name())
+        s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
         writeChatFailedError(ctx, w, "Stream chat failed", err)
         return
     }
@@ -1211,6 +1218,11 @@ streamDone:
     // record a stall + RecordFailure below so a repeatedly-dead local trips its
     // breaker. clean completion falls through to usage + [DONE] + success.
     if ctx.Err() != nil || endReason == "write_failed" {
+        errorClass := endReason
+        if ctx.Err() != nil {
+            errorClass = "client_canceled"
+        }
+        s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, outputTokens, true, errorClass)
         // #568: client gone mid-stream — no Record* will pair with the probe
         // reservation taken at dispatch; release it so recovery is not starved.
         if decision.Backend == router.LocalBackend {
@@ -1276,6 +1288,11 @@ streamDone:
     }
 
     // Cost tracking for stream (#159: record + charge quota in one sink)
+    errorClass := endReason
+    if errorClass == "done" {
+        errorClass = ""
+    }
+    s.emitHarnessPost(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, false, errorClass)
     s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
     // #805 stage 2: feed the warm-prefix table from the stream's cache hits.
     s.recordWarmPrefix(ctx, req.Model, cachedTokens)
@@ -1476,6 +1493,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             if decision.Backend == router.LocalBackend {
                 s.router.ReleaseProbe(string(decision.Backend))
             }
+            s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, true, "client_canceled")
             return
         }
         // RR4: ErrLocalSlotFull from the adapter is an expected diversion
@@ -1516,6 +1534,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                 s.recordCloudOverflowEvent("ceiling_reached", string(decision.Backend), "", req.Model, 0)
                 s.stampRouteInfo(ctx, req, decision, provider.Name())
                 http.Error(w, `{"error":{"message":"cloud overflow daily cost ceiling reached (routing.fallback.overflow.cost_ceiling) and the local backend also failed","type":"server_error"}}`, http.StatusServiceUnavailable)
+                s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
                 return
             } else {
                 // #389: multimodal + no cloud VLM configured → same fail-closed
@@ -1577,7 +1596,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                             if s.latencyTracker != nil {
                                 s.latencyTracker.Record(fallbackProvider.Name(), duration)
                             }
-                            s.recordAndCharge(ctx, "cloud", req.Model, budget.InputTokens, fallbackResp.Usage.CompletionTokens)
+                            s.recordLLMAndCharge(ctx, "cloud", req.Model, budget.InputTokens, fallbackResp.Usage.CompletionTokens)
                             if s.cache != nil && cacheKey != "" && cacheWorthyChatResponse(fallbackResp) {
                                 if respData, marshalErr := json.Marshal(fallbackResp); marshalErr == nil {
                                     s.cache.Set(cacheKey, respData)
@@ -1605,6 +1624,12 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // #log-model: stamp route info on the failure path too — a 502 log
         // must still show which model/backend was attempted (was blank "-").
         s.stampRouteInfo(ctx, req, decision, provider.Name())
+        abort := ctx.Err() != nil
+        errorClass := "upstream_error"
+        if abort {
+            errorClass = "client_canceled"
+        }
+        s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, abort, errorClass)
         writeChatFailedError(ctx, w, "Chat failed", failErr)
         return
     }
@@ -1641,7 +1666,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     }
 
     // Cost tracking (#159: record + charge quota in one sink)
-    s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, resp.Usage.CompletionTokens)
+    s.recordLLMAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, resp.Usage.CompletionTokens)
 
     // Cache store. #400: the successful response also lands in the semantic
     // cache keyed by prompt embedding (miss path already embedded the prompt;
@@ -1739,6 +1764,10 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 
     budget := s.tokEngine.EstimateBudget(inputTokens, chatReq.MaxTokens, chatReq.Model, chatReq.Tools != nil, chatReq.Stream)
     ctx = tokenizer.WithTokenBudget(ctx, budget)
+    ctx = harnessWithStart(ctx, time.Now())
+    if !s.preLLMHarness(ctx, w, r, &chatReq, budget) {
+        return
+    }
 
     // RC3: reject oversized requests before the cloud call instead of letting the
     // cloud model 400 (ContextWindowExceededError) and masking it as a 502.
@@ -1861,14 +1890,14 @@ func stampCachedUsage(ctx context.Context, cached []byte) {
 // it was freshly generated, so the quota charge applies on hits too —
 // matching the stream path, which never serves from cache.
 func (s *Server) meterCachedServed(ctx context.Context, cached []byte, backend, model string) {
-    if s.costTracker == nil || len(cached) == 0 {
+    if len(cached) == 0 {
         return
     }
     var resp adapter.ChatResponse
     if err := json.Unmarshal(cached, &resp); err != nil {
         return
     }
-    s.recordAndCharge(ctx, backend, model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+    s.recordLLMAndCharge(ctx, backend, model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
 }
 
 // cacheWorthyChatResponse reports whether a successful response carries

@@ -390,6 +390,7 @@ type RoutingConfig struct {
 	AdmissionV2                    AdmissionV2Config         `mapstructure:"admission_v2"`
 	PrefixAffinity                 PrefixAffinityConfig      `mapstructure:"prefix_affinity"`
 	Canary                         CanaryConfig              `mapstructure:"canary"`
+	Harness                        HarnessConfig             `mapstructure:"harness"`
 }
 
 // CanaryConfig is the routing.canary namespace (gateway#836): sticky canary
@@ -3110,6 +3111,11 @@ func validate(cfg *Config) error {
 
 	// #832: routing_events.* namespace. Same repair-in-place contract.
 	if err := ValidateRoutingEvents(cfg); err != nil {
+		return err
+	}
+
+	// #863: fusion-harness pre/post interception and durable spool bounds.
+	if err := ValidateHarness(cfg); err != nil {
 		return err
 	}
 

@@ -84,6 +84,14 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     antReq.MaxTokens = maxTokens
     budget := s.tokEngine.EstimateBudget(inputTokens, &maxTokens, antReq.Model, len(antReq.Tools) > 0, antReq.Stream)
     ctx = tokenizer.WithTokenBudget(ctx, budget)
+    ctx = harnessWithStart(ctx, time.Now())
+    harnessReq := adapter.AnthropicToOpenAIChatRequest(&antReq)
+    if !s.preLLMHarness(ctx, w, r, harnessReq, budget) {
+        return
+    }
+    compacted := adapter.OpenAIToAnthropic(harnessReq)
+    antReq.System = compacted.System
+    antReq.Messages = compacted.Messages
 
     // RC3: reject oversized requests before the cloud call instead of letting the
     // cloud model 400 (ContextWindowExceededError) and masking it as a 502.
@@ -508,8 +516,10 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         // error below: a cancel is a request-level signal, not an upstream
         // fault — don't log ERROR or write 502 to a dead pipe.
         if s.nonStreamClientCanceled(ctx, w, err, "connection phase") {
+            s.emitHarnessPost(ctx, "", req.Model, 0, 0, true, "client_canceled")
             return
         }
+        s.emitHarnessPost(ctx, "", req.Model, 0, 0, false, "upstream_error")
         s.writeMessagesError(ctx, w, &streamReq, err)
         return
     }
@@ -526,8 +536,10 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         // branch (and the retry wrapper's <-ctx.Done() branch) also wrap
         // context.Canceled — the parent-ctx check is deterministic.
         if s.nonStreamClientCanceled(ctx, w, err, "aggregate") {
+            s.emitHarnessPost(ctx, "", req.Model, 0, 0, true, "client_canceled")
             return
         }
+        s.emitHarnessPost(ctx, "", req.Model, 0, 0, false, "upstream_error")
         s.writeMessagesError(ctx, w, &streamReq, err)
         return
     }
@@ -552,6 +564,7 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         stampTimingMetrics(logEntry, nil, resp.Usage.OutputTokens, durationMS)
         observability.RecordLatencyMetrics(logEntry.ChannelType, req.Model, durationMS/1000, 0)
     }
+    s.emitHarnessPost(ctx, "", req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens, false, "")
     _ = json.NewEncoder(w).Encode(resp)
 }
 
@@ -576,9 +589,35 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     msgFn = middleware.RetryStreamMessages(s.cfg.Config.Routing.Retry, msgFn)
     ch, err := msgFn(wdCtx, req)
     if err != nil {
+        if ctx.Err() != nil {
+            s.emitHarnessPost(ctx, "", req.Model, 0, 0, true, "client_canceled")
+            return
+        }
+        s.emitHarnessPost(ctx, "", req.Model, 0, 0, false, "upstream_error")
         s.writeMessagesError(ctx, w, req, err)
         return
     }
+    usageInput, usageOutput, usageCached, usageCacheCreation := 0, 0, 0, 0
+    endReason := "upstream_error"
+    defer func() {
+        logEntry := middleware.GetRequestLog(ctx)
+        if logEntry != nil {
+            fullInput := usageInput + usageCacheCreation + usageCached
+            logEntry.InputTokens = fullInput
+            logEntry.OutputTokens = usageOutput
+            logEntry.TotalTokens = fullInput + usageOutput
+            logEntry.CachedTokens = usageCached
+        }
+        abort := ctx.Err() != nil
+        errorClass := endReason
+        if errorClass == "clean" {
+            errorClass = ""
+        }
+        if abort {
+            errorClass = "client_canceled"
+        }
+        s.emitHarnessPost(ctx, "", req.Model, usageInput+usageCacheCreation+usageCached, usageOutput, abort, errorClass)
+    }()
 
     w.Header().Set("Content-Type", "text/event-stream")
     w.Header().Set("Cache-Control", "no-cache")
@@ -649,7 +688,7 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     // payloads so the request log gets real prompt/completion/total counts.
     // Claude Code traffic flows almost entirely through this stream path; the
     // log previously showed 0/0/0 for all of it.
-    usageInput, usageOutput, usageCached, usageCacheCreation := 0, 0, 0, 0
+    usageInput, usageOutput, usageCached, usageCacheCreation = 0, 0, 0, 0
     captureUsage := func(u *adapter.AnthropicUsage) {
         if u == nil {
             return
@@ -718,7 +757,6 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     eventCount := 0
     deltaCount := 0
     pingCount := 0
-    endReason := "ch_closed_no_stop"
     streamSummary := func() {
         dur := time.Since(streamStart)
         firstTTFB := time.Duration(0)
@@ -906,7 +944,7 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     // summaries report client_canceled. Only the default value is upgraded:
     // write_failed (issue #79: cancel is a downstream consequence of a dead
     // pipe) and watchdog_tripped (child-ctx cancel only) keep their labels.
-    if ctx.Err() != nil && endReason == "ch_closed_no_stop" {
+    if ctx.Err() != nil && endReason == "upstream_error" {
         endReason = "client_canceled"
     }
     // Client cancelled mid-stream (context canceled): the upstream goroutine
