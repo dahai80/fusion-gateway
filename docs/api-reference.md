@@ -8,7 +8,7 @@ title: { zh: "fusion-gateway API 参考", en: "fusion-gateway API reference" }
 audience: engineer
 status: draft
 version: 0.9.20
-updated: 2026-11-07
+updated: 2026-12-16
 owner: "@dahai"
 source_of_truth:
   - README.md
@@ -38,6 +38,7 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 | 端点 | 鉴权 | 说明 |
 |---|---|---|
 | `GET /v1/models` | key | fan-out 本地供应商（单源 3s 超时） |
+| `GET /v1/models/{model}/capabilities` | key | Read-only per-model structured-output metadata; model/backend access policy applies (#859) |
 | `POST /v1/models/{id}/load` / `unload` | key | 经 model-hub serve 装卸 |
 | `POST /v1/admin/models/{name}/load` | admin | 直连 MLX 加载 |
 | `GET /v1/hardware` / `GET /stats` / `GET /v1/cost` | key | 硬件/MLX 统计/成本 |
@@ -69,6 +70,9 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 
 ## 约定
 
+- Role requests return `X-Gateway-Model` containing the final qualified model; unknown roles return HTTP 400 `unknown_role`, exhausted candidates return HTTP 503 `role_candidates_exhausted` (#858).
+- Native JSON Schema requests are forwarded unchanged. JSON-object-only and prompt-only models receive schema instructions and gateway Draft 2020-12 validation. After invalid output, at most two provider attempts are allowed across retry, optional helper repair, and role failover. Final failure is HTTP 422 `{error:"schema_validation_failed", raw:"..."}` (#859).
+- Structured streaming returns HTTP 400 `structured_stream_unsupported` before upstream dispatch; no success bytes are emitted. Structured requests bypass caches and generic cloud fallback.
 - 路由协商头 `X-Fusion-Route` 为网关内部决策头，客户端不得发送（见 README #29）。
 - 云端重试 max_retries 2；本地生成失败快速返回，不重试。
 - 溢出上云触发日成本上限时返回显式 503，detail 指明 ceiling。

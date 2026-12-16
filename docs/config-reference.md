@@ -8,7 +8,7 @@ title: { zh: "fusion-gateway 配置参考", en: "fusion-gateway configuration re
 audience: engineer
 status: draft
 version: 0.9.20
-updated: 2026-11-07
+updated: 2026-12-16
 owner: "@dahai"
 source_of_truth:
   - config.example.yaml
@@ -49,6 +49,14 @@ For an empty request model only, `routing.default_model` is resolved against `mo
 ## No-local-provider cloud-breaker behavior (#857)
 
 When a cloud circuit breaker is open, the router may fall back to the local `fusion-mlx` provider **only if that provider is actually wired and ready**. Nodes without a `fusion-mlx` backend (pure cloud-only Linux nodes) never fall back to a nonexistent local provider: the cloud decision is preserved and the request fails visibly with the upstream cloud error. `pool.GetFusionMLX()` returning nil marks the local provider as unavailable; `router.SetLocalProviderAvailable(false)` is wired at startup and on every hot reload.
+
+## Role aliases and model capabilities (#858/#859)
+
+`roles` and `model_capabilities` are raw-YAML namespaces loaded and validated at startup and on hot reload. Role candidates use qualified model IDs; `mlx-community/...` role/helper candidates bind deterministically to the lexicographically first configured `fusion-mlx` backend. `roles.<role>.overrides` is keyed by authenticated tenant ID, never client-supplied identity headers. Constraints include `requires_json_schema`, `supports_image_input`, `max_tokens`, `context_window`, and `web_grounding`.
+
+`model_capabilities` declares per-model `supports_json_schema`, `supports_json_object`, `supports_grammar`, `structured_output_backend` (`openai`, `xgrammar`, `outlines`, `gbnf`, or `prompt_only`), `repair_model`, and role-constraint metadata. Advertise grammar backends only after backend verification. An optional source-model `repair_model` selects the centralized helper used after invalid prompt-only output; it must resolve to another configured model without cycles. Role selection and helper repair preserve API-key allowlists, backend access, shell tenant policy, privacy, PII, and token-budget enforcement. Invalid or unknown roles/backends fail validation visibly.
+
+Structured output uses at most two provider attempts across retry, helper repair, and role failover. Structured streaming is rejected before dispatch. See README “Role aliases and structured output” for example configuration and response contracts.
 
 ## 环境变量覆盖
 

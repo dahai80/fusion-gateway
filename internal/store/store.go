@@ -35,6 +35,10 @@ type RequestLog struct {
     ChannelName  string `json:"channel_name"`
     ChannelType  string `json:"channel_type"`
     RouteReason  string `json:"route_reason"`
+    Role         string `json:"role,omitempty"`
+    RolePrimary  string `json:"role_primary,omitempty"`
+    FinalModel   string `json:"final_model,omitempty"`
+    FallbackUsed bool   `json:"fallback_used,omitempty"`
 
     // RouteReceipt (RFC-012 2b, gateway#800): marshaled routing receipt —
     // decision + rejected-candidate reasons + decision latency + pricing

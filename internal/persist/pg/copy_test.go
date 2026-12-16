@@ -3,7 +3,9 @@ package pg
 import (
     "bytes"
     "encoding/json"
+    "strings"
     "testing"
+    "time"
     "unicode/utf8"
 
     "github.com/google/uuid"
@@ -188,6 +190,43 @@ func TestSplitBodyNULReplaced(t *testing.T) {
     }
     if bytes.IndexByte(cleaned, 0x00) >= 0 {
         t.Fatalf("repaired JSON must have no NUL bytes, got %q", cleaned)
+    }
+}
+
+func TestRoleAuditColumnsAndRowMapping(t *testing.T) {
+    columns := requestLogCopyColumns()
+    indices := make(map[string]int, len(columns))
+    for i, column := range columns {
+        indices[column] = i
+    }
+    for _, column := range []string{"role", "role_primary", "final_model", "fallback_used"} {
+        if _, ok := indices[column]; !ok {
+            t.Fatalf("request-log COPY must include %s", column)
+        }
+        if !strings.Contains(schemaSQL, "ADD COLUMN IF NOT EXISTS "+column) {
+            t.Fatalf("existing installations must migrate %s", column)
+        }
+    }
+    entry := &persist.Entry{Log: store.RequestLog{
+        Role: "editor_json", RolePrimary: "mlx/patch",
+        FinalModel: "cloud/patch", FallbackUsed: true,
+    }}
+    row := requestLogCopyRow(entry, time.Unix(1, 0), resolveRowID(entry))
+    if row[indices["role"]] != "editor_json" ||
+        row[indices["role_primary"]] != "mlx/patch" ||
+        row[indices["final_model"]] != "cloud/patch" ||
+        row[indices["fallback_used"]] != true {
+        t.Fatalf("role audit row mapping lost evidence: %#v", row)
+    }
+}
+
+func TestRequestLogCopyRowReusesResolvedJoinID(t *testing.T) {
+    entry := &persist.Entry{Log: store.RequestLog{ID: "log-42", RequestID: "request-42"}}
+    id := resolveRowID(entry)
+    first := requestLogCopyRow(entry, time.Unix(1, 0), id)
+    second := requestLogCopyRow(entry, time.Unix(1, 0), id)
+    if first[0].(uuid.UUID) != id || second[0].(uuid.UUID) != id {
+        t.Fatalf("request log row must reuse payload/chunk join ID %v, got %v and %v", id, first[0], second[0])
     }
 }
 

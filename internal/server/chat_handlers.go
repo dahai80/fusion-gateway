@@ -107,8 +107,27 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // strip "backend/model" qualified prefixes BEFORE allowlist/routing so
     // the engine and the upstream both see the bare id. The original form
     // is stamped into the request log (ModelMapped).
-    modelIdent := s.resolveModelIdentity(req.Model)
-    if modelIdent.Bare != req.Model {
+    roleDefinition := config.RoleConfig{}
+    roleAlias := req.Model
+    isRole := strings.HasPrefix(roleAlias, "role:")
+    var roleErr error
+    modelIdent, roleErr := s.resolveRole(ctx, req.Model)
+    if roleErr != nil {
+        writeRoleResolutionError(w, roleErr)
+        return
+    }
+    if isRole {
+        if snap := s.snapshot(); snap != nil {
+            roleDefinition = snap.Config.Roles[req.Model]
+        }
+        if entry := middleware.GetRequestLog(ctx); entry != nil {
+            entry.Role = req.Model
+            entry.RolePrimary = roleDefinition.Primary
+            entry.FinalModel = modelIdent.Qualified()
+            entry.FallbackUsed = modelIdent.Qualified() != roleDefinition.Primary
+        }
+    }
+    if modelIdent.Bare != req.Model || isRole {
         req.Model = modelIdent.Bare
         stampModelIdentity(r, modelIdent)
     }
@@ -301,7 +320,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
     observability.RecordRouteDecision(string(decision.Backend), decision.Reason)
 
-    if !s.checkBackendAccess(w, r, string(decision.Backend)) {
+    backendForAccess := string(decision.Backend)
+    if isRole {
+        backendForAccess = modelIdent.Backend
+    }
+    if !s.checkBackendAccess(w, r, backendForAccess) {
         return
     }
 
@@ -385,6 +408,32 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         if provider == nil {
             return
         }
+    }
+
+    var structuredSchema []byte
+    if isJSONSchemaRequest(req.ResponseFormat) {
+        ctx = withExactCacheBypass(ctx)
+        w.Header().Set("X-Cache", "BYPASS")
+        structuredFormat, schemaText, structuredErr := normalizeStructuredRequest(req.ResponseFormat, capabilityForModel(s.snapshot().Config, modelIdent), req.Messages)
+        if structuredErr != nil {
+            slog.Warn("structured request rejected", "model", modelIdent.Qualified(), "error", structuredErr)
+            writeTypedGatewayError(w, http.StatusBadRequest, "invalid_structured_schema", structuredErr.Error())
+            return
+        }
+        req.ResponseFormat = structuredFormat
+        req.Messages = appendStructuredInstruction(req.Messages, []byte(schemaText), false)
+        structuredSchema = []byte(schemaText)
+        ctx = withStructuredRepairResolver(ctx, s.structuredRepairResolver, modelIdent.Qualified())
+        if req.Stream {
+            slog.Warn("structured streaming rejected before provider dispatch", "model", modelIdent.Qualified())
+            writeTypedGatewayError(w, http.StatusBadRequest, "structured_stream_unsupported", "json_schema streaming requires a validated buffered response; retry with stream=false")
+            return
+        }
+    }
+
+    if isRole {
+        w.Header().Set("X-Gateway-Model", modelIdent.Qualified())
+        provider = newRoleProvider(s, roleAlias, modelIdent, provider, decision, w)
     }
 
     if spaceID := adapter.SpaceIDFromContext(ctx); spaceID != "" {
@@ -516,7 +565,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         if requestsExactCacheBypass(r) {
             ctx = withExactCacheBypass(ctx)
         }
-        s.handleNonStreamChat(ctx, w, provider, &req, decision, budget, start, tenant)
+        if len(structuredSchema) > 0 {
+            s.handleNonStreamChat(ctx, w, provider, &req, decision, budget, start, tenant, structuredSchema)
+        } else {
+            s.handleNonStreamChat(ctx, w, provider, &req, decision, budget, start, tenant)
+        }
     }
     if tapCap != nil {
         s.emitRolloutTapRecord(&req, tapCap, start, adoptRolloutHeaderID(r.Header))
@@ -1198,6 +1251,7 @@ streamDone:
     // blind to exactly the streams users abandon.
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         stampTimingMetrics(logEntry, timing, outputTokens, float64(time.Since(start))/float64(time.Millisecond))
+        s.recordRoleLatency(config.ResolvedModel{Backend: provider.Name(), Bare: req.Model}, logEntry.TTFT)
     }
     observability.RecordLatencyMetrics(string(decision.Backend), req.Model,
         timing.ttftMS()/1000, timing.tpotMS()/1000)
@@ -1281,7 +1335,7 @@ streamDone:
     s.recordWarmPrefix(ctx, req.Model, cachedTokens)
 }
 
-func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter, provider adapter.Provider, req *adapter.ChatRequest, decision *router.RouteDecision, budget tokenizer.TokenBudget, start time.Time, tenantName string) {
+func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter, provider adapter.Provider, req *adapter.ChatRequest, decision *router.RouteDecision, budget tokenizer.TokenBudget, start time.Time, tenantName string, structuredSchema ...[]byte) {
     // #734: X-Cache: bypass (bench hygiene, fusion-bench #47) — neither the
     // exact-key cache nor the semantic cache may read or store for this
     // request. Leaving cacheKey empty disables every store site below; the
@@ -1292,7 +1346,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     }
     // Cache lookup
     var cacheKey string
-    if s.cache != nil && !bypass && s.cacheModelCacheable(req.Model) {
+    if s.cache != nil && !bypass && len(structuredSchema) == 0 && s.cacheModelCacheable(req.Model) {
         cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
             "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop)
         if cached, ok := s.cache.Get(cacheKey); ok {
@@ -1339,6 +1393,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // default-path dedup behavior is unchanged.
     semanticSkip := semanticCacheOptedOut(ctx) ||
         (req.Temperature != nil && *req.Temperature > 0) ||
+        len(structuredSchema) > 0 ||
         !s.cacheModelCacheable(req.Model) // #829: per-model cache allowlist
     semanticKey := semanticCacheKey{}
     if !semanticSkip {
@@ -1376,8 +1431,14 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // A4 cloud fallback below, and genuine upstream faults surface to the
     // client immediately. Cloud keeps the retry wrapper (headers arrive
     // before the first token; a cloud header timeout IS a transient fault).
-    if decision.Backend != router.LocalBackend {
+    if decision.Backend != router.LocalBackend && len(structuredSchema) == 0 {
         chatFn = middleware.RetryChat(s.cfg.Config.Routing.Retry, chatFn)
+    }
+    if len(structuredSchema) > 0 {
+        ctx = withStructuredAttemptBudget(ctx)
+        chatFn = func(ctx context.Context, request *adapter.ChatRequest) (*adapter.ChatResponse, error) {
+            return executeStructuredChat(ctx, request, provider.Chat, structuredSchema[0])
+        }
     }
 
     // R2: coalesce the upstream fetch per cache key so N concurrent same-key
@@ -1503,7 +1564,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // surfaces, no cloud call); cost_ceiling caps the daily overflow spend
         // with an explicit error instead of a silent fallback to the broken
         // local backend; every overflow lands in fg_gateway_events.
-        if decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend {
+        if (decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend) && len(structuredSchema) == 0 {
             ov := s.overflowConfig(ctx)
             now := time.Now()
             if !ov.Enabled {
@@ -1605,6 +1666,22 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // #log-model: stamp route info on the failure path too — a 502 log
         // must still show which model/backend was attempted (was blank "-").
         s.stampRouteInfo(ctx, req, decision, provider.Name())
+        var structuredErr *StructuredOutputError
+        if errors.As(err, &structuredErr) {
+            w.Header().Set("Content-Type", "application/json")
+            w.WriteHeader(http.StatusUnprocessableEntity)
+            _ = json.NewEncoder(w).Encode(map[string]any{
+                "error": "schema_validation_failed",
+                "type": "structured_output_invalid",
+                "code": "schema_validation_failed",
+                "raw": structuredErr.Raw,
+            })
+            return
+        }
+        if errors.Is(err, errRoleCandidatesExhausted) {
+            writeRoleResolutionError(w, err)
+            return
+        }
         writeChatFailedError(ctx, w, "Chat failed", failErr)
         return
     }
@@ -1617,6 +1694,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         observability.RecordTokens("output", string(decision.Backend), resp.Usage.CompletionTokens)
     }
     s.recordOutcome(decision.Backend, decision.NodeID, true)
+    s.recordRoleLatency(config.ResolvedModel{Backend: provider.Name(), Bare: req.Model}, float64(duration)/float64(time.Millisecond))
 
     // Update request log with model/channel/token details
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {

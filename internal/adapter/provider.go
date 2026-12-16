@@ -276,7 +276,8 @@ type ChatRequest struct {
     Adapters      interface{}    `json:"adapters,omitempty"`
     // ResponseFormat passes OpenAI constrained-decoding params (json_schema /
     // json_object) through to fusion-mlx (xgrammar/llguidance backend). The
-    // gateway does not interpret it; fusion-mlx enforces the structure.
+    // The gateway validates json_schema responses and downgrades native
+    // constraints when the selected model has no verified native capability.
     ResponseFormat interface{}   `json:"response_format,omitempty"`
     // Grammar passes a GBNF grammar string or alias (e.g. "bnup-socratic")
     // to fusion-mlx for constrained generation. The gateway does not compile
