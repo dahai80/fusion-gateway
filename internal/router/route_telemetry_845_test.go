@@ -3,6 +3,7 @@ package router
 import (
     "context"
     "encoding/binary"
+    "fmt"
     "net/http"
     "net/http/httptest"
     "os"
@@ -17,6 +18,10 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
     "golang.org/x/sys/unix"
 )
+
+func route845MissingSocketPath() string {
+    return fmt.Sprintf("/tmp/fg845-%d.sock", os.Getpid())
+}
 
 func route845MonotonicNS(t *testing.T) uint64 {
     t.Helper()
@@ -93,7 +98,7 @@ func Test845DecisionDoesNotBlockOnHTTPFallback(t *testing.T) {
     cfg.MLXMetrics.Enabled = true
     cfg.MLXMetrics.URL = metrics.URL + "/metrics"
     collector := hardware.NewCollector(cfg)
-    if err := collector.ConfigureRouteTelemetry(config.RouteTelemetryConfig{SHMEnabled: true, StaleMS: 250}, filepath.Join(t.TempDir(), "absent.bin"), filepath.Join(t.TempDir(), "missing.sock")); err != nil {
+    if err := collector.ConfigureRouteTelemetry(config.RouteTelemetryConfig{SHMEnabled: true, StaleMS: 250}, filepath.Join(t.TempDir(), "absent.bin"), route845MissingSocketPath()); err != nil {
         t.Fatal(err)
     }
     defer collector.Stop()
@@ -150,7 +155,7 @@ func write845RouterSnapshot(t *testing.T) string {
     binary.LittleEndian.PutUint32(buf[4:8], 1)
     binary.LittleEndian.PutUint64(buf[8:16], 2)
     binary.LittleEndian.PutUint32(buf[24:28], 2)
-    binary.LittleEndian.PutUint32(buf[68:72], 32)
+    binary.LittleEndian.PutUint32(buf[64:68], 32)
     path := filepath.Join(t.TempDir(), "route.bin")
     file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
     if err != nil {
@@ -182,7 +187,7 @@ func new845RouterTelemetryCollector(t *testing.T, path string) *hardware.Collect
     cfg.MLXMetrics.Enabled = true
     cfg.MLXMetrics.URL = metrics.URL + "/metrics"
     collector := hardware.NewCollector(cfg)
-    if err := collector.ConfigureRouteTelemetry(config.RouteTelemetryConfig{SHMEnabled: true, StaleMS: 250}, path, filepath.Join(t.TempDir(), "missing.sock")); err != nil {
+    if err := collector.ConfigureRouteTelemetry(config.RouteTelemetryConfig{SHMEnabled: true, StaleMS: 250}, path, route845MissingSocketPath()); err != nil {
         t.Fatal(err)
     }
     t.Cleanup(collector.Stop)

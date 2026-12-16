@@ -16,7 +16,10 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/logthrottle"
 )
 
-const defaultRouteTelemetryStaleMS = 250
+const (
+    defaultRouteTelemetryStaleMS = 250
+    routeTelemetryMaxUDSPathBytes = 104
+)
 
 var routeTelemetryWarn = logthrottle.New(time.Minute)
 
@@ -40,8 +43,19 @@ func RouteTelemetryPaths(metricsURL string) (string, string, error) {
     if err != nil || number < 1 || number > 65535 {
         return "", "", fmt.Errorf("invalid mlx metrics port %q", port)
     }
-    return filepath.Join("/tmp", "fusion-mlx-route-snapshot-"+port+".bin"),
-        filepath.Join("/tmp", "fusion-mlx-route-events-"+port+".sock"), nil
+    snapshotPath := filepath.Join("/tmp", "fusion-mlx-route-snapshot-"+port+".bin")
+    socketPath := filepath.Join("/tmp", "fusion-mlx-route-events-"+port+".sock")
+    if err := validateRouteTelemetryUDSPath(socketPath); err != nil {
+        return "", "", err
+    }
+    return snapshotPath, socketPath, nil
+}
+
+func validateRouteTelemetryUDSPath(path string) error {
+    if len(path) >= routeTelemetryMaxUDSPathBytes {
+        return fmt.Errorf("route telemetry UDS path is %d bytes; must be shorter than %d bytes including its NUL terminator", len(path), routeTelemetryMaxUDSPathBytes)
+    }
+    return nil
 }
 
 func (c *Collector) ConfigureRouteTelemetry(cfg config.RouteTelemetryConfig, snapshotPath, socketPath string) error {
@@ -72,6 +86,9 @@ func (c *Collector) ConfigureRouteTelemetry(cfg config.RouteTelemetryConfig, sna
             return err
         }
         socketPath = derivedSocketPath
+    }
+    if err := validateRouteTelemetryUDSPath(socketPath); err != nil {
+        return err
     }
     c.telemetry = cfg
     c.telemetryStale = time.Duration(cfg.StaleMS) * time.Millisecond

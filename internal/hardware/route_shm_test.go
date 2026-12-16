@@ -1,6 +1,7 @@
 package hardware
 
 import (
+    _ "embed"
     "encoding/binary"
     "errors"
     "math"
@@ -15,25 +16,22 @@ import (
     "golang.org/x/sys/unix"
 )
 
-const routeFixtureMonotonicNS = uint64(123456789)
+const (
+    routeFixtureMonotonicNS     = uint64(123456789)
+    routeFixtureWaitingQueueLen = uint64(1<<32 + 9)
+)
+
+// Generated from fusion_mlx/routes_internal/route_snapshot.py using its actual
+// _STRUCT.pack and _SNAPSHOT_SIZE; do not replace with manual offsets. The
+// fixture retains waiting_queue_len = 2**32 + 9 to cover the uint64 ABI.
+//
+//go:embed testdata/route_snapshot_v1.bin
+var routeProducerFixture []byte
 
 func routeFixtureBytes(seq uint64, monotonicNS uint64) []byte {
-    buf := make([]byte, 128)
-    binary.LittleEndian.PutUint32(buf[0:4], 0x464D5253)
-    binary.LittleEndian.PutUint32(buf[4:8], 1)
+    buf := append([]byte(nil), routeProducerFixture...)
     binary.LittleEndian.PutUint64(buf[8:16], seq)
     binary.LittleEndian.PutUint64(buf[16:24], monotonicNS)
-    binary.LittleEndian.PutUint32(buf[24:28], 2)
-    binary.LittleEndian.PutUint64(buf[32:40], 1<<40)
-    binary.LittleEndian.PutUint64(buf[40:48], 0x3FE8000000000000)
-    binary.LittleEndian.PutUint64(buf[48:56], 96)
-    binary.LittleEndian.PutUint64(buf[56:64], 1<<30)
-    binary.LittleEndian.PutUint32(buf[64:68], 7)
-    binary.LittleEndian.PutUint32(buf[68:72], 32)
-    binary.LittleEndian.PutUint32(buf[72:76], 9)
-    binary.LittleEndian.PutUint64(buf[80:88], 8192)
-    binary.LittleEndian.PutUint64(buf[88:96], 0x3FF0000000000000)
-    binary.LittleEndian.PutUint64(buf[96:104], 0x4000000000000000)
     return buf
 }
 
@@ -57,7 +55,20 @@ func openRouteFixture(t *testing.T, buf []byte) *RouteShmReader {
 }
 
 func Test845RouteShmReadsExactBinaryLayout(t *testing.T) {
-    reader := openRouteFixture(t, routeFixtureBytes(2, routeFixtureMonotonicNS))
+    buf := routeFixtureBytes(2, routeFixtureMonotonicNS)
+    if binary.LittleEndian.Uint64(buf[28:36]) != 1<<40 ||
+        math.Float64frombits(binary.LittleEndian.Uint64(buf[36:44])) != 0.75 ||
+        binary.LittleEndian.Uint64(buf[44:52]) != 96 ||
+        binary.LittleEndian.Uint64(buf[52:60]) != 1<<30 ||
+        binary.LittleEndian.Uint32(buf[60:64]) != 7 ||
+        binary.LittleEndian.Uint32(buf[64:68]) != 32 ||
+        binary.LittleEndian.Uint64(buf[68:76]) != routeFixtureWaitingQueueLen ||
+        binary.LittleEndian.Uint64(buf[76:84]) != 8192 ||
+        math.Float64frombits(binary.LittleEndian.Uint64(buf[84:92])) != 1 ||
+        math.Float64frombits(binary.LittleEndian.Uint64(buf[92:100])) != 2 {
+        t.Fatal("fixture no longer matches the producer =IIQQIQdQQIIQQdd layout")
+    }
+    reader := openRouteFixture(t, buf)
     snap, err := reader.ReadSnapshot()
     if err != nil {
         t.Fatalf("read snapshot: %v", err)
@@ -66,7 +77,7 @@ func Test845RouteShmReadsExactBinaryLayout(t *testing.T) {
         snap.PressureLevel != 2 || snap.HeadroomBytes != 1<<40 ||
         snap.PrefixCacheHitRatio != 0.75 || snap.KVHotBlocksFree != 96 ||
         snap.KVColdTierBytes != 1<<30 || snap.RunningBatch != 7 ||
-        snap.MaxBatch != 32 || snap.WaitingQueueLen != 9 ||
+        snap.MaxBatch != 32 || snap.WaitingQueueLen != routeFixtureWaitingQueueLen ||
         snap.QueuedPromptTokens != 8192 || snap.HOLWaitP50MS != 1 || snap.HOLWaitP95MS != 2 {
         t.Fatalf("snapshot fields do not match frozen layout: %+v", snap)
     }
@@ -136,8 +147,8 @@ func Test845RouteShmRejectsShortAndClosedMapping(t *testing.T) {
 
 func Test845RouteShmAcceptsPublisherWithoutEnginePool(t *testing.T) {
     buf := routeFixtureBytes(2, monotonicRouteClockNS())
+    binary.LittleEndian.PutUint32(buf[60:64], 0)
     binary.LittleEndian.PutUint32(buf[64:68], 0)
-    binary.LittleEndian.PutUint32(buf[68:72], 0)
     reader := openRouteFixture(t, buf)
     snapshot, err := reader.ReadSnapshot()
     if err != nil {
@@ -160,28 +171,28 @@ func Test845RouteShmRejectsInvalidFieldValues(t *testing.T) {
             binary.LittleEndian.PutUint32(buf[24:28], 3)
         },
         "nan_prefix_ratio": func(buf []byte) {
-            binary.LittleEndian.PutUint64(buf[40:48], math.Float64bits(math.NaN()))
+            binary.LittleEndian.PutUint64(buf[36:44], math.Float64bits(math.NaN()))
         },
         "infinite_prefix_ratio": func(buf []byte) {
-            binary.LittleEndian.PutUint64(buf[40:48], math.Float64bits(math.Inf(1)))
+            binary.LittleEndian.PutUint64(buf[36:44], math.Float64bits(math.Inf(1)))
         },
         "prefix_ratio_above_one": func(buf []byte) {
-            binary.LittleEndian.PutUint64(buf[40:48], math.Float64bits(1.01))
+            binary.LittleEndian.PutUint64(buf[36:44], math.Float64bits(1.01))
         },
         "running_exceeds_max": func(buf []byte) {
-            binary.LittleEndian.PutUint32(buf[68:72], 3)
+            binary.LittleEndian.PutUint32(buf[64:68], 3)
         },
         "nan_hol_p50": func(buf []byte) {
-            binary.LittleEndian.PutUint64(buf[88:96], math.Float64bits(math.NaN()))
+            binary.LittleEndian.PutUint64(buf[84:92], math.Float64bits(math.NaN()))
         },
         "negative_hol_p95": func(buf []byte) {
-            binary.LittleEndian.PutUint64(buf[96:104], math.Float64bits(-1))
+            binary.LittleEndian.PutUint64(buf[92:100], math.Float64bits(-1))
         },
         "infinite_hol_p95": func(buf []byte) {
-            binary.LittleEndian.PutUint64(buf[96:104], math.Float64bits(math.Inf(1)))
+            binary.LittleEndian.PutUint64(buf[92:100], math.Float64bits(math.Inf(1)))
         },
         "reversed_hol_quantiles": func(buf []byte) {
-            binary.LittleEndian.PutUint64(buf[96:104], math.Float64bits(0.5))
+            binary.LittleEndian.PutUint64(buf[92:100], math.Float64bits(0.5))
         },
     }
     for name, mutate := range tests {
@@ -281,8 +292,8 @@ func Test845RouteSnapshotMapsAllPublishedFields(t *testing.T) {
     if m.MLXMemoryPressureLevel != 2 || m.MLXHeadroomBytes != 1<<40 ||
         m.MLXPrefixHitRate != 0.75 || m.MLXKVHotBlocksFree != 96 ||
         m.MLXKVColdTierBytes != 1<<30 || m.MLXRunningBatch != 7 ||
-        m.MLXMaxBatch != 32 || m.MLXRequestsWaiting != 9 ||
-        m.MLXInferenceQueueDepth != 9 || m.MLXQueuedPromptTokens != 8192 ||
+        m.MLXMaxBatch != 32 || m.MLXRequestsWaiting != int(routeFixtureWaitingQueueLen) ||
+        m.MLXInferenceQueueDepth != int(routeFixtureWaitingQueueLen) || m.MLXQueuedPromptTokens != 8192 ||
         m.MLXHeadOfLineWaitMS != 2 || m.MLXHeadOfLineWaitP50MS != 1 ||
         m.MLXHeadOfLineWaitP95MS != 2 {
         t.Fatalf("published fields not mapped: %+v", m)

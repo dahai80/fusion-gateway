@@ -302,4 +302,46 @@ func Test845RouteTelemetryDerivesLocalPublisherPaths(t *testing.T) {
     if snapshotPath != "/tmp/fusion-mlx-route-snapshot-11434.bin" || socketPath != "/tmp/fusion-mlx-route-events-11434.sock" {
         t.Fatalf("unexpected publisher paths: %q %q", snapshotPath, socketPath)
     }
+    if len(socketPath) >= 104 {
+        t.Fatalf("derived UDS path must include space for its NUL terminator: %d", len(socketPath))
+    }
+}
+
+func Test845RouteTelemetryRejectsUnusableDerivedUDSPath(t *testing.T) {
+    snapshotPath, socketPath, err := RouteTelemetryPaths("http://[::1]:65535/metrics")
+    if err != nil {
+        t.Fatal(err)
+    }
+    if snapshotPath != "/tmp/fusion-mlx-route-snapshot-65535.bin" ||
+        socketPath != "/tmp/fusion-mlx-route-events-65535.sock" {
+        t.Fatalf("unexpected publisher paths: %q %q", snapshotPath, socketPath)
+    }
+    if len(socketPath) >= 104 {
+        t.Fatalf("derived UDS path exceeds the portable macOS limit: %d", len(socketPath))
+    }
+}
+
+func Test845ConfigureRouteTelemetryRejectsLongExplicitUDSPath(t *testing.T) {
+    collector := NewCollector(&config.HardwareConfig{})
+    snapshotPath := filepath.Join(t.TempDir(), "route.bin")
+    socketPath := "/tmp/" + strings.Repeat("s", 98)
+    if len(socketPath) != 103 {
+        t.Fatalf("unexpected boundary fixture length: %d", len(socketPath))
+    }
+    if err := collector.ConfigureRouteTelemetry(config.RouteTelemetryConfig{SHMEnabled: true, StaleMS: 250}, snapshotPath, socketPath); err != nil {
+        t.Fatalf("103-byte UDS path must retain space for its NUL terminator: %v", err)
+    }
+    collector = NewCollector(&config.HardwareConfig{})
+    socketPath = "/tmp/" + strings.Repeat("s", 99)
+    err := collector.ConfigureRouteTelemetry(config.RouteTelemetryConfig{SHMEnabled: true, StaleMS: 250}, snapshotPath, socketPath)
+    if err == nil || !strings.Contains(err.Error(), "104") {
+        t.Fatalf("oversized UDS path must be rejected before listener startup: %v", err)
+    }
+    collector.telemetryMu.Lock()
+    started := collector.telemetryStarted
+    configuredPath := collector.routeSocketPath
+    collector.telemetryMu.Unlock()
+    if started || configuredPath != "" {
+        t.Fatalf("invalid socket path must not leave partial configuration: started=%v path=%q", started, configuredPath)
+    }
 }

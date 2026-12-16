@@ -61,7 +61,7 @@ type RouteSnapshot struct {
     KVColdTierBytes     uint64
     RunningBatch        uint32
     MaxBatch            uint32
-    WaitingQueueLen     uint32
+    WaitingQueueLen     uint64
     QueuedPromptTokens  uint64
     HOLWaitP50MS        float64
     HOLWaitP95MS        float64
@@ -124,16 +124,16 @@ func decodeRouteSnapshot(buf []byte) *RouteSnapshot {
         Seq:                 binary.LittleEndian.Uint64(buf[8:16]),
         MonotonicNS:         binary.LittleEndian.Uint64(buf[16:24]),
         PressureLevel:       binary.LittleEndian.Uint32(buf[24:28]),
-        HeadroomBytes:       binary.LittleEndian.Uint64(buf[32:40]),
-        PrefixCacheHitRatio: math.Float64frombits(binary.LittleEndian.Uint64(buf[40:48])),
-        KVHotBlocksFree:     binary.LittleEndian.Uint64(buf[48:56]),
-        KVColdTierBytes:     binary.LittleEndian.Uint64(buf[56:64]),
-        RunningBatch:        binary.LittleEndian.Uint32(buf[64:68]),
-        MaxBatch:            binary.LittleEndian.Uint32(buf[68:72]),
-        WaitingQueueLen:     binary.LittleEndian.Uint32(buf[72:76]),
-        QueuedPromptTokens:  binary.LittleEndian.Uint64(buf[80:88]),
-        HOLWaitP50MS:        math.Float64frombits(binary.LittleEndian.Uint64(buf[88:96])),
-        HOLWaitP95MS:        math.Float64frombits(binary.LittleEndian.Uint64(buf[96:104])),
+        HeadroomBytes:       binary.LittleEndian.Uint64(buf[28:36]),
+        PrefixCacheHitRatio: math.Float64frombits(binary.LittleEndian.Uint64(buf[36:44])),
+        KVHotBlocksFree:     binary.LittleEndian.Uint64(buf[44:52]),
+        KVColdTierBytes:     binary.LittleEndian.Uint64(buf[52:60]),
+        RunningBatch:        binary.LittleEndian.Uint32(buf[60:64]),
+        MaxBatch:            binary.LittleEndian.Uint32(buf[64:68]),
+        WaitingQueueLen:     binary.LittleEndian.Uint64(buf[68:76]),
+        QueuedPromptTokens:  binary.LittleEndian.Uint64(buf[76:84]),
+        HOLWaitP50MS:        math.Float64frombits(binary.LittleEndian.Uint64(buf[84:92])),
+        HOLWaitP95MS:        math.Float64frombits(binary.LittleEndian.Uint64(buf[92:100])),
     }
 }
 
