@@ -408,10 +408,8 @@ func TestSSEBridge_PreStreamJSONErrorContentTypeOverHTTP(t *testing.T) {
 
 func TestAnthropicMessages_BridgeClientCancelSuppressesTerminal(t *testing.T) {
     ctx, cancel := context.WithCancel(context.Background())
-    inner := httptest.NewRecorder()
-    partial := make(chan struct{})
-    var partialOnce sync.Once
-    provider := &cancelingBridgeProvider{partial: partial, partialOnce: &partialOnce}
+    inner := &partialSignalWriter{ResponseRecorder: httptest.NewRecorder(), partial: make(chan struct{})}
+    provider := &cancelingBridgeProvider{}
     s := newTestServer()
     s.pool.Register("test-cloud", provider, config.BackendConfig{
         Type:    "openai-compatible",
@@ -426,7 +424,7 @@ func TestAnthropicMessages_BridgeClientCancelSuppressesTerminal(t *testing.T) {
         s.handleAnthropicMessages(inner, req)
     }()
     select {
-    case <-partial:
+    case <-inner.partial:
     case <-time.After(2 * time.Second):
         t.Fatal("bridge stream did not emit partial content")
     }
@@ -436,7 +434,9 @@ func TestAnthropicMessages_BridgeClientCancelSuppressesTerminal(t *testing.T) {
     case <-time.After(2 * time.Second):
         t.Fatal("bridge stream did not stop after client cancellation")
     }
+    inner.mu.Lock()
     raw := inner.Body.String()
+    inner.mu.Unlock()
     if !strings.Contains(raw, "partial") {
         t.Fatalf("test did not exercise mid-stream cancellation: %s", raw)
     }
@@ -445,10 +445,26 @@ func TestAnthropicMessages_BridgeClientCancelSuppressesTerminal(t *testing.T) {
     }
 }
 
-type cancelingBridgeProvider struct {
+type partialSignalWriter struct {
+    *httptest.ResponseRecorder
     partial     chan struct{}
-    partialOnce *sync.Once
+    mu          sync.Mutex
+    partialOnce sync.Once
 }
+
+func (w *partialSignalWriter) Write(p []byte) (int, error) {
+    w.mu.Lock()
+    defer w.mu.Unlock()
+    n, err := w.ResponseRecorder.Write(p)
+    if strings.Contains(w.ResponseRecorder.Body.String(), "partial") {
+        w.partialOnce.Do(func() { close(w.partial) })
+    }
+    return n, err
+}
+
+func (w *partialSignalWriter) Flush() {}
+
+type cancelingBridgeProvider struct{}
 
 func (cancelingBridgeProvider) Name() string { return "canceling-bridge" }
 func (cancelingBridgeProvider) Chat(ctx context.Context, req *adapter.ChatRequest) (*adapter.ChatResponse, error) {
@@ -458,7 +474,6 @@ func (p *cancelingBridgeProvider) StreamChat(ctx context.Context, req *adapter.C
     ch := make(chan adapter.StreamChunk, 1)
     ch <- adapter.StreamChunk{ID: "c", Model: req.Model, Choices: []adapter.ChoiceDelta{{Delta: map[string]any{"content": "partial"}}}}
     go func() {
-        p.partialOnce.Do(func() { close(p.partial) })
         <-ctx.Done()
         close(ch)
     }()
