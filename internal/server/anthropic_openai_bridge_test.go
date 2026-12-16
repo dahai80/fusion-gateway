@@ -1,10 +1,18 @@
 package server
 
 import (
+    "context"
     "encoding/json"
+    "io"
+    "net/http"
     "net/http/httptest"
     "strings"
+    "sync"
     "testing"
+    "time"
+
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
+    "github.com/fusion-gateway/fusion-gateway/internal/config"
 )
 
 // TestOpenAICompletionToMessage_Text covers the #234 non-stream fix: a
@@ -50,6 +58,26 @@ func TestOpenAICompletionToMessage_Text(t *testing.T) {
 
 // TestOpenAICompletionToMessage_ToolCalls: tool_calls become tool_use blocks
 // and finish_reason tool_calls maps to stop_reason tool_use.
+func TestOpenAICompletionToMessage_CachedUsageExcludesCacheReads(t *testing.T) {
+    raw := []byte(`{"id":"c","model":"m","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":12}}}`)
+    out, status := openAICompletionToAnthropicMessage(raw, http.StatusOK)
+    if status != http.StatusOK {
+        t.Fatalf("status = %d", status)
+    }
+    var msg struct {
+        Usage struct {
+            InputTokens          int `json:"input_tokens"`
+            CacheReadInputTokens int `json:"cache_read_input_tokens"`
+        } `json:"usage"`
+    }
+    if err := json.Unmarshal(out, &msg); err != nil {
+        t.Fatal(err)
+    }
+    if msg.Usage.InputTokens != 28 || msg.Usage.CacheReadInputTokens != 12 {
+        t.Fatalf("cached usage double-counted: %s", out)
+    }
+}
+
 func TestOpenAICompletionToMessage_ToolCalls(t *testing.T) {
     raw := []byte(`{"id":"chatcmpl-t","model":"m",
         "choices":[{"index":0,"message":{"role":"assistant","content":null,
@@ -358,6 +386,95 @@ func TestSSEBridge_PreStreamJSONError(t *testing.T) {
 
 // TestNonStreamBridgeWriter_CapturesAndConverts: capture writer holds the
 // body, finalize writes converted JSON to the real writer.
+func TestSSEBridge_PreStreamJSONErrorContentTypeOverHTTP(t *testing.T) {
+    ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        b := newAnthropicSSEBridge(w)
+        b.WriteHeader(http.StatusBadGateway)
+        _, _ = b.Write([]byte(`{"error":{"message":"upstream down","type":"api_error"}}`))
+        b.Finalize()
+    }))
+    defer ts.Close()
+
+    resp, err := http.Get(ts.URL)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer resp.Body.Close()
+    body, _ := io.ReadAll(resp.Body)
+    if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+        t.Fatalf("Content-Type = %q, want application/json; body = %s", got, body)
+    }
+}
+
+func TestAnthropicMessages_BridgeClientCancelSuppressesTerminal(t *testing.T) {
+    ctx, cancel := context.WithCancel(context.Background())
+    inner := httptest.NewRecorder()
+    partial := make(chan struct{})
+    var partialOnce sync.Once
+    provider := &cancelingBridgeProvider{partial: partial, partialOnce: &partialOnce}
+    s := newTestServer()
+    s.pool.Register("test-cloud", provider, config.BackendConfig{
+        Type:    "openai-compatible",
+        BaseURL: "http://localhost:0",
+        Enabled: true,
+    })
+    done := make(chan struct{})
+    go func() {
+        defer close(done)
+        body := `{"model":"claude-3","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":100}`
+        req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+        s.handleAnthropicMessages(inner, req)
+    }()
+    select {
+    case <-partial:
+    case <-time.After(2 * time.Second):
+        t.Fatal("bridge stream did not emit partial content")
+    }
+    cancel()
+    select {
+    case <-done:
+    case <-time.After(2 * time.Second):
+        t.Fatal("bridge stream did not stop after client cancellation")
+    }
+    raw := inner.Body.String()
+    if !strings.Contains(raw, "partial") {
+        t.Fatalf("test did not exercise mid-stream cancellation: %s", raw)
+    }
+    if strings.Contains(raw, "message_delta") || strings.Contains(raw, "message_stop") {
+        t.Fatalf("client cancellation must not synthesize a completed turn: %s", raw)
+    }
+}
+
+type cancelingBridgeProvider struct {
+    partial     chan struct{}
+    partialOnce *sync.Once
+}
+
+func (cancelingBridgeProvider) Name() string { return "canceling-bridge" }
+func (cancelingBridgeProvider) Chat(ctx context.Context, req *adapter.ChatRequest) (*adapter.ChatResponse, error) {
+    return nil, context.Canceled
+}
+func (p *cancelingBridgeProvider) StreamChat(ctx context.Context, req *adapter.ChatRequest) (<-chan adapter.StreamChunk, error) {
+    ch := make(chan adapter.StreamChunk, 1)
+    ch <- adapter.StreamChunk{ID: "c", Model: req.Model, Choices: []adapter.ChoiceDelta{{Delta: map[string]any{"content": "partial"}}}}
+    go func() {
+        p.partialOnce.Do(func() { close(p.partial) })
+        <-ctx.Done()
+        close(ch)
+    }()
+    return ch, nil
+}
+func (cancelingBridgeProvider) HealthCheck(ctx context.Context) error { return nil }
+func (cancelingBridgeProvider) Embedding(ctx context.Context, req *adapter.EmbeddingRequest) (*adapter.EmbeddingResponse, error) {
+    return nil, context.Canceled
+}
+func (cancelingBridgeProvider) Rerank(ctx context.Context, req *adapter.RerankRequest) (*adapter.RerankResponse, error) {
+    return nil, context.Canceled
+}
+func (cancelingBridgeProvider) ListModels(ctx context.Context) ([]adapter.ModelInfo, error) {
+    return nil, nil
+}
+
 func TestNonStreamBridgeWriter_CapturesAndConverts(t *testing.T) {
     real := httptest.NewRecorder()
     cap := newNonStreamBridgeWriter()

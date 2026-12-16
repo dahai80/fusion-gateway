@@ -351,7 +351,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
             // message_* events (message_start on the first upstream chunk).
             bridge := newAnthropicSSEBridge(w)
             s.handleStreamChat(streamCtx, bridge, provider, chatReq, decision, budget, start)
-            bridge.Finalize()
+            if streamCtx.Err() == nil {
+                bridge.Finalize()
+            } else {
+                slog.Info("anthropic bridge stream canceled by client, suppressing terminal", "model", antReq.Model)
+            }
             // #351 follow-up: the bridge tracks the exact upstream usage chunk
             // (include_usage) as it converts frames — stamp it over the
             // estimate so the request log carries real prompt/completion

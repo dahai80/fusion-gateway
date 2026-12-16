@@ -347,6 +347,50 @@ func TestAnthropicProvider_StreamMessages(t *testing.T) {
     }
 }
 
+func TestAnthropicProvider_Messages_PreservesUpstreamHTTPError(t *testing.T) {
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("x-request-id", "req_test_862_nonstream")
+        w.WriteHeader(http.StatusBadRequest)
+        _, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"bad request"}}`))
+    }))
+    defer srv.Close()
+
+    p := NewAnthropicProvider("anthropic", config.BackendConfig{BaseURL: srv.URL, APIKey: "test-key"})
+    _, err := p.Messages(context.Background(), &AnthropicRequest{Model: "claude-3", MaxTokens: 16})
+    httpErr, ok := err.(*MessagesHTTPError)
+    if !ok {
+        t.Fatalf("error type = %T, want *MessagesHTTPError: %v", err, err)
+    }
+    if httpErr.StatusCode != http.StatusBadRequest || httpErr.RequestID != "req_test_862_nonstream" {
+        t.Fatalf("upstream error metadata lost: %+v", httpErr)
+    }
+    if !strings.Contains(httpErr.Body, "bad request") {
+        t.Fatalf("upstream error body lost: %q", httpErr.Body)
+    }
+}
+
+func TestAnthropicProvider_StreamMessages_PreservesUpstreamHTTPError(t *testing.T) {
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("x-request-id", "req_test_862")
+        w.WriteHeader(http.StatusTooManyRequests)
+        _, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`))
+    }))
+    defer srv.Close()
+
+    p := NewAnthropicProvider("anthropic", config.BackendConfig{BaseURL: srv.URL, APIKey: "test-key"})
+    _, err := p.StreamMessages(context.Background(), &AnthropicRequest{Model: "claude-3", MaxTokens: 16})
+    httpErr, ok := err.(*MessagesHTTPError)
+    if !ok {
+        t.Fatalf("error type = %T, want *MessagesHTTPError: %v", err, err)
+    }
+    if httpErr.StatusCode != http.StatusTooManyRequests || httpErr.RequestID != "req_test_862" {
+        t.Fatalf("upstream error metadata lost: %+v", httpErr)
+    }
+    if !strings.Contains(httpErr.Body, "slow down") {
+        t.Fatalf("upstream error body lost: %q", httpErr.Body)
+    }
+}
+
 func TestAnthropicProvider_StreamMessages_Error(t *testing.T) {
     slog.Info("test AnthropicProvider_StreamMessages_Error")
     srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -508,6 +552,29 @@ func TestAnthropicToOpenAI(t *testing.T) {
     }
     if chatResp.Usage.PromptTokens != 10 {
         t.Errorf("expected 10, got %d", chatResp.Usage.PromptTokens)
+    }
+}
+
+func TestAnthropicToOpenAI_StopReasonMapping(t *testing.T) {
+    tests := []struct {
+        name       string
+        stopReason string
+        want       string
+    }{
+        {name: "max tokens is truncation", stopReason: "max_tokens", want: "length"},
+        {name: "stop sequence is normal completion", stopReason: "stop_sequence", want: "stop"},
+    }
+    for _, tt := range tests {
+        t.Run(tt.name, func(t *testing.T) {
+            resp := &AnthropicResponse{
+                ID: "msg_stop", Role: "assistant", StopReason: tt.stopReason,
+                Content: []AnthropicContentBlock{{Type: "text", Text: "done"}},
+            }
+            got := AnthropicToOpenAI(resp).Choices[0].FinishReason
+            if got != tt.want {
+                t.Fatalf("finish_reason = %q, want %q", got, tt.want)
+            }
+        })
     }
 }
 
