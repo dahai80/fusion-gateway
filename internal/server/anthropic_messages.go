@@ -256,6 +256,16 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         } else {
             defer release()
         }
+        lease, err := s.acquireFairDispatch(ctx, fairPromptTokens(ctx))
+        if err != nil {
+            slog.Warn("fair anthropic dispatch rejected request", "reason", err.Error(), "model", antReq.Model)
+            writeQueue429(w, err)
+            return
+        }
+        if lease != nil {
+            defer lease.Release()
+            ctx = withFairDispatch(ctx, lease)
+        }
     }
 
     // #102 ADR-001 sub-task 4: register in-flight task for cancel endpoint
@@ -531,6 +541,8 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         s.writeMessagesError(ctx, w, &streamReq, err)
         return
     }
+    observeFairOutput(ctx, resp.Usage.OutputTokens)
+    settleFairOutput(ctx, true)
     w.Header().Set("Content-Type", "application/json")
     // #log-tokens: the aggregate response carries final usage — stamp it so
     // non-stream /v1/messages logs show real token counts (were 0/0/0).
@@ -668,6 +680,8 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         }
     }
     stampStreamUsage := func() {
+        observeFairOutput(ctx, usageOutput)
+        settleFairOutput(ctx, sawMessageStop)
         logEntry := middleware.GetRequestLog(ctx)
         if logEntry == nil {
             return

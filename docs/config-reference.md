@@ -50,6 +50,22 @@ For an empty request model only, `routing.default_model` is resolved against `mo
 
 When a cloud circuit breaker is open, the router may fall back to the local `fusion-mlx` provider **only if that provider is actually wired and ready**. Nodes without a `fusion-mlx` backend (pure cloud-only Linux nodes) never fall back to a nonexistent local provider: the cloud decision is preserved and the request fails visibly with the upstream cloud error. `pool.GetFusionMLX()` returning nil marks the local provider as unavailable; `router.SetLocalProviderAvailable(false)` is wired at startup and on every hot reload.
 
+## Token-fair local dispatch (`routing.fair_queue`, #847)
+
+Bounded, work-conserving **weighted token-fair ordering for admitted local work**. It sits after the existing RPM/TPM/concurrency/KV admission — it orders work that already passed admission; it never replaces those limiters.
+
+- **Charge model**: actual prompt tokens charged at dispatch; incremental actual output tokens charged from cumulative engine samples (`max(0, sample - previous)`). `max_tokens` is never charged as consumed work; cumulative samples are never summed.
+- **Selection**: min normalized debt (`actual tokens / tenant weight`) with arrival tie-break. Idle return lifts counters weight-normalized; new/expired identities cannot reset debt through churn — positive debt is never TTL-expired, only inactive zero-debt state is reaped (`identity_ttl`).
+- **Work conservation**: dispatch happens whenever admissible work and safe local capacity exist; no batching windows.
+- **Bounds**: `max_queue` global FIFO, `max_per_tenant` FIFO, `max_tenants` bounded tenant state. Over-cap → HTTP 429 with `Retry-After`; waiter past `queue_timeout` → 429.
+- **Shadow mode** (default): observes a separate virtual-service ledger and logs/meters where the fair pick would reorder FCFS (`fusion_gateway_fair_shadow_divergence_total`); admission behavior unchanged. `max_concurrent` defaults to 8 (same as `routing.local_priority.max_concurrent`).
+- **Enforced mode**: requires shared Redis (`redis.addr` + `key_prefix`); queue caps, waiter deadlines, and virtual-service counters are shared across gateway replicas — spreading one tenant across replicas cannot multiply its fair share. Accounting failures are fail-closed (visible 429 `accounting_unavailable`, never a silent FCFS downgrade). When fair dispatch is enabled it is the single local wait layer — the #159 tier slot wait is skipped for local backend to avoid double-hold.
+- **Metrics** (bounded labels): `fusion_gateway_fair_dispatch_rejections_total{reason=queue_full|tenant_queue_full|timeout|accounting_unavailable}`, `fusion_gateway_fair_shadow_divergence_total`, `fusion_gateway_fair_queue_waiters{mode}`, `fusion_gateway_fair_queue_occupied{mode}`.
+- **Non-claim**: gateway-only dispatch ordering cannot provide VTC's per-decode continuous-batch fairness bound.
+- **Known limitation**: an active lease whose client process crashes without releasing holds its Redis slot until gateway restart; active-lease heartbeating is deferred.
+
+Surfaces gated: `/v1/chat/completions`, legacy `/v1/completions`, `/v1/messages` (native + bridged). Cloud-fallback output is never charged to the original local lease; cache hits settle with zero output charge.
+
 ## 环境变量覆盖
 
 | 变量 | 说明 |

@@ -68,6 +68,12 @@ var (
     persistWritten  prometheus.Counter
     persistDropped  prometheus.Counter
 
+    // #847: fair-dispatch observability (bounded labels: reason class, mode).
+    fairDispatchRejections *prometheus.CounterVec
+    fairShadowDivergence   prometheus.Counter
+    fairQueueWaiters       *prometheus.GaugeVec
+    fairQueueOccupied      *prometheus.GaugeVec
+
     localRequests  atomic.Int64
     cloudRequests  atomic.Int64
     totalRequests  atomic.Int64
@@ -259,6 +265,26 @@ func init() {
         Help: "Persistence entries dropped (queue full keep-new eviction, or shutdown)",
     })
 
+    // #847: fair-dispatch observability. Reason labels are a closed set
+    // (queue_full, tenant_queue_full, timeout, accounting_unavailable) and
+    // mode is shadow|enforced — both bounded per the label-cardinality rule.
+    fairDispatchRejections = prometheus.NewCounterVec(prometheus.CounterOpts{
+        Name: "fusion_gateway_fair_dispatch_rejections_total",
+        Help: "Fair local dispatch rejections by reason (issue #847)",
+    }, []string{"reason"})
+    fairShadowDivergence = prometheus.NewCounter(prometheus.CounterOpts{
+        Name: "fusion_gateway_fair_shadow_divergence_total",
+        Help: "Shadow-mode dispatches where the fair pick differed from FCFS head",
+    })
+    fairQueueWaiters = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+        Name: "fusion_gateway_fair_queue_waiters",
+        Help: "Fair queue waiter count by mode",
+    }, []string{"mode"})
+    fairQueueOccupied = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+        Name: "fusion_gateway_fair_queue_occupied",
+        Help: "Fair queue occupied capacity by mode",
+    }, []string{"mode"})
+
     // EI6: tokenizer_calibration_deviation removed — it was declared but never
     // had a write path, so /metrics exposed a permanent 0 that looked like a
     // real signal. Do NOT redeclare until the tokenizer-deviation pipeline
@@ -280,6 +306,7 @@ func init() {
         authInvalidKey,
         otelErrors,
         persistEnqueued, persistWritten, persistDropped,
+        fairDispatchRejections, fairShadowDivergence, fairQueueWaiters, fairQueueOccupied,
     )
 }
 
@@ -368,6 +395,31 @@ func RecordOtelError() {
 func RecordPersistEnqueued() { persistEnqueued.Inc() }
 func RecordPersistWritten()  { persistWritten.Inc() }
 func RecordPersistDropped()  { persistDropped.Inc() }
+
+// RecordFairDispatchRejection counts a fair local dispatch rejection by its
+// bounded reason class (#847).
+func RecordFairDispatchRejection(reason string) {
+    fairDispatchRejections.WithLabelValues(reason).Inc()
+}
+
+// RecordFairShadowDivergence counts one shadow dispatch where the weighted
+// fair pick differed from the FCFS head (#847).
+func RecordFairShadowDivergence() { fairShadowDivergence.Inc() }
+
+// SetFairQueueGauges publishes queue depth/occupancy for the given mode;
+// empty mode (feature disabled) zeroes both mode gauges so no stale value
+// lingers after a disable or mode flip.
+func SetFairQueueGauges(mode string, waiters, occupied float64) {
+    if mode != "shadow" && mode != "enforced" {
+        fairQueueWaiters.WithLabelValues("shadow").Set(0)
+        fairQueueOccupied.WithLabelValues("shadow").Set(0)
+        fairQueueWaiters.WithLabelValues("enforced").Set(0)
+        fairQueueOccupied.WithLabelValues("enforced").Set(0)
+        return
+    }
+    fairQueueWaiters.WithLabelValues(mode).Set(waiters)
+    fairQueueOccupied.WithLabelValues(mode).Set(occupied)
+}
 
 func UpdateCircuitBreakerState(backend string, state int) {
     circuitBreakerState.WithLabelValues(backend).Set(float64(state))

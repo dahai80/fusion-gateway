@@ -410,19 +410,38 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // held for the whole inference; 429 on queue_timeout keeps the local box
     // from being overrun when cloud is off. Engine stays pure (no blocking).
     if decision.Backend == router.LocalBackend {
-        // #159: derive the 3-tier admission class. The bound tenant's Tier tag
-        // wins (a tenant flagged "heavy" is admitted at heavy priority); else
-        // a coarse heuristic from the request (streaming + a large-model hint
-        // => heavy, embeddings/light chat => light, default general). The
-        // tier only matters when the opt-in TierQueue is configured; the
-        // single-tier slotQueue ignores it.
-        tier := router.TierForRequest(coarseIntent{stream: req.Stream, model: req.Model}, tenantTierFromContext(ctx))
-        if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
-            slog.Warn("local slot queue rejected request", "reason", err.Error(), "model", req.Model)
+        // #847: when fair dispatch is enabled it is THE single local wait
+        // layer — the request enqueues once at the fair-dispatch point and its
+        // max_concurrent (or the shared Redis active count) is the local
+        // concurrency bound. Waiting in the fair queue while ALSO holding a
+        // #102/#159 slot lease would hold a second local-slot lease while
+        // waiting and hide remote candidates behind local slots. The tier
+        // wait is skipped here; RPM/TPM/KV admission upstream is untouched.
+        if s.router.LocalFairQueue() == nil {
+            // #159: derive the 3-tier admission class. The bound tenant's Tier tag
+            // wins (a tenant flagged "heavy" is admitted at heavy priority); else
+            // a coarse heuristic from the request (streaming + a large-model hint
+            // => heavy, embeddings/light chat => light, default general). The
+            // tier only matters when the opt-in TierQueue is configured; the
+            // single-tier slotQueue ignores it.
+            tier := router.TierForRequest(coarseIntent{stream: req.Stream, model: req.Model}, tenantTierFromContext(ctx))
+            if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
+                slog.Warn("local slot queue rejected request", "reason", err.Error(), "model", req.Model)
+                writeQueue429(w, err)
+                return
+            } else {
+                defer release()
+            }
+        }
+        lease, err := s.acquireFairDispatch(ctx, fairPromptTokens(ctx))
+        if err != nil {
+            slog.Warn("fair local dispatch rejected request", "reason", err.Error(), "model", req.Model)
             writeQueue429(w, err)
             return
-        } else {
-            defer release()
+        }
+        if lease != nil {
+            defer lease.Release()
+            ctx = withFairDispatch(ctx, lease)
         }
     }
 
@@ -1159,15 +1178,17 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     }
 
 streamDone:
+    if endReason == "ch_closed_no_done" && sawFinishReason {
+        endReason = "done"
+    }
+    observeFairOutput(ctx, outputTokens)
+    settleFairOutput(ctx, streamUsageComplete(sawFinishReason, endReason))
     // #363 F3: the channel closed. A stream that completed with a finish_reason
     // chunk (or an explicit [DONE] sentinel from parseSSEStream) is a clean
     // end — label it "done" so summaries no longer show the misleading
     // "ch_closed_no_done" for healthy streams (617 log lines conflated clean
     // completion with truncation). Only a close with neither sentinel keeps
     // "ch_closed_no_done" and is relabeled "incomplete" below.
-    if endReason == "ch_closed_no_done" && sawFinishReason {
-        endReason = "done"
-    }
     // F4 timing summary (mirrors /v1/messages #81): one INFO per stream so a
     // "response stopped arriving" recurrence is diagnosable as upstream stall
     // (watchdog_tripped / long last_chunk_idle) vs client cancel (H-A vs H-B).
@@ -1315,6 +1336,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             w.Header().Set("X-Cache", "HIT")
             w.Header().Set("X-Route-Decision", fmt.Sprintf("%s:%s", decision.Backend, decision.Reason))
             w.Header().Set("X-Token-Budget", fmt.Sprintf("%d", budget.TotalBudget))
+            // #847: a cache hit consumes no engine work — settle the fair
+            // lease with zero output charge (cached usage was already
+            // accounted on the original request).
+            settleFairOutput(ctx, true)
             _, _ = w.Write(cached)
             return
         }
@@ -1360,6 +1385,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             w.Header().Set("X-Semantic-Cache", "HIT")
             w.Header().Set("X-Route-Decision", fmt.Sprintf("%s:%s", decision.Backend, decision.Reason))
             w.Header().Set("X-Token-Budget", fmt.Sprintf("%d", budget.TotalBudget))
+            // #847: semantic cache hit consumes no engine work — settle the
+            // fair lease with zero output charge.
+            settleFairOutput(ctx, true)
             _, _ = w.Write(cached)
             return
         }
@@ -1452,6 +1480,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             }
             w.Header().Set("X-Route-Decision", fmt.Sprintf("%s:%s", decision.Backend, decision.Reason))
             w.Header().Set("X-Token-Budget", fmt.Sprintf("%d", budget.TotalBudget))
+            // #847: coalesced cache hit consumes no engine work — settle the
+            // fair lease with zero output charge.
+            settleFairOutput(ctx, true)
             _, _ = w.Write(cached)
             return
         }
@@ -1592,6 +1623,12 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                             if s.cache != nil && !exactCacheBypassed(ctx) {
                                 w.Header().Set("X-Cache", "MISS")
                             }
+                            // #847: the fallback generation is cloud work — its
+                            // output tokens must not be charged to the original
+                            // local fair lease. Settle the local lease here with
+                            // no output charge; cloud usage is accounted in the
+                            // cloud metrics above.
+                            settleFairOutput(ctx, true)
                             _ = json.NewEncoder(w).Encode(fallbackResp)
                             return
                         }
@@ -1641,6 +1678,8 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     }
 
     // Cost tracking (#159: record + charge quota in one sink)
+    observeFairOutput(ctx, resp.Usage.CompletionTokens)
+    settleFairOutput(ctx, true)
     s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, resp.Usage.CompletionTokens)
 
     // Cache store. #400: the successful response also lands in the semantic
@@ -1807,6 +1846,21 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     tenant := "anonymous"
     if kc := middleware.GetAuthKeyConfig(r.Context()); kc != nil && kc.Name != "" {
         tenant = kc.Name
+    }
+    // #847: legacy /v1/completions must pass the same fair local dispatch gate
+    // as /v1/chat/completions — otherwise admitted work bypasses weighted
+    // accounting and queue caps entirely on this surface.
+    if decision.Backend == router.LocalBackend {
+        lease, err := s.acquireFairDispatch(ctx, fairPromptTokens(ctx))
+        if err != nil {
+            slog.Warn("fair local dispatch rejected legacy completion", "reason", err.Error(), "model", chatReq.Model)
+            writeQueue429(w, err)
+            return
+        }
+        if lease != nil {
+            defer lease.Release()
+            ctx = withFairDispatch(ctx, lease)
+        }
     }
     if chatReq.Stream {
         s.handleStreamChat(ctx, w, provider, &chatReq, decision, budget, start)

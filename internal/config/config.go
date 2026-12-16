@@ -376,6 +376,7 @@ type RoutingConfig struct {
 	Multimodal                     MultimodalConfig          `mapstructure:"multimodal"`
 	AgentTasks                     AgentTaskConfig           `mapstructure:"agent_tasks"`
 	TierQueue                      TierQueueConfig           `mapstructure:"tier_queue"`
+	FairQueue                      FairQueueConfig           `mapstructure:"fair_queue"`
 	BnupMode                       bool                      `mapstructure:"bnup_mode"`
 	BnupModel                      string                    `mapstructure:"bnup_model"`
 	BnupGrammar                    string                    `mapstructure:"bnup_grammar"`
@@ -616,6 +617,20 @@ type TierQueueConfig struct {
 	QueueTimeout   time.Duration `mapstructure:"queue_timeout"`
 	HeavyGuarantee int           `mapstructure:"heavy_guarantee"`
 	LightGuarantee int           `mapstructure:"light_guarantee"`
+}
+
+type FairQueueConfig struct {
+	Enabled     bool              `mapstructure:"enabled"`
+	Mode        string            `mapstructure:"mode"`
+	MaxConcurrent int             `mapstructure:"max_concurrent"`
+	MaxQueue    int               `mapstructure:"max_queue"`
+	MaxPerTenant int              `mapstructure:"max_per_tenant"`
+	MaxTenants  int               `mapstructure:"max_tenants"`
+	QueueTimeout time.Duration     `mapstructure:"queue_timeout"`
+	IdentityTTL time.Duration      `mapstructure:"identity_ttl"`
+	Weights     map[string]float64 `mapstructure:"weights"`
+	Redis       RedisConfig        `mapstructure:"redis"`
+	KeyPrefix   string             `mapstructure:"key_prefix"`
 }
 
 // IntentClassifierConfig configures the D4 semantic intent layer (issue #22).
@@ -3218,6 +3233,31 @@ func validate(cfg *Config) error {
 			// door. (Plaintext passwords here are hashed at startup by AdminAuth.)
 			if isKnownInsecureSecret(password) {
 				return fmt.Errorf("admin user %q password must not be a known placeholder; set a unique strong password", username)
+			}
+		}
+	}
+
+	if cfg.Routing.FairQueue.Enabled {
+		if mode := cfg.Routing.FairQueue.Mode; mode != "shadow" && mode != "enforced" {
+			return fmt.Errorf("fair_queue.mode must be shadow or enforced, got %q", mode)
+		}
+		if cfg.Routing.FairQueue.MaxConcurrent < 0 || cfg.Routing.FairQueue.MaxQueue < 0 || cfg.Routing.FairQueue.MaxPerTenant < 0 || cfg.Routing.FairQueue.MaxTenants < 0 {
+			return fmt.Errorf("fair_queue capacities must be non-negative")
+		}
+		if cfg.Routing.FairQueue.QueueTimeout < 0 || cfg.Routing.FairQueue.IdentityTTL < 0 {
+			return fmt.Errorf("fair_queue durations must be non-negative")
+		}
+		for tenant, weight := range cfg.Routing.FairQueue.Weights {
+			if weight <= 0 {
+				return fmt.Errorf("fair_queue weight for tenant %q must be positive", tenant)
+			}
+		}
+		if cfg.Routing.FairQueue.Mode == "enforced" {
+			if strings.TrimSpace(cfg.Routing.FairQueue.Redis.Addr) == "" {
+				return fmt.Errorf("fair_queue.redis.addr is required in enforced mode")
+			}
+			if strings.TrimSpace(cfg.Routing.FairQueue.KeyPrefix) == "" {
+				return fmt.Errorf("fair_queue.key_prefix is required in enforced mode")
 			}
 		}
 	}

@@ -257,6 +257,7 @@ type Engine struct {
     // the handler falls back to localQueue (single-tier) or no queue. The
     // handler gates before forwarding; the engine stays pure (no blocking).
     tierQueue *TierQueue
+    fairQueue *fairQueue
     // eventRecorder is the P3b structured-audit hook: breaker trip transitions
     // land in fg_gateway_events so the anomaly detector (plan §15.1 熔断异常)
     // has a durable signal. Wired via SetEventRecorder; nil = not wired. The
@@ -329,6 +330,7 @@ func NewEngine(cfg *config.ConfigSnapshot, hwCollector *hardware.Collector) *Eng
     // mode=local only; tier_queue.enabled gates it independently. The handler
     // prefers tierQueue when set, else localQueue.
     e.tierQueue = buildTierQueue(cfg)
+    e.fairQueue = buildFairQueue(cfg)
 
     return e
 }
@@ -433,6 +435,7 @@ func (e *Engine) DrainAndApply(cfg *config.ConfigSnapshot) {
     inFlightFn := e.localInFlight
     oldLocalQueue := e.localQueue
     oldTierQueue := e.tierQueue
+    oldFairQueue := e.fairQueue
     e.inFlightMu.RUnlock()
     // B8 (audit): drain previously watched only the in-flight count — with
     // in-flight==0 but queued waiters on localQueue/tierQueue, the queues were
@@ -449,6 +452,9 @@ func (e *Engine) DrainAndApply(cfg *config.ConfigSnapshot) {
             for _, n := range oldTierQueue.Waiters() {
                 total += n
             }
+        }
+        if oldFairQueue != nil {
+            total += oldFairQueue.WaiterCount()
         }
         return total
     }
@@ -485,12 +491,26 @@ func (e *Engine) DrainAndApply(cfg *config.ConfigSnapshot) {
     oldTierEnabled := e.tierQueue != nil
     e.tierQueue = buildTierQueue(cfg)
     newTierEnabled := e.tierQueue != nil
+    oldFairEnabled := e.fairQueue != nil
+    e.fairQueue = buildFairQueue(cfg)
+    newFairEnabled := e.fairQueue != nil
     e.inFlightMu.Unlock()
     if oldQueueState != newQueueState {
         slog.Info("config applied: local queue rebuilt", "version", cfg.Version, "before", oldQueueState, "after", newQueueState)
     }
     if oldTierEnabled != newTierEnabled {
         slog.Info("config applied: tier queue rebuilt", "version", cfg.Version, "before_enabled", oldTierEnabled, "after_enabled", newTierEnabled)
+    }
+
+    if oldFairEnabled != newFairEnabled {
+        slog.Info("config applied: fair queue rebuilt", "version", cfg.Version, "before_enabled", oldFairEnabled, "after_enabled", newFairEnabled)
+    }
+    if oldFairQueue != nil && oldFairQueue != e.fairQueue {
+        if err := oldFairQueue.Close(); err != nil {
+            slog.Error("closing replaced fair dispatch queue failed", "error", err)
+        } else {
+            slog.Info("replaced fair dispatch queue closed")
+        }
     }
 
     // EI3: inherit the OLD breakers' trip state onto the NEW ones. Without
@@ -612,6 +632,12 @@ func (e *Engine) LocalTierQueue() *TierQueue {
     return e.tierQueue
 }
 
+func (e *Engine) LocalFairQueue() *fairQueue {
+    e.inFlightMu.RLock()
+    defer e.inFlightMu.RUnlock()
+    return e.fairQueue
+}
+
 // Shutdown releases engine-owned background goroutines. B9: the session
 // affinity evict loop is a long-lived worker launched in NewSessionAffinity;
 // without an explicit Stop it survives process exit as a dangling goroutine
@@ -624,6 +650,15 @@ func (e *Engine) Shutdown() {
     e.affinityMu.RUnlock()
     if sa != nil {
         sa.Stop()
+    }
+    e.inFlightMu.Lock()
+    fairQueue := e.fairQueue
+    e.fairQueue = nil
+    e.inFlightMu.Unlock()
+    if fairQueue != nil {
+        if err := fairQueue.Close(); err != nil {
+            slog.Error("closing fair dispatch queue during shutdown failed", "error", err)
+        }
     }
     slog.Info("router engine shutdown complete")
 }

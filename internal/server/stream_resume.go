@@ -158,6 +158,10 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     var terminalUsage streamTerminalUsage
     endReason := "ch_closed_no_done"
     clientGone := false
+    // #847: track finish_reason like the plain stream path so settleFairOutput
+    // uses the same streamUsageComplete predicate — finish_reason seen but
+    // channel closed before [DONE] is still a complete generation.
+    sawFinishReason := false
 
     // R6: the watchdog, keepalive, and chunk consumer run in ONE select loop on
     // this goroutine — mirroring the plain handleStreamChat forward loop. The
@@ -235,6 +239,14 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         lastChunkAt = time.Now()
         if chunk.Usage != nil && chunk.Usage.CompletionTokens > outputTokens {
             outputTokens = chunk.Usage.CompletionTokens
+        }
+        if !sawFinishReason {
+            for _, c := range chunk.Choices {
+                if c.FinishReason != nil {
+                    sawFinishReason = true
+                    break
+                }
+            }
         }
         if !isBridge && terminalUsage.observe(chunk) {
             return true
@@ -363,6 +375,8 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         s.latencyTracker.Record(provider.Name(), time.Duration(duration*float64(time.Second)))
     }
     // Cost tracking (#159: record + charge quota in one sink)
+    observeFairOutput(ctx, outputTokens)
+    settleFairOutput(ctx, streamUsageComplete(sawFinishReason, endReason))
     s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
     // Buffer is retained for the TTL reconnect window — NOT released here.
     // reapExpiredStreamBuffers evicts past-TTL entries.
