@@ -92,6 +92,7 @@ func (p *ClusterNodeProvider) Chat(ctx context.Context, req *adapter.ChatRequest
         httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
     }
     httpReq.Header.Set(p.routeHeader, p.routeHeaderValue)
+    adapter.InjectFusionHeaders(ctx, httpReq)
 
     resp, err := p.httpClient.Do(httpReq)
     if err != nil {
@@ -134,6 +135,7 @@ func (p *ClusterNodeProvider) StreamChat(ctx context.Context, req *adapter.ChatR
         httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
     }
     httpReq.Header.Set(p.routeHeader, p.routeHeaderValue)
+    adapter.InjectFusionHeaders(ctx, httpReq)
 
     resp, err := p.httpClient.Do(httpReq)
     if err != nil {
@@ -228,6 +230,7 @@ func (p *ClusterNodeProvider) Embedding(ctx context.Context, req *adapter.Embedd
         httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
     }
     httpReq.Header.Set(p.routeHeader, p.routeHeaderValue)
+    adapter.InjectFusionHeaders(ctx, httpReq)
 
     resp, err := p.httpClient.Do(httpReq)
     if err != nil {
@@ -269,6 +272,7 @@ func (p *ClusterNodeProvider) Rerank(ctx context.Context, req *adapter.RerankReq
         httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
     }
     httpReq.Header.Set(p.routeHeader, p.routeHeaderValue)
+    adapter.InjectFusionHeaders(ctx, httpReq)
 
     resp, err := p.httpClient.Do(httpReq)
     if err != nil {

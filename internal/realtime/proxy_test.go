@@ -7,8 +7,54 @@ import (
     "testing"
     "time"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/gorilla/websocket"
 )
+
+func Test860_RealtimeProxy_VerifiedTenantOverridesForgedHeaders(t *testing.T) {
+    received := make(chan http.Header, 1)
+    backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        received <- r.Header.Clone()
+        up := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+        conn, err := up.Upgrade(w, r, nil)
+        if err == nil {
+            conn.Close()
+        }
+    }))
+    defer backend.Close()
+
+    proxy := NewProxy("X-Fusion-Route", "gateway-decision", 4)
+    gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        ctx := adapter.WithTenant(r.Context(), "tenant-realtime")
+        proxy.UpgradeAndProxy(w, r.WithContext(ctx), "ws"+strings.TrimPrefix(backend.URL, "http"), "test-key")
+    }))
+    defer gateway.Close()
+
+    headers := http.Header{}
+    for _, name := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+        headers.Set(name, "tenant-forged")
+    }
+    headers.Set("X-Fusion-Trace", "trace-realtime")
+    conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http"), headers)
+    if err != nil {
+        t.Fatalf("dial gateway failed: %v", err)
+    }
+    conn.Close()
+
+    select {
+    case header := <-received:
+        for _, name := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+            if got := header.Get(name); got != "tenant-realtime" {
+                t.Errorf("%s = %q, want tenant-realtime", name, got)
+            }
+        }
+        if got := header.Get("X-Fusion-Trace"); got != "trace-realtime" {
+            t.Errorf("trace = %q, want trace-realtime", got)
+        }
+    case <-time.After(2 * time.Second):
+        t.Fatal("timeout waiting for backend headers")
+    }
+}
 
 func TestProxy_UpgradeAndProxy_Bidirectional(t *testing.T) {
     backendMsgs := make(chan string, 10)

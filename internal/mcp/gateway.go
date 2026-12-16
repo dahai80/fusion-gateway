@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 	"github.com/google/uuid"
@@ -444,6 +445,7 @@ func (g *MCPClusterGateway) forwardToNode(ctx context.Context, req *MCPRequest, 
 		return nil, fmt.Errorf("create forward request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	adapter.InjectFusionHeaders(ctx, httpReq)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {

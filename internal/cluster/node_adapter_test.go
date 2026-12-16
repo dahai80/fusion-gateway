@@ -110,6 +110,59 @@ func TestClusterNodeProvider_HealthCheck_BadURL(t *testing.T) {
     }
 }
 
+func Test860_ClusterNodeProvider_PropagatesTenantAcrossInferenceFamilies(t *testing.T) {
+    headersSeen := make(chan http.Header, 4)
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        headersSeen <- r.Header.Clone()
+        w.Header().Set("Content-Type", "application/json")
+        switch r.URL.Path {
+        case "/v1/chat/completions":
+            _, _ = w.Write([]byte(`{"id":"chat-860","object":"chat.completion","model":"test","choices":[]}`))
+        case "/v1/embeddings":
+            _, _ = w.Write([]byte(`{"object":"list","model":"embed","data":[]}`))
+        case "/v1/rerank":
+            _, _ = w.Write([]byte(`{"id":"rerank-860","model":"rerank","results":[]}`))
+        default:
+            w.WriteHeader(http.StatusNotFound)
+        }
+    }))
+    defer srv.Close()
+
+    p := makeTestProvider(makeTestNode("n1", srv.URL))
+    ctx := adapter.WithTenant(context.Background(), "tenant-cluster")
+    req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/chat/completions", nil)
+    req.Header.Set("X-Fusion-Trace", "trace-cluster")
+    ctx = adapter.WithFusionHeaders(ctx, req)
+
+    if _, err := p.Chat(ctx, &adapter.ChatRequest{Model: "test"}); err != nil {
+        t.Fatal(err)
+    }
+    stream, err := p.StreamChat(ctx, &adapter.ChatRequest{Model: "test", Stream: true})
+    if err != nil {
+        t.Fatal(err)
+    }
+    for range stream {
+    }
+    if _, err := p.Embedding(ctx, &adapter.EmbeddingRequest{Model: "embed", Input: []string{"test"}}); err != nil {
+        t.Fatal(err)
+    }
+    if _, err := p.Rerank(ctx, &adapter.RerankRequest{Model: "rerank", Query: "test", Documents: []string{"doc"}}); err != nil {
+        t.Fatal(err)
+    }
+
+    for i := 0; i < 4; i++ {
+        headers := <-headersSeen
+        for _, header := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+            if got := headers.Get(header); got != "tenant-cluster" {
+                t.Errorf("call %d %s = %q, want tenant-cluster", i+1, header, got)
+            }
+        }
+        if got := headers.Get("X-Fusion-Trace"); got != "trace-cluster" {
+            t.Errorf("call %d trace = %q, want trace-cluster", i+1, got)
+        }
+    }
+}
+
 func TestClusterNodeProvider_Chat_Success(t *testing.T) {
     srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
         if r.URL.Path != "/v1/chat/completions" {

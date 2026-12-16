@@ -21,6 +21,7 @@ import (
 	"time"
 
 	adminui "github.com/fusion-gateway/fusion-gateway/internal/admin/ui"
+	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 	"github.com/fusion-gateway/fusion-gateway/internal/logthrottle"
 	"github.com/fusion-gateway/fusion-gateway/internal/middleware"
@@ -672,7 +673,9 @@ func (s *Server) withShellSession(next http.HandlerFunc) http.HandlerFunc {
 			shell.WriteEnvelope(w, http.StatusUnauthorized, "session_invalid", err.Error(), "", false)
 			return
 		}
-		next(w, r.WithContext(withShellToken(withShellClaims(r.Context(), claims), token)))
+		adapter.StripTenantHeaders(r.Header)
+		ctx := adapter.WithTenant(withShellClaims(r.Context(), claims), claims.TenantID)
+		next(w, r.WithContext(withShellToken(ctx, token)))
 	}
 }
 

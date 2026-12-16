@@ -2178,6 +2178,7 @@ func (s *Server) releaseIdentityLease(ctx context.Context, entry *store.RequestL
 // buildMiddlewareChain constructs the static middleware chain (everything except ConfigSnapshot)
 func (s *Server) buildMiddlewareChain() {
 	chain := []func(http.Handler) http.Handler{
+		middleware.StripUntrustedTenantHeaders,
 		middleware.RequestID,
 		observability.HTTPMiddleware,
 		middleware.CORS(&s.cfg.Config.CORS),

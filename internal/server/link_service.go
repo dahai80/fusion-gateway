@@ -28,6 +28,7 @@ import (
     "strings"
     "time"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/shell"
 )
@@ -246,7 +247,9 @@ func (s *Server) tryLinkTicket(w http.ResponseWriter, r *http.Request, token str
         _ = s.shellAudit.Record("link:"+claims.TaskID, claims.Sub, shell.AuditClassRead,
             r.Method, r.URL.Path, shell.AuditOutcomeOk, 0)
     }
-    next(w, r.WithContext(withShellToken(withShellClaims(r.Context(), session), token)))
+    adapter.StripTenantHeaders(r.Header)
+    ctx := adapter.WithTenant(withShellClaims(r.Context(), session), session.TenantID)
+    next(w, r.WithContext(withShellToken(ctx, token)))
     return true
 }
 

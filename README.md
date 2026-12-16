@@ -1901,11 +1901,13 @@ The gateway is the **authoritative source of tenant identity** for every proxied
 
 ### Gateway → backend contract
 
-On **every** outbound upstream request the gateway injects two headers:
+On **every** outbound upstream request the gateway derives tenant identity from the authenticated request context, strips all client-supplied tenant headers, and injects these headers:
 
 | Header | Value | Meaning |
 |--------|-------|---------|
-| `X-Fusion-Tenant` | `<team_id>` | **Authoritative tenant** for this request, derived solely from the credential. NOT in the client passthrough set — a client cannot set or override it. Omitted only for master/legacy keys with no team binding (single-tenant default). |
+| `X-Tenant-Id` | `<team_id>` | Canonical tenant header for downstream services. Omitted for anonymous callers and master/legacy keys with no verified team binding. |
+| `X-Fusion-Tenant-ID` | `<team_id>` | Fusion canonical alias carrying the same verified tenant value. |
+| `X-Fusion-Tenant` | `<team_id>` | Legacy compatibility alias carrying the same verified tenant value; downstream services should migrate to `X-Tenant-Id`. |
 | `X-Fusion-Route` | `gateway-decision` | **Origin signal** — the request passed through the gateway's auth + tenant derivation. A request reaching a backend without this header did NOT originate from the gateway. |
 
 Backends (fusion-mlx, fusion-memory, fusion-model-hub, ...) consume these as follows:

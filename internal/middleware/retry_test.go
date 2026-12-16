@@ -4,6 +4,8 @@ import (
     "context"
     "errors"
     "fmt"
+    "net/http"
+    "net/http/httptest"
     "testing"
     "time"
 
@@ -131,6 +133,39 @@ func TestRetryChat_SucceedsOnSecondAttempt(t *testing.T) {
     }
     if resp.ID != "retry-ok" {
         t.Errorf("expected response ID=retry-ok, got %s", resp.ID)
+    }
+}
+
+func Test860_RetryChat_PropagatesVerifiedTenantOnEveryOutboundAttempt(t *testing.T) {
+    var captured []http.Header
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        captured = append(captured, r.Header.Clone())
+        if len(captured) == 1 {
+            w.WriteHeader(http.StatusServiceUnavailable)
+            return
+        }
+        _, _ = w.Write([]byte(`{"id":"retry-860","choices":[]}`))
+    }))
+    defer upstream.Close()
+    provider := adapter.NewOpenAICompatibleProvider("openai", config.BackendConfig{BaseURL: upstream.URL})
+    wrapped := RetryChat(config.RetryConfig{
+        MaxRetries: 1, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond,
+    }, provider.Chat)
+    ctx := adapter.WithTenant(context.Background(), "tenant-retry")
+
+    if _, err := wrapped(ctx, &adapter.ChatRequest{Model: "chat"}); err != nil {
+        t.Fatal(err)
+    }
+
+    if len(captured) != 2 {
+        t.Fatalf("attempts = %d, want 2", len(captured))
+    }
+    for attempt, header := range captured {
+        for _, name := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+            if got := header.Get(name); got != "tenant-retry" {
+                t.Errorf("attempt %d %s = %q, want tenant-retry", attempt+1, name, got)
+            }
+        }
     }
 }
 

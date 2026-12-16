@@ -34,6 +34,7 @@ import (
     "strings"
     "time"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/httpx"
     "github.com/fusion-gateway/fusion-gateway/internal/shell"
@@ -118,6 +119,7 @@ func (s *Server) handleDistributedPeer(peer config.DistributedPeerConfig, target
         // Client-side routing metadata never reaches engines.
         req.Header.Del("X-Fusion-Route")
         req.Header.Del("X-Fusion-Source")
+        adapter.InjectFusionHeaders(req.Context(), req)
     }
     return func(w http.ResponseWriter, r *http.Request) {
         rest := strings.TrimPrefix(r.URL.Path, distributedMount+peer.Name)

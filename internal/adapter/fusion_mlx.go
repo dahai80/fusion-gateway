@@ -816,6 +816,7 @@ func (p *FusionMLXProvider) proxyDirector(backend *url.URL) func(*http.Request) 
         if _, ok := req.Header["User-Agent"]; !ok {
             req.Header.Set("User-Agent", "fusion-gateway/mlx-proxy")
         }
+        InjectFusionHeaders(req.Context(), req)
     }
 }
 
