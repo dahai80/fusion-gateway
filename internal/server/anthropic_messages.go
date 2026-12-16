@@ -433,7 +433,15 @@ func (s *Server) writeMessagesError(ctx context.Context, w http.ResponseWriter, 
         body = fmt.Sprintf(`{"error":{"message":"upstream context length exceeded: %s","type":"context_length_exceeded"}}`, err.Error())
     }
     slog.Error("anthropic messages upstream error", "error", err, "status", status)
-    http.Error(w, body, status)
+    // Write the Anthropic JSON error envelope with the correct Content-Type.
+    // http.Error would force text/plain; charset=utf-8 and append a trailing
+    // newline, breaking the JSON contract that the bridge path
+    // (anthropic_openai_bridge.Finalize) already honors — fusion-code's error
+    // bridge (isApiErrorLike) and SDK clients must see the same shape on both
+    // native and bridge upstream failures.
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(status)
+    _, _ = w.Write([]byte(body))
 }
 
 // resolveMessagesProvider resolves a MessagesProvider through a chain of
