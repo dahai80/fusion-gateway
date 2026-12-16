@@ -25,6 +25,8 @@ type CloudStrategy struct {
     // state immediately (#541 lesson: state must not outlive its config).
     cooldownUntil map[string]time.Time
     failures      map[string]int
+    routeSuccess  map[string]time.Time
+    routeFailure  map[string]time.Time
     // eventHook (governance dashboard) receives cooldown arm/clear events
     // for the fg_gateway_events stream. Called OUTSIDE cs.mu (the hook does
     // persistence I/O); nil = log-only.
@@ -47,6 +49,8 @@ func NewCloudStrategy(cfg config.CloudRoutingConfig, lt *LatencyTracker) *CloudS
         usage:          make(map[string]int),
         cooldownUntil:  make(map[string]time.Time),
         failures:       make(map[string]int),
+        routeSuccess:   make(map[string]time.Time),
+        routeFailure:   make(map[string]time.Time),
     }
 }
 
@@ -134,6 +138,52 @@ func (cs *CloudStrategy) filterCooled(backends []string) []string {
 // cooldown at FailureThreshold (default 1); a success resets the streak and
 // clears an active cooldown — a proven-healthy deployment is eligible again
 // without waiting out the window.
+func (cs *CloudStrategy) RecordRouteOutcome(backend, model string, ok bool) {
+    if backend == "" || model == "" {
+        return
+    }
+    key := backend + "\x00" + model
+    now := time.Now()
+    cs.mu.Lock()
+    defer cs.mu.Unlock()
+    _, trackedSuccess := cs.routeSuccess[key]
+    _, trackedFailure := cs.routeFailure[key]
+    if !trackedSuccess && !trackedFailure && len(cs.routeSuccess)+len(cs.routeFailure) >= 4096 {
+        for _, times := range []map[string]time.Time{cs.routeSuccess, cs.routeFailure} {
+            for candidate, at := range times {
+                if now.Sub(at) > time.Hour {
+                    delete(times, candidate)
+                }
+            }
+        }
+        if len(cs.routeSuccess)+len(cs.routeFailure) >= 4096 {
+            slog.Warn("cloud route health cache full; discarding outcome", "backend", backend, "model", model)
+            return
+        }
+    }
+    if ok {
+        cs.routeSuccess[key] = now
+        delete(cs.routeFailure, key)
+    } else {
+        cs.routeFailure[key] = now
+        delete(cs.routeSuccess, key)
+    }
+}
+
+func (cs *CloudStrategy) RecentRouteSuccess(backend, model string, within time.Duration) bool {
+    cs.mu.RLock()
+    at := cs.routeSuccess[backend+"\x00"+model]
+    cs.mu.RUnlock()
+    return !at.IsZero() && time.Since(at) <= within
+}
+
+func (cs *CloudStrategy) RecentRouteFailure(backend, model string, within time.Duration) bool {
+    cs.mu.RLock()
+    at := cs.routeFailure[backend+"\x00"+model]
+    cs.mu.RUnlock()
+    return !at.IsZero() && time.Since(at) <= within
+}
+
 func (cs *CloudStrategy) RecordOutcome(backend string, ok bool) {
     // Governance events are collected under the lock and fired after it —
     // the hook does persistence I/O and must never run holding cs.mu.

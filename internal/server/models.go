@@ -332,10 +332,22 @@ func (s *Server) listModelsConcurrent(ctx context.Context, names []string) []ada
 // Priority: routing.default_model config value, then the first model returned
 // by a local provider (fusion-mlx/kb/hub) via auto-discovery. Returns "" if
 // nothing usable is found, leaving the original empty model to flow on.
+var recentRouteSuccessWindow = 15 * time.Minute
+
 func (s *Server) resolveDefaultModel(ctx context.Context) (string, error) {
-    if dm := strings.TrimSpace(s.cfg.Config.Routing.DefaultModel); dm != "" {
-        slog.Debug("using configured default_model", "model", dm)
-        return dm, nil
+    snap := s.snapshot()
+    if dm := strings.TrimSpace(snap.Config.Routing.DefaultModel); dm != "" {
+        if resolved, err := s.resolveHealthyDefaultAlias(dm); err == nil {
+            if resolved != dm {
+                slog.Warn("default model switched to a recently healthy sibling", "configured", dm, "selected", resolved)
+            } else {
+                slog.Debug("using configured default_model", "model", dm)
+            }
+            return resolved, nil
+        } else {
+            slog.Warn("configured default model has no healthy sibling", "model", dm, "error", err)
+            return "", err
+        }
     }
 
     // Auto-discover: only query local providers so a slow/unreachable cloud

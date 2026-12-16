@@ -106,6 +106,9 @@ identity:
 
 routing:
     mode: hybrid                          # local = all-local, cloud = all-cloud, hybrid = smart routing (token ratio / hardware load)
+    # Empty model only: a recent content-bearing successful sibling for the same
+    # model outranks an unverified configured default. Explicit models never switch.
+    default_model: ""                     # empty = auto-discover the first loaded local model
     token_threshold: 8000                 # total tokens above this go cloud
     output_input_ratio_threshold: 0.6     # output/input token ratio above this goes cloud (0 = disabled)
     output_input_ratio_min_input_tokens: 32  # skip the ratio check below this input size (tiny requests distort the ratio, #48; 0 = use default 32)
@@ -147,6 +150,10 @@ routing:
         model_mapping:                       # Map client/SDK model aliases to the cloud backend's real model id
             claude-opus-4-7: "glm5.2"        # e.g. claude code sends claude-opus-4-7; LiteLLM serves glm5.2
         # context_window_fallback:             # When model exceeds local context, try larger model.
+        # #857: when cloud circuit breaker is open, fallback to local fusion-mlx
+        # only occurs if that provider is actually wired (pool.GetFusionMLX() != nil).
+        # Cloud-only Linux nodes never route to a nonexistent local provider; the
+        # cloud error is returned to the client instead.
         #     NOTE: map keys must not contain dots — viper treats "." as a
         #     nesting separator, so "qwen2.5-0.5b" decodes as a nested map and
         #     fails unmarshal. Use dot-free model ids as keys.

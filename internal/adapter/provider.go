@@ -258,6 +258,8 @@ type ChatMessage struct {
 
 type ChatRequest struct {
     Model         string         `json:"model"`
+    // RouteHealthModel retains the resolved bare model when the upstream ID is mapped.
+    RouteHealthModel string      `json:"-"`
     Messages      []ChatMessage  `json:"messages"`
     Temperature   *float64       `json:"temperature,omitempty"`
     MaxTokens     *int           `json:"max_tokens,omitempty"`

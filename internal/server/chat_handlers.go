@@ -90,6 +90,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         if resolved == "" {
             resolved, err = s.resolveDefaultModel(ctx)
             if err != nil {
+                if errors.Is(err, errDefaultModelUnavailable) {
+                    writeDefaultModelUnavailable(w, r, err)
+                    return
+                }
                 slog.Warn("default model resolution failed", "error", err)
             }
         }
@@ -654,6 +658,9 @@ func (s *Server) resolveCloudProvider(decision *router.RouteDecision, req *adapt
 
     if req != nil {
         originalModel := req.Model
+        if req.RouteHealthModel == "" {
+            req.RouteHealthModel = originalModel
+        }
         req.Model = applyCloudModelMapping(snap, req.Model, cloudBackend)
         // #363 F5: a local-only model name reaching a cloud backend unmapped
         // (no routing.fallback.model_mapping entry) cannot be served — the

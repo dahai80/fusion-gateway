@@ -1,12 +1,9 @@
 package server
 
-// H2 guard tests: resolveMessagesProvider must walk the Unwrap chain so a
-// cloud provider implementing MessagesProvider (bedrock/vertex/foundry) is
-// still resolved as a MessagesProvider after WrapCloudTracking decorates it.
-// Before the fix the decorator neither redeclared MessagesProvider nor exposed
-// Unwrap, so the /v1/messages handler's assertion failed and Claude requests
-// silently routed through the lossy OpenAI conversion path (dropping
-// tool_use/thinking SSE events, audit H2).
+// H2 guard tests: WrapCloudTracking preserves MessagesProvider and
+// resolveMessagesProvider accepts it. Bare providers still resolve to nil so
+// the OpenAI conversion path remains the fallback only when native messages
+// are unsupported.
 
 import (
     "context"
@@ -78,22 +75,18 @@ func TestH2_ResolveMessagesProvider_Direct(t *testing.T) {
     }
 }
 
-// TestH2_ResolveMessagesProvider_ThroughCloudTracking: the critical guard.
-// Wrap a MessagesProvider in cloudTrackingProvider (as BuildProviders does for
-// every cloud backend) and verify resolveMessagesProvider STILL resolves it.
-// Revert the Unwrap() method on cloudTrackingProvider → this returns nil →
-// bedrock/vertex/foundry /v1/messages silently uses the OpenAI path.
+// TestH2_ResolveMessagesProvider_ThroughCloudTracking: the tracking wrapper
+// preserves native messages directly, keeping route-health instrumentation on
+// this path rather than unwrapping and bypassing it (#857).
 func TestH2_ResolveMessagesProvider_ThroughCloudTracking(t *testing.T) {
     signed := &h2MockMessagesProvider{h2MockProvider: h2MockProvider{name: "bedrock"}}
     wrapped := adapter.WrapCloudTracking(signed)
-    // Sanity: the wrapped value itself must NOT satisfy MessagesProvider
-    // (the decorator does not redeclare it — that is the bug premise).
-    if _, ok := wrapped.(adapter.MessagesProvider); ok {
-        t.Fatalf("H2 premise violated: cloudTrackingProvider must not directly implement MessagesProvider")
+    if _, ok := wrapped.(adapter.MessagesProvider); !ok {
+        t.Fatalf("H2: cloud tracking must preserve MessagesProvider")
     }
     mp := resolveMessagesProvider(wrapped)
     if mp == nil {
-        t.Fatalf("H2: MessagesProvider wrapped by cloudTrackingProvider must resolve via Unwrap chain, got nil — bedrock/vertex/foundry /v1/messages would silently use the lossy OpenAI path")
+        t.Fatalf("H2: MessagesProvider wrapped by cloudTrackingProvider must resolve, got nil — bedrock/vertex/foundry /v1/messages would silently use the lossy OpenAI path")
     }
 }
 

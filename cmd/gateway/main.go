@@ -709,6 +709,7 @@ func run(configPath string) error {
 	stopCh := make(chan struct{})
 
 	// Wire local provider to router
+	routerEngine.SetLocalProviderAvailable(pool.GetFusionMLX() != nil)
 	if mlxProvider := pool.GetFusionMLX(); mlxProvider != nil {
 		routerEngine.SetLocalInFlight(mlxProvider.InFlight)
 		routerEngine.SetLocalModels(mlxProvider.ModelSet)
@@ -864,6 +865,7 @@ func run(configPath string) error {
 		if err := pool.BuildProviders(newSnap); err != nil {
 			slog.Error("failed to rebuild providers after reload", "error", err)
 		}
+		routerEngine.SetLocalProviderAvailable(pool.GetFusionMLX() != nil)
 		if mlxProvider := pool.GetFusionMLX(); mlxProvider != nil {
 			routerEngine.SetLocalInFlight(mlxProvider.InFlight)
 			routerEngine.SetLocalModels(mlxProvider.ModelSet)
