@@ -5,9 +5,11 @@ import (
     "io"
     "log/slog"
     "net/http"
+    "net/url"
     "sync"
     "time"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/safego"
     "github.com/gorilla/websocket"
 )
@@ -65,7 +67,15 @@ func (p *Proxy) UpgradeAndProxy(w http.ResponseWriter, r *http.Request, backendU
         }
     }
 
-    backendConn, resp, err := p.dialer.DialContext(r.Context(), backendURL, requestHeader)
+    ctx := adapter.WithFusionHeaders(r.Context(), r)
+    outbound := r.Clone(ctx)
+    outbound.Header = requestHeader
+    if backend, parseErr := url.Parse(backendURL); parseErr == nil {
+        outbound.URL = backend
+    }
+    adapter.InjectFusionHeaders(ctx, outbound)
+
+    backendConn, resp, err := p.dialer.DialContext(ctx, backendURL, requestHeader)
     if err != nil {
         slog.Error("realtime: backend dial failed", "backend_url", backendURL, "error", err)
         if resp != nil {

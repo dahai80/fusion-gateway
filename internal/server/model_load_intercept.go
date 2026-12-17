@@ -9,7 +9,16 @@ import (
 
 func (s *Server) handleModelLoadUnload(w http.ResponseWriter, r *http.Request) {
     path := r.URL.Path
+    if strings.HasSuffix(path, "/capabilities") {
+        modelID := strings.TrimSuffix(strings.TrimPrefix(path, "/v1/models/"), "/capabilities")
+        s.handleModelCapabilities(w, r, modelID)
+        return
+    }
     modelID, action := parseModelLoadPath(path)
+    if action == "capabilities" {
+        s.handleModelCapabilities(w, r, modelID)
+        return
+    }
     if modelID == "" || (action != "load" && action != "unload") {
         // #340: /v1/models/{name}/<other-action> (e.g. merge-adapter) is part
         // of the fusion-mlx tool surface, not the hub registry — forward

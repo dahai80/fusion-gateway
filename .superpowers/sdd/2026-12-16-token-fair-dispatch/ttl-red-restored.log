@@ -1,0 +1,7 @@
+=== RUN   TestFairIdentityExpiryPreservesPositiveDebt
+2026/12/16 20:06:22 INFO shared fair dispatch ledger constructed key=test:847:identity-expiry max_tenants=16
+    fair_lifecycle_847_test.go:119: identity TTL erased positive debt = 0, want 100
+--- FAIL: TestFairIdentityExpiryPreservesPositiveDebt (0.01s)
+FAIL
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/router	1.522s
+FAIL

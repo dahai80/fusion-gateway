@@ -4008,8 +4008,8 @@ func TestHandleNonStreamAnthropicMessages_Error(t *testing.T) {
     rec := httptest.NewRecorder()
     s.handleNonStreamAnthropicMessages(context.Background(), rec, p, req)
 
-    if rec.Code != http.StatusBadGateway {
-        t.Fatalf("expected 502, got %d", rec.Code)
+    if rec.Code != http.StatusInternalServerError {
+        t.Fatalf("expected upstream 500, got %d", rec.Code)
     }
     slog.Info("TestHandleNonStreamAnthropicMessages_Error passed")
 }
@@ -4179,8 +4179,8 @@ func TestHandleStreamAnthropicMessages_Error(t *testing.T) {
     rec := httptest.NewRecorder()
     s.handleStreamAnthropicMessages(context.Background(), rec, p, req)
 
-    if rec.Code != http.StatusBadGateway {
-        t.Fatalf("expected 502, got %d", rec.Code)
+    if rec.Code != http.StatusInternalServerError {
+        t.Fatalf("expected upstream 500, got %d", rec.Code)
     }
     slog.Info("TestHandleStreamAnthropicMessages_Error passed")
 }

@@ -25,6 +25,35 @@ on tag push; this file is the maintained, human-curated counterpart.
 
 ## [Unreleased]
 
+### Added
+
+- **Token-fair local dispatch (`routing.fair_queue`, #847)**: bounded,
+  work-conserving weighted token-fair ordering for admitted local work,
+  layered after the existing RPM/TPM/concurrency/KV admission. Charges
+  actual prompt tokens at dispatch and incremental actual output tokens
+  from cumulative engine samples (never `max_tokens`, never summed samples).
+  Min-normalized-debt selection with arrival tie-break; weight-normalized
+  idle lifting; positive debt survives identity expiry (`identity_ttl` reaps
+  only inactive zero-debt state). Shadow mode (default) observes FCFS
+  divergence without changing admission; enforced mode shares queue caps,
+  deadlines and counters across replicas via Redis Lua scripts and fails
+  closed on accounting errors. When enabled it is the single local wait
+  layer (the tier slot wait is skipped for local backend). Queue-cap and
+  deadline breaches return 429 with `Retry-After`. New metrics:
+  `fusion_gateway_fair_dispatch_rejections_total`,
+  `fusion_gateway_fair_shadow_divergence_total`,
+  `fusion_gateway_fair_queue_waiters`, `fusion_gateway_fair_queue_occupied`.
+=======
+- **Durable attempt journal for exact usage settlement (#844)**: opt-in
+  `accounting.attempt_journal` fsyncs each settled usage record to a local
+  JSONL journal before publication to the cost ledger and marks it published
+  after, so a crash between commit and publication replays the pending
+  record on restart instead of losing or double-counting exact usage.
+  Streams that close without a terminal chunk record zero-billable partials
+  (physical usage preserved, billing withheld) until an authoritative
+  reconciliation replaces them; compaction keeps only pending/incomplete
+  records and a corrupt torn tail is quarantined, not discarded.
+
 ### Fixed
 
 - **Strict active-config preflight and blue-green restart guard (#852)**:

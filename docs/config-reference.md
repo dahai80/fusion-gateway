@@ -8,7 +8,7 @@ title: { zh: "fusion-gateway 配置参考", en: "fusion-gateway configuration re
 audience: engineer
 status: draft
 version: 0.9.20
-updated: 2026-11-07
+updated: 2026-12-16
 owner: "@dahai"
 source_of_truth:
   - config.example.yaml
@@ -39,6 +39,7 @@ source_of_truth:
 | `cluster` / `realtime` / `admin` | 集群、实时、admin（jwt_secret 必填） |
 | `store` | memory\|redis，data_dir 磁盘持久化 |
 | `usage_alerts` / `mcp` / `browser` / `web_shell` / `service_routes` / `auth_portal` / `try_quota` | 用量告警、MCP、浏览器调度、web-shell、服务路由、认证门户、试用配额 |
+| `accounting` | #844 精确用量结算日志（`attempt_journal.enabled`，默认关）：结算先 fsync JSONL 再发布到成本台账，崩溃后重启重放 pending 记录；无终止帧的流记零计费 partial，等待权威对账（上游阻塞：fusion-mlx#1985） |
 
 ## Empty-model default health (#857)
 
@@ -49,6 +50,31 @@ For an empty request model only, `routing.default_model` is resolved against `mo
 ## No-local-provider cloud-breaker behavior (#857)
 
 When a cloud circuit breaker is open, the router may fall back to the local `fusion-mlx` provider **only if that provider is actually wired and ready**. Nodes without a `fusion-mlx` backend (pure cloud-only Linux nodes) never fall back to a nonexistent local provider: the cloud decision is preserved and the request fails visibly with the upstream cloud error. `pool.GetFusionMLX()` returning nil marks the local provider as unavailable; `router.SetLocalProviderAvailable(false)` is wired at startup and on every hot reload.
+
+## Token-fair local dispatch (`routing.fair_queue`, #847)
+
+Bounded, work-conserving **weighted token-fair ordering for admitted local work**. It sits after the existing RPM/TPM/concurrency/KV admission — it orders work that already passed admission; it never replaces those limiters.
+
+- **Charge model**: actual prompt tokens charged at dispatch; incremental actual output tokens charged from cumulative engine samples (`max(0, sample - previous)`). `max_tokens` is never charged as consumed work; cumulative samples are never summed.
+- **Selection**: min normalized debt (`actual tokens / tenant weight`) with arrival tie-break. Idle return lifts counters weight-normalized; new/expired identities cannot reset debt through churn — positive debt is never TTL-expired, only inactive zero-debt state is reaped (`identity_ttl`).
+- **Work conservation**: dispatch happens whenever admissible work and safe local capacity exist; no batching windows.
+- **Bounds**: `max_queue` global FIFO, `max_per_tenant` FIFO, `max_tenants` bounded tenant state. Over-cap → HTTP 429 with `Retry-After`; waiter past `queue_timeout` → 429.
+- **Shadow mode** (default): observes a separate virtual-service ledger and logs/meters where the fair pick would reorder FCFS (`fusion_gateway_fair_shadow_divergence_total`); admission behavior unchanged. `max_concurrent` defaults to 8 (same as `routing.local_priority.max_concurrent`).
+- **Enforced mode**: requires shared Redis (`redis.addr` + `key_prefix`); queue caps, waiter deadlines, and virtual-service counters are shared across gateway replicas — spreading one tenant across replicas cannot multiply its fair share. Accounting failures are fail-closed (visible 429 `accounting_unavailable`, never a silent FCFS downgrade). When fair dispatch is enabled it is the single local wait layer — the #159 tier slot wait is skipped for local backend to avoid double-hold.
+- **Metrics** (bounded labels): `fusion_gateway_fair_dispatch_rejections_total{reason=queue_full|tenant_queue_full|timeout|accounting_unavailable}`, `fusion_gateway_fair_shadow_divergence_total`, `fusion_gateway_fair_queue_waiters{mode}`, `fusion_gateway_fair_queue_occupied{mode}`.
+- **Non-claim**: gateway-only dispatch ordering cannot provide VTC's per-decode continuous-batch fairness bound.
+- **Known limitation**: an active lease whose client process crashes without releasing holds its Redis slot until gateway restart; active-lease heartbeating is deferred.
+
+Surfaces gated: `/v1/chat/completions`, legacy `/v1/completions`, `/v1/messages` (native + bridged). Cloud-fallback output is never charged to the original local lease; cache hits settle with zero output charge.
+
+## Role aliases and model capabilities (#858/#859)
+
+`roles` and `model_capabilities` are raw-YAML namespaces loaded and validated at startup and on hot reload. Role candidates use qualified model IDs; `mlx-community/...` role/helper candidates bind deterministically to the lexicographically first configured `fusion-mlx` backend. `roles.<role>.overrides` is keyed by authenticated tenant ID, never client-supplied identity headers. Constraints include `requires_json_schema`, `supports_image_input`, `max_tokens`, `context_window`, and `web_grounding`.
+
+`model_capabilities` declares per-model `supports_json_schema`, `supports_json_object`, `supports_grammar`, `structured_output_backend` (`openai`, `xgrammar`, `outlines`, `gbnf`, or `prompt_only`), `repair_model`, and role-constraint metadata. Advertise grammar backends only after backend verification. An optional source-model `repair_model` selects the centralized helper used after invalid prompt-only output; it must resolve to another configured model without cycles. Role selection and helper repair preserve API-key allowlists, backend access, shell tenant policy, privacy, PII, and token-budget enforcement. Invalid or unknown roles/backends fail validation visibly.
+
+Structured output uses at most two provider attempts across retry, helper repair, and role failover. Structured streaming is rejected before dispatch. See README “Role aliases and structured output” for example configuration and response contracts.
+>>>>>>> feat/858-859-role-structured
 
 ## 环境变量覆盖
 
@@ -65,5 +91,6 @@ When a cloud circuit breaker is open, the router may fall back to the local `fus
 
 - config.Load 启动即拒绝占位密钥（`fg-*`、`*-change-me`、`your-*-key`）。
 - `persistence.enabled` 翻转经热更新无效，必须重启。
+- `routing.telemetry` 默认关闭，配置变更需重启。启用后要求 `hardware.mlx_metrics.url` 使用 loopback 地址，按端口读取 `/tmp/fusion-mlx-route-snapshot-<port>.bin` 和 `/tmp/fusion-mlx-route-events-<port>.sock`。`stale_ms` 默认 250；每次路由决策都重验快照时效，过期、无效或缺失时使用已采集的 HTTP 遥测，不在决策热路径同步等待 HTTP。后台采集与 UDS 转换事件负责真实 `/metrics` 回退，不伪造未发布字段。
 - `start.sh` 启动及蓝绿 handover 前用 `--check-config` 严格只读预检活动配置：重复键等错误直接显示键名和行号并 exit 78，不恢复、不隔离、不刷新 `config.yaml.lastgood`。正常服务启动及热重载才从 last-good 恢复损坏文件，并将其隔离为 `config.yaml.corrupt-<timestamp>`。
 - 容器部署用 `config.container.yaml`（auth 关、0.0.0.0），生产切勿原样上公网。

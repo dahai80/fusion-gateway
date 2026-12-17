@@ -107,8 +107,27 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // strip "backend/model" qualified prefixes BEFORE allowlist/routing so
     // the engine and the upstream both see the bare id. The original form
     // is stamped into the request log (ModelMapped).
-    modelIdent := s.resolveModelIdentity(req.Model)
-    if modelIdent.Bare != req.Model {
+    roleDefinition := config.RoleConfig{}
+    roleAlias := req.Model
+    isRole := strings.HasPrefix(roleAlias, "role:")
+    var roleErr error
+    modelIdent, roleErr := s.resolveRole(ctx, req.Model)
+    if roleErr != nil {
+        writeRoleResolutionError(w, roleErr)
+        return
+    }
+    if isRole {
+        if snap := s.snapshot(); snap != nil {
+            roleDefinition = snap.Config.Roles[req.Model]
+        }
+        if entry := middleware.GetRequestLog(ctx); entry != nil {
+            entry.Role = req.Model
+            entry.RolePrimary = roleDefinition.Primary
+            entry.FinalModel = modelIdent.Qualified()
+            entry.FallbackUsed = modelIdent.Qualified() != roleDefinition.Primary
+        }
+    }
+    if modelIdent.Bare != req.Model || isRole {
         req.Model = modelIdent.Bare
         stampModelIdentity(r, modelIdent)
     }
@@ -209,6 +228,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
     budget := s.tokEngine.EstimateBudget(inputTokens, req.MaxTokens, req.Model, req.Tools != nil, req.Stream)
     ctx = tokenizer.WithTokenBudget(ctx, budget)
+    ctx = harnessWithStart(ctx, time.Now())
+    if !s.preLLMHarness(ctx, w, r, &req, budget) {
+        return
+    }
 
     // RC3: reject oversized requests before the cloud call instead of letting the
     // cloud model 400 (ContextWindowExceededError) and masking it as a 502.
@@ -237,6 +260,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             SpaceID:      adapter.SpaceIDFromContext(ctx),
             HarnessState: harnessStateFromReq(r),
             TierHint:     tierHintFromReq(r),
+            Role:         canaryRoleHeader(r.Header.Get("X-Agent-Role")),
         }
         routeReq.EscalationFailures, routeReq.LastErrorCode, routeReq.LastErrorClass = escalationFromReq(r)
         routeReq.DeadlineMS = deadlineFromReq(r)
@@ -301,7 +325,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
     observability.RecordRouteDecision(string(decision.Backend), decision.Reason)
 
-    if !s.checkBackendAccess(w, r, string(decision.Backend)) {
+    backendForAccess := string(decision.Backend)
+    if isRole {
+        backendForAccess = modelIdent.Backend
+    }
+    if !s.checkBackendAccess(w, r, backendForAccess) {
         return
     }
 
@@ -338,17 +366,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         // engine (FUSION_LORA_INPLACE_SWAP=1 = ms-scale, no base reload).
         if decision.Adapter != "" {
             req.Adapters = decision.Adapter
-            // #834: carry the canary outcome on the request context so the
-            // outbound fusion-mlx call is stamped with X-Fusion-Adapter-Id +
-            // X-Fusion-Canary-Group (eval verdict attribution).
-            if variant, ok := strings.CutPrefix(decision.Reason, "canary_"); ok {
-                ctx = adapter.WithCanarySelection(ctx, decision.Adapter, variant)
-            }
             slog.Info("lora adapter hot-swap on local backend",
                 "adapter", decision.Adapter,
                 "model", req.Model,
                 "reason", decision.Reason,
             )
+        }
+        // #834/#843: carry the selected canary revision for both variants.
+        // Stable controls report the revision they compare against but leave
+        // req.Adapters empty so fusion-mlx keeps the base model mounted.
+        if decision.CanaryGroup != "" {
+            ctx = canaryDecisionContext(ctx, decision)
+        } else if decision.Adapter != "" {
+            if variant, ok := strings.CutPrefix(decision.Reason, "canary_"); ok {
+                ctx = adapter.WithCanarySelection(ctx, decision.Adapter, variant)
+            }
         }
 
     case router.ClusterBackend:
@@ -387,6 +419,32 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         }
     }
 
+    var structuredSchema []byte
+    if isJSONSchemaRequest(req.ResponseFormat) {
+        ctx = withExactCacheBypass(ctx)
+        w.Header().Set("X-Cache", "BYPASS")
+        structuredFormat, schemaText, structuredErr := normalizeStructuredRequest(req.ResponseFormat, capabilityForModel(s.snapshot().Config, modelIdent), req.Messages)
+        if structuredErr != nil {
+            slog.Warn("structured request rejected", "model", modelIdent.Qualified(), "error", structuredErr)
+            writeTypedGatewayError(w, http.StatusBadRequest, "invalid_structured_schema", structuredErr.Error())
+            return
+        }
+        req.ResponseFormat = structuredFormat
+        req.Messages = appendStructuredInstruction(req.Messages, []byte(schemaText), false)
+        structuredSchema = []byte(schemaText)
+        ctx = withStructuredRepairResolver(ctx, s.structuredRepairResolver, modelIdent.Qualified())
+        if req.Stream {
+            slog.Warn("structured streaming rejected before provider dispatch", "model", modelIdent.Qualified())
+            writeTypedGatewayError(w, http.StatusBadRequest, "structured_stream_unsupported", "json_schema streaming requires a validated buffered response; retry with stream=false")
+            return
+        }
+    }
+
+    if isRole {
+        w.Header().Set("X-Gateway-Model", modelIdent.Qualified())
+        provider = newRoleProvider(s, roleAlias, modelIdent, provider, decision, w)
+    }
+
     if spaceID := adapter.SpaceIDFromContext(ctx); spaceID != "" {
         s.router.RecordAffinity(spaceID, provider.Name())
     }
@@ -410,19 +468,38 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // held for the whole inference; 429 on queue_timeout keeps the local box
     // from being overrun when cloud is off. Engine stays pure (no blocking).
     if decision.Backend == router.LocalBackend {
-        // #159: derive the 3-tier admission class. The bound tenant's Tier tag
-        // wins (a tenant flagged "heavy" is admitted at heavy priority); else
-        // a coarse heuristic from the request (streaming + a large-model hint
-        // => heavy, embeddings/light chat => light, default general). The
-        // tier only matters when the opt-in TierQueue is configured; the
-        // single-tier slotQueue ignores it.
-        tier := router.TierForRequest(coarseIntent{stream: req.Stream, model: req.Model}, tenantTierFromContext(ctx))
-        if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
-            slog.Warn("local slot queue rejected request", "reason", err.Error(), "model", req.Model)
+        // #847: when fair dispatch is enabled it is THE single local wait
+        // layer — the request enqueues once at the fair-dispatch point and its
+        // max_concurrent (or the shared Redis active count) is the local
+        // concurrency bound. Waiting in the fair queue while ALSO holding a
+        // #102/#159 slot lease would hold a second local-slot lease while
+        // waiting and hide remote candidates behind local slots. The tier
+        // wait is skipped here; RPM/TPM/KV admission upstream is untouched.
+        if s.router.LocalFairQueue() == nil {
+            // #159: derive the 3-tier admission class. The bound tenant's Tier tag
+            // wins (a tenant flagged "heavy" is admitted at heavy priority); else
+            // a coarse heuristic from the request (streaming + a large-model hint
+            // => heavy, embeddings/light chat => light, default general). The
+            // tier only matters when the opt-in TierQueue is configured; the
+            // single-tier slotQueue ignores it.
+            tier := router.TierForRequest(coarseIntent{stream: req.Stream, model: req.Model}, tenantTierFromContext(ctx))
+            if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
+                slog.Warn("local slot queue rejected request", "reason", err.Error(), "model", req.Model)
+                writeQueue429(w, err)
+                return
+            } else {
+                defer release()
+            }
+        }
+        lease, err := s.acquireFairDispatch(ctx, fairPromptTokens(ctx))
+        if err != nil {
+            slog.Warn("fair local dispatch rejected request", "reason", err.Error(), "model", req.Model)
             writeQueue429(w, err)
             return
-        } else {
-            defer release()
+        }
+        if lease != nil {
+            defer lease.Release()
+            ctx = withFairDispatch(ctx, lease)
         }
     }
 
@@ -516,7 +593,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         if requestsExactCacheBypass(r) {
             ctx = withExactCacheBypass(ctx)
         }
-        s.handleNonStreamChat(ctx, w, provider, &req, decision, budget, start, tenant)
+        if len(structuredSchema) > 0 {
+            s.handleNonStreamChat(ctx, w, provider, &req, decision, budget, start, tenant, structuredSchema)
+        } else {
+            s.handleNonStreamChat(ctx, w, provider, &req, decision, budget, start, tenant)
+        }
     }
     if tapCap != nil {
         s.emitRolloutTapRecord(&req, tapCap, start, adoptRolloutHeaderID(r.Header))
@@ -820,11 +901,13 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         if ctx.Err() != nil {
             slog.Info("stream chat establish aborted by client disconnect, skipping failure record and overflow",
                 "provider", provider.Name(), "model", req.Model, "error", err, "ctx_err", ctx.Err())
+            s.recordCanaryTerminal(decision, req, false, ctx.Err(), "incomplete")
             // #568: the aborted request may have been the half-open probe —
             // release the slot or recovery starves until the window expires.
             if decision.Backend == router.LocalBackend {
                 s.router.ReleaseProbe(string(decision.Backend))
             }
+            s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, true, "client_canceled")
             return
         }
         // RR4: ErrLocalSlotFull is an expected diversion (local hard cap
@@ -848,6 +931,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                 // #568: request never reaches local — release the probe slot.
                 s.router.ReleaseProbe(string(decision.Backend))
                 s.stampRouteInfo(ctx, req, decision, provider.Name())
+                s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
                 http.Error(w, `{"error":{"message":"local slot cap reached and the multimodal request cannot be diverted to the text-only cloud default (routing.fallback.cloud_default); configure routing.multimodal.cloud_backend + cloud_model or raise routing.local_priority.max_concurrent","type":"server_error"}}`, http.StatusServiceUnavailable)
                 return
             }
@@ -862,9 +946,11 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
             }
             slog.Error("RR4 stream cloud diversion failed: no cloud provider available", "model", req.Model)
             s.stampRouteInfo(ctx, req, decision, provider.Name())
+            s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
             writeChatFailedError(ctx, w, "Stream chat failed", err)
             return
         }
+        s.recordCanaryTerminal(decision, req, true, err, "")
         slog.Error("stream chat failed", "provider", provider.Name(), "error", err)
         observability.RecordRequest(string(decision.Backend), req.Model, "error")
         s.recordOutcome(decision.Backend, decision.NodeID, false)
@@ -888,6 +974,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                 s.recordCloudOverflowEvent("ceiling_reached", string(decision.Backend), "", req.Model, 0)
                 s.stampRouteInfo(ctx, req, decision, provider.Name())
                 http.Error(w, `{"error":{"message":"cloud overflow daily cost ceiling reached (routing.fallback.overflow.cost_ceiling) and the local backend also failed","type":"server_error"}}`, http.StatusServiceUnavailable)
+                s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
                 return
             } else {
                 // #389: multimodal + no cloud VLM configured → diverting would
@@ -925,6 +1012,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         // error_message all empty) — the non-stream path stamps at its error
         // exit, the stream path did not.
         s.stampRouteInfo(ctx, req, decision, provider.Name())
+        s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
         writeChatFailedError(ctx, w, "Stream chat failed", err)
         return
     }
@@ -1159,15 +1247,26 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     }
 
 streamDone:
+    if ctx.Err() != nil || endReason == "write_failed" {
+        s.recordCanaryTerminal(decision, req, false, nil, "")
+    } else if endReason == "watchdog_tripped" {
+        s.recordCanaryTerminal(decision, req, true, context.DeadlineExceeded, "watchdog_tripped")
+    } else if !sawFinishReason && endReason == "ch_closed_no_done" {
+        s.recordCanaryTerminal(decision, req, true, errors.New("upstream closed without terminal marker"), "incomplete")
+    } else {
+        s.recordCanaryTerminal(decision, req, true, nil, "")
+    }
+    if endReason == "ch_closed_no_done" && sawFinishReason {
+        endReason = "done"
+    }
+    observeFairOutput(ctx, outputTokens)
+    settleFairOutput(ctx, streamUsageComplete(sawFinishReason, endReason))
     // #363 F3: the channel closed. A stream that completed with a finish_reason
     // chunk (or an explicit [DONE] sentinel from parseSSEStream) is a clean
     // end — label it "done" so summaries no longer show the misleading
     // "ch_closed_no_done" for healthy streams (617 log lines conflated clean
     // completion with truncation). Only a close with neither sentinel keeps
     // "ch_closed_no_done" and is relabeled "incomplete" below.
-    if endReason == "ch_closed_no_done" && sawFinishReason {
-        endReason = "done"
-    }
     // F4 timing summary (mirrors /v1/messages #81): one INFO per stream so a
     // "response stopped arriving" recurrence is diagnosable as upstream stall
     // (watchdog_tripped / long last_chunk_idle) vs client cancel (H-A vs H-B).
@@ -1198,6 +1297,7 @@ streamDone:
     // blind to exactly the streams users abandon.
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         stampTimingMetrics(logEntry, timing, outputTokens, float64(time.Since(start))/float64(time.Millisecond))
+        s.recordRoleLatency(config.ResolvedModel{Backend: provider.Name(), Bare: req.Model}, logEntry.TTFT)
     }
     observability.RecordLatencyMetrics(string(decision.Backend), req.Model,
         timing.ttftMS()/1000, timing.tpotMS()/1000)
@@ -1211,6 +1311,11 @@ streamDone:
     // record a stall + RecordFailure below so a repeatedly-dead local trips its
     // breaker. clean completion falls through to usage + [DONE] + success.
     if ctx.Err() != nil || endReason == "write_failed" {
+        errorClass := endReason
+        if ctx.Err() != nil {
+            errorClass = "client_canceled"
+        }
+        s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, outputTokens, true, errorClass)
         // #568: client gone mid-stream — no Record* will pair with the probe
         // reservation taken at dispatch; release it so recovery is not starved.
         if decision.Backend == router.LocalBackend {
@@ -1252,6 +1357,13 @@ streamDone:
             "provider", provider.Name(), "model", req.Model, "chunks", chunkCount)
         observability.RecordRequest(string(decision.Backend), req.Model, "incomplete")
         s.recordOutcome(decision.Backend, decision.NodeID, false)
+        // #844: durably record the partial attempt with zero billable usage
+        // and mark the context so the follow-up recordAndCharge cannot
+        // settle estimated truncation as exact usage. The journal record
+        // stays incomplete until an authoritative reconciliation replaces
+        // its usage (upstream blocker: fusion-mlx#1985 exact aborted usage).
+        s.commitIncompleteAttempt(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, "incomplete")
+        ctx = context.WithValue(ctx, attemptJournalIncompleteKey{}, true)
     } else {
         observability.RecordRequest(string(decision.Backend), req.Model, "success")
         s.recordOutcome(decision.Backend, decision.NodeID, true)
@@ -1276,12 +1388,17 @@ streamDone:
     }
 
     // Cost tracking for stream (#159: record + charge quota in one sink)
+    errorClass := endReason
+    if errorClass == "done" {
+        errorClass = ""
+    }
+    s.emitHarnessPost(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, false, errorClass)
     s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
     // #805 stage 2: feed the warm-prefix table from the stream's cache hits.
     s.recordWarmPrefix(ctx, req.Model, cachedTokens)
 }
 
-func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter, provider adapter.Provider, req *adapter.ChatRequest, decision *router.RouteDecision, budget tokenizer.TokenBudget, start time.Time, tenantName string) {
+func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter, provider adapter.Provider, req *adapter.ChatRequest, decision *router.RouteDecision, budget tokenizer.TokenBudget, start time.Time, tenantName string, structuredSchema ...[]byte) {
     // #734: X-Cache: bypass (bench hygiene, fusion-bench #47) — neither the
     // exact-key cache nor the semantic cache may read or store for this
     // request. Leaving cacheKey empty disables every store site below; the
@@ -1290,11 +1407,23 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     if bypass {
         w.Header().Set("X-Cache", "BYPASS")
     }
-    // Cache lookup
+    // Cache lookup. #843: canary identity (role/adapter/group/generation)
+    // participates in the exact cache key and disables the semantic cache —
+    // a canary generation's response must never serve stable traffic through
+    // any cache or coalescer path, and vice versa.
+    canaryIdentity := canaryCacheIdentity(decision)
     var cacheKey string
-    if s.cache != nil && !bypass && s.cacheModelCacheable(req.Model) {
-        cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
-            "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop)
+    if s.cache != nil && !bypass && len(structuredSchema) == 0 && s.cacheModelCacheable(req.Model) {
+        // Plain decisions keep the pre-#843 key byte-identical (external
+        // key computation must still hit); canary decisions extend it.
+        if canaryIdentity != "" {
+            cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
+                "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop,
+                "canary", canaryIdentity)
+        } else {
+            cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
+                "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop)
+        }
         if cached, ok := s.cache.Get(cacheKey); ok {
             slog.Debug("cache hit for non-stream chat", "model", req.Model)
             // #log-model: stamp route info even on cache hits — the request
@@ -1315,6 +1444,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             w.Header().Set("X-Cache", "HIT")
             w.Header().Set("X-Route-Decision", fmt.Sprintf("%s:%s", decision.Backend, decision.Reason))
             w.Header().Set("X-Token-Budget", fmt.Sprintf("%d", budget.TotalBudget))
+            // #847: a cache hit consumes no engine work — settle the fair
+            // lease with zero output charge (cached usage was already
+            // accounted on the original request).
+            settleFairOutput(ctx, true)
             _, _ = w.Write(cached)
             return
         }
@@ -1339,6 +1472,8 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // default-path dedup behavior is unchanged.
     semanticSkip := semanticCacheOptedOut(ctx) ||
         (req.Temperature != nil && *req.Temperature > 0) ||
+        canaryIdentity != "" || // #843: canary generations are not semantically cacheable
+        len(structuredSchema) > 0 ||
         !s.cacheModelCacheable(req.Model) // #829: per-model cache allowlist
     semanticKey := semanticCacheKey{}
     if !semanticSkip {
@@ -1360,6 +1495,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             w.Header().Set("X-Semantic-Cache", "HIT")
             w.Header().Set("X-Route-Decision", fmt.Sprintf("%s:%s", decision.Backend, decision.Reason))
             w.Header().Set("X-Token-Budget", fmt.Sprintf("%d", budget.TotalBudget))
+            // #847: semantic cache hit consumes no engine work — settle the
+            // fair lease with zero output charge.
+            settleFairOutput(ctx, true)
             _, _ = w.Write(cached)
             return
         }
@@ -1376,8 +1514,14 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // A4 cloud fallback below, and genuine upstream faults surface to the
     // client immediately. Cloud keeps the retry wrapper (headers arrive
     // before the first token; a cloud header timeout IS a transient fault).
-    if decision.Backend != router.LocalBackend {
+    if decision.Backend != router.LocalBackend && len(structuredSchema) == 0 {
         chatFn = middleware.RetryChat(s.cfg.Config.Routing.Retry, chatFn)
+    }
+    if len(structuredSchema) > 0 {
+        ctx = withStructuredAttemptBudget(ctx)
+        chatFn = func(ctx context.Context, request *adapter.ChatRequest) (*adapter.ChatResponse, error) {
+            return executeStructuredChat(ctx, request, provider.Chat, structuredSchema[0])
+        }
     }
 
     // R2: coalesce the upstream fetch per cache key so N concurrent same-key
@@ -1395,6 +1539,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             if e != nil {
                 return
             }
+            // The leader returns through the cache re-check below, bypassing
+            // the ordinary terminal recorder. Its upstream generation is the
+            // only independent evidence; cache-served waiters record nothing.
+            s.recordCanaryTerminal(decision, req, true, nil, "")
             // #510: an empty-content response is never published to either
             // cache — the leader still serves it to its own caller, but the
             // coalesced waiters re-check the cache, miss, and fetch fresh.
@@ -1452,6 +1600,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             }
             w.Header().Set("X-Route-Decision", fmt.Sprintf("%s:%s", decision.Backend, decision.Reason))
             w.Header().Set("X-Token-Budget", fmt.Sprintf("%d", budget.TotalBudget))
+            // #847: coalesced cache hit consumes no engine work — settle the
+            // fair lease with zero output charge.
+            settleFairOutput(ctx, true)
             _, _ = w.Write(cached)
             return
         }
@@ -1473,9 +1624,11 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         if ctx.Err() != nil {
             slog.Info("chat aborted by client cancel/deadline, skipping breaker failure record and overflow",
                 "provider", provider.Name(), "model", req.Model, "error", err, "ctx_err", ctx.Err())
+            s.recordCanaryTerminal(decision, req, false, ctx.Err(), "incomplete")
             if decision.Backend == router.LocalBackend {
                 s.router.ReleaseProbe(string(decision.Backend))
             }
+            s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, true, "client_canceled")
             return
         }
         // RR4: ErrLocalSlotFull from the adapter is an expected diversion
@@ -1503,7 +1656,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // surfaces, no cloud call); cost_ceiling caps the daily overflow spend
         // with an explicit error instead of a silent fallback to the broken
         // local backend; every overflow lands in fg_gateway_events.
-        if decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend {
+        if (decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend) && len(structuredSchema) == 0 {
+            if !slotFull {
+                s.recordCanaryTerminal(decision, req, true, err, "")
+            }
             ov := s.overflowConfig(ctx)
             now := time.Now()
             if !ov.Enabled {
@@ -1516,6 +1672,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                 s.recordCloudOverflowEvent("ceiling_reached", string(decision.Backend), "", req.Model, 0)
                 s.stampRouteInfo(ctx, req, decision, provider.Name())
                 http.Error(w, `{"error":{"message":"cloud overflow daily cost ceiling reached (routing.fallback.overflow.cost_ceiling) and the local backend also failed","type":"server_error"}}`, http.StatusServiceUnavailable)
+                s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
                 return
             } else {
                 // #389: multimodal + no cloud VLM configured → same fail-closed
@@ -1577,7 +1734,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                             if s.latencyTracker != nil {
                                 s.latencyTracker.Record(fallbackProvider.Name(), duration)
                             }
-                            s.recordAndCharge(ctx, "cloud", req.Model, budget.InputTokens, fallbackResp.Usage.CompletionTokens)
+                            s.recordLLMAndCharge(ctx, "cloud", req.Model, budget.InputTokens, fallbackResp.Usage.CompletionTokens)
                             if s.cache != nil && cacheKey != "" && cacheWorthyChatResponse(fallbackResp) {
                                 if respData, marshalErr := json.Marshal(fallbackResp); marshalErr == nil {
                                     s.cache.Set(cacheKey, respData)
@@ -1592,6 +1749,12 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                             if s.cache != nil && !exactCacheBypassed(ctx) {
                                 w.Header().Set("X-Cache", "MISS")
                             }
+                            // #847: the fallback generation is cloud work — its
+                            // output tokens must not be charged to the original
+                            // local fair lease. Settle the local lease here with
+                            // no output charge; cloud usage is accounted in the
+                            // cloud metrics above.
+                            settleFairOutput(ctx, true)
                             _ = json.NewEncoder(w).Encode(fallbackResp)
                             return
                         }
@@ -1605,6 +1768,28 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // #log-model: stamp route info on the failure path too — a 502 log
         // must still show which model/backend was attempted (was blank "-").
         s.stampRouteInfo(ctx, req, decision, provider.Name())
+        var structuredErr *StructuredOutputError
+        if errors.As(err, &structuredErr) {
+            w.Header().Set("Content-Type", "application/json")
+            w.WriteHeader(http.StatusUnprocessableEntity)
+            _ = json.NewEncoder(w).Encode(map[string]any{
+                "error": "schema_validation_failed",
+                "type": "structured_output_invalid",
+                "code": "schema_validation_failed",
+                "raw": structuredErr.Raw,
+            })
+            return
+        }
+        if errors.Is(err, errRoleCandidatesExhausted) {
+            writeRoleResolutionError(w, err)
+            return
+        }
+        abort := ctx.Err() != nil
+        errorClass := "upstream_error"
+        if abort {
+            errorClass = "client_canceled"
+        }
+        s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, abort, errorClass)
         writeChatFailedError(ctx, w, "Chat failed", failErr)
         return
     }
@@ -1617,6 +1802,8 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         observability.RecordTokens("output", string(decision.Backend), resp.Usage.CompletionTokens)
     }
     s.recordOutcome(decision.Backend, decision.NodeID, true)
+    s.recordCanaryTerminal(decision, req, true, nil, "")
+    s.recordRoleLatency(config.ResolvedModel{Backend: provider.Name(), Bare: req.Model}, float64(duration)/float64(time.Millisecond))
 
     // Update request log with model/channel/token details
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
@@ -1641,7 +1828,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     }
 
     // Cost tracking (#159: record + charge quota in one sink)
-    s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, resp.Usage.CompletionTokens)
+    observeFairOutput(ctx, resp.Usage.CompletionTokens)
+    settleFairOutput(ctx, true)
+    s.recordLLMAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, resp.Usage.CompletionTokens)
 
     // Cache store. #400: the successful response also lands in the semantic
     // cache keyed by prompt embedding (miss path already embedded the prompt;
@@ -1739,6 +1928,10 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 
     budget := s.tokEngine.EstimateBudget(inputTokens, chatReq.MaxTokens, chatReq.Model, chatReq.Tools != nil, chatReq.Stream)
     ctx = tokenizer.WithTokenBudget(ctx, budget)
+    ctx = harnessWithStart(ctx, time.Now())
+    if !s.preLLMHarness(ctx, w, r, &chatReq, budget) {
+        return
+    }
 
     // RC3: reject oversized requests before the cloud call instead of letting the
     // cloud model 400 (ContextWindowExceededError) and masking it as a 502.
@@ -1750,6 +1943,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         Model:        chatReq.Model,
         Text:         textContent,
         Stream:       chatReq.Stream,
+        Role:         canaryRoleHeader(r.Header.Get("X-Agent-Role")),
         HarnessState: harnessStateFromReq(r),
         TierHint:     tierHintFromReq(r),
     }
@@ -1795,6 +1989,16 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
             return
         }
         provider = p
+        if decision.Adapter != "" {
+            chatReq.Adapters = decision.Adapter
+        }
+        if decision.CanaryGroup != "" {
+            ctx = canaryDecisionContext(ctx, decision)
+        } else if decision.Adapter != "" {
+            if variant, ok := strings.CutPrefix(decision.Reason, "canary_"); ok {
+                ctx = adapter.WithCanarySelection(ctx, decision.Adapter, variant)
+            }
+        }
     default:
         provider = s.resolveCloudProvider(decision, &chatReq, w)
         if provider == nil {
@@ -1807,6 +2011,21 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     tenant := "anonymous"
     if kc := middleware.GetAuthKeyConfig(r.Context()); kc != nil && kc.Name != "" {
         tenant = kc.Name
+    }
+    // #847: legacy /v1/completions must pass the same fair local dispatch gate
+    // as /v1/chat/completions — otherwise admitted work bypasses weighted
+    // accounting and queue caps entirely on this surface.
+    if decision.Backend == router.LocalBackend {
+        lease, err := s.acquireFairDispatch(ctx, fairPromptTokens(ctx))
+        if err != nil {
+            slog.Warn("fair local dispatch rejected legacy completion", "reason", err.Error(), "model", chatReq.Model)
+            writeQueue429(w, err)
+            return
+        }
+        if lease != nil {
+            defer lease.Release()
+            ctx = withFairDispatch(ctx, lease)
+        }
     }
     if chatReq.Stream {
         s.handleStreamChat(ctx, w, provider, &chatReq, decision, budget, start)
@@ -1861,14 +2080,14 @@ func stampCachedUsage(ctx context.Context, cached []byte) {
 // it was freshly generated, so the quota charge applies on hits too —
 // matching the stream path, which never serves from cache.
 func (s *Server) meterCachedServed(ctx context.Context, cached []byte, backend, model string) {
-    if s.costTracker == nil || len(cached) == 0 {
+    if len(cached) == 0 {
         return
     }
     var resp adapter.ChatResponse
     if err := json.Unmarshal(cached, &resp); err != nil {
         return
     }
-    s.recordAndCharge(ctx, backend, model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+    s.recordLLMAndCharge(ctx, backend, model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
 }
 
 // cacheWorthyChatResponse reports whether a successful response carries

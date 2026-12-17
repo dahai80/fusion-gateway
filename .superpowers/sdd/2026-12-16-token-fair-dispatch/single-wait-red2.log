@@ -1,0 +1,6 @@
+=== RUN   TestFairQueueIsTheOnlyLocalWaitLayerWhenEnabled
+    fair_dispatch_test.go:165: fair waiters = 0, want 1: request must wait at the fair-dispatch point, not hold a second local-slot lease
+--- FAIL: TestFairQueueIsTheOnlyLocalWaitLayerWhenEnabled (2.03s)
+FAIL
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/server	4.046s
+FAIL

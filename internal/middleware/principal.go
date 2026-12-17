@@ -21,6 +21,7 @@ type Principal struct {
     IsMaster     bool
     OIDCClaims   jwt.MapClaims
     OIDCToken    string
+    Identity     string
     Role         Role
     Team         *TeamInfo
     ModelModules []string
@@ -55,6 +56,9 @@ func EnsurePrincipal(ctx context.Context) (context.Context, *Principal) {
 }
 
 func (p *Principal) Subject() string {
+    if p.Identity != "" {
+        return p.Identity
+    }
     if p.OIDCClaims != nil {
         if sub, ok := p.OIDCClaims["sub"].(string); ok {
             return sub

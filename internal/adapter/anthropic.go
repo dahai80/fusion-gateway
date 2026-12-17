@@ -70,6 +70,35 @@ type AnthropicContentBlock struct {
     IsError     bool        `json:"is_error,omitempty"`
     Thinking string `json:"thinking,omitempty"`
     Signature string `json:"signature,omitempty"`
+    Data string `json:"data,omitempty"`
+}
+
+func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
+    type alias AnthropicContentBlock
+    raw, err := json.Marshal(alias(b))
+    if err != nil {
+        return nil, err
+    }
+    if b.Type != "text" && b.Type != "thinking" {
+        return raw, nil
+    }
+    var fields map[string]json.RawMessage
+    if err := json.Unmarshal(raw, &fields); err != nil {
+        return nil, err
+    }
+    if b.Type == "text" {
+        if _, ok := fields["text"]; !ok {
+            fields["text"] = json.RawMessage(`""`)
+        }
+    } else {
+        if _, ok := fields["thinking"]; !ok {
+            fields["thinking"] = json.RawMessage(`""`)
+        }
+        if _, ok := fields["signature"]; !ok {
+            fields["signature"] = json.RawMessage(`""`)
+        }
+    }
+    return json.Marshal(fields)
 }
 
 type AnthropicImageSource struct {
@@ -145,6 +174,7 @@ type AnthropicResponse struct {
     StopReason   string                  `json:"stop_reason"`
     StopSequence *string                 `json:"stop_sequence,omitempty"`
     Usage        AnthropicUsage          `json:"usage"`
+    UpstreamMessageStop bool             `json:"-"`
 }
 
 type AnthropicUsage struct {
@@ -377,8 +407,9 @@ func (p *AnthropicProvider) Messages(ctx context.Context, req *AnthropicRequest)
     }
     defer resp.Body.Close()
     if resp.StatusCode != http.StatusOK {
-        respBody := ReadErrorBody(resp)
-        return nil, fmt.Errorf("anthropic messages returned status %d: %s", resp.StatusCode, anthropicErrorFromBody(respBody))
+        httpErr := extractUpstreamError(resp)
+        slog.Error("anthropic messages upstream returned error", "status", resp.StatusCode, "request_id", httpErr.RequestID)
+        return nil, httpErr
     }
     var antResp AnthropicResponse
     if err := json.NewDecoder(LimitResponseReader(resp.Body)).Decode(&antResp); err != nil {
@@ -404,9 +435,10 @@ func (p *AnthropicProvider) StreamMessages(ctx context.Context, req *AnthropicRe
         return nil, fmt.Errorf("anthropic stream messages failed: %w", err)
     }
     if resp.StatusCode != http.StatusOK {
-        respBody := ReadErrorBody(resp)
+        httpErr := extractUpstreamError(resp)
         resp.Body.Close()
-        return nil, fmt.Errorf("anthropic stream messages returned status %d: %s", resp.StatusCode, anthropicErrorFromBody(respBody))
+        slog.Error("anthropic stream messages upstream returned error", "status", resp.StatusCode, "request_id", httpErr.RequestID)
+        return nil, httpErr
     }
     ch := make(chan AnthropicStreamEvent, 64)
     safego.Go("anthropic_stream", func() {
@@ -905,8 +937,14 @@ func AnthropicToOpenAI(resp *AnthropicResponse) *ChatResponse {
         }
     }
     finishReason := resp.StopReason
-    if finishReason == "end_turn" { finishReason = "stop" }
-    if finishReason == "tool_use" { finishReason = "tool_calls" }
+    switch finishReason {
+    case "end_turn", "stop_sequence":
+        finishReason = "stop"
+    case "max_tokens":
+        finishReason = "length"
+    case "tool_use":
+        finishReason = "tool_calls"
+    }
     message := map[string]interface{}{
         "role":    resp.Role,
         "content": textContent,

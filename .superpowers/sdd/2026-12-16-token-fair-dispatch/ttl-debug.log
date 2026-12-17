@@ -1,0 +1,6 @@
+=== RUN   TestFairIdentityExpiryPreservesPositiveDebt
+2026/12/16 19:30:43 INFO shared fair dispatch ledger constructed key=test:847:identity-expiry max_tenants=16
+2026/12/16 19:30:43 INFO shared fair token read key=test:847:identity-expiry:tokens tenant=tenant:team tokens=100
+--- PASS: TestFairIdentityExpiryPreservesPositiveDebt (0.01s)
+PASS
+ok  	github.com/fusion-gateway/fusion-gateway/internal/router	2.077s

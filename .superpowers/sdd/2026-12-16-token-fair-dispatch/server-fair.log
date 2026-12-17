@@ -1,0 +1,14 @@
+=== RUN   TestFairLegacyCompletionsUsesSharedLocalAdmission
+    fair_dispatch_test.go:36: legacy local completion bypassed fair admission: code=503 body={"error":{"message":"Cloud backend not available","type":"server_error"}}
+--- FAIL: TestFairLegacyCompletionsUsesSharedLocalAdmission (0.01s)
+=== RUN   TestFairNonStreamCloudFallbackSettlesLocalLeaseWithoutCloudOutput
+--- PASS: TestFairNonStreamCloudFallbackSettlesLocalLeaseWithoutCloudOutput (0.00s)
+=== RUN   TestFairTenantIdentitySurvivesAPIKeyRotation
+--- PASS: TestFairTenantIdentitySurvivesAPIKeyRotation (0.00s)
+=== RUN   TestFairStreamSettlesAfterCleanFinishReason
+--- PASS: TestFairStreamSettlesAfterCleanFinishReason (0.00s)
+=== RUN   TestFairDispatchContextObservesCumulativeUsageOnce
+--- PASS: TestFairDispatchContextObservesCumulativeUsageOnce (0.00s)
+FAIL
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/server	1.927s
+FAIL

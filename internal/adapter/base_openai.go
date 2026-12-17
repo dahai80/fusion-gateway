@@ -250,6 +250,7 @@ func (b *baseOpenAICompatible) baseListModels(ctx context.Context, vendorLabel s
         return nil, fmt.Errorf("%s create list models request: %w", vendorLabel, err)
     }
     setAuth(req)
+    InjectFusionHeaders(ctx, req)
 
     resp, err := b.httpClient.Do(req)
     if err != nil {

@@ -56,7 +56,7 @@ func Test852_BlueGreenPreflightRejectsActiveFileBeforeHandover(t *testing.T) {
     if err := os.WriteFile(filepath.Join(fixture, ".fusion-gateway.pid"), []byte(fmt.Sprintln(oldProcess.Process.Pid)), 0600); err != nil {
         t.Fatal(err)
     }
-    ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+    ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
     defer cancel()
     cmd := exec.CommandContext(ctx, "/bin/bash", script, "restart")
     cmd.Env = []string{

@@ -1,0 +1,69 @@
+=== RUN   TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare
+2026/12/16 19:55:54 INFO fair dispatch queue constructed mode=enforced max_concurrent=1 max_queue=64 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:55:54 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:55:54 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=0 candidates=2
+2026/12/16 19:55:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+    fair_queue_wiring_test.go:273: tenant standard acquire: fair queue timeout: no local slot freed in time
+panic: test timed out after 30s
+	running tests:
+		TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare (30s)
+
+goroutine 66 [running]:
+testing.(*M).startAlarm.func1()
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2802 +0x2cc
+created by time.goFunc
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/time/sleep.go:215 +0x38
+
+goroutine 1 [chan receive]:
+testing.(*T).Run(0xd6313fb3208, {0x104f57533?, 0x28764e900459be70?}, 0x105b63358)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2109 +0x3bc
+testing.runTests.func1(0xd6313fb3208)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2585 +0x40
+testing.tRunner(0xd6313fb3208, 0xd6313ff7c48)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2036 +0xc4
+testing.runTests({0x104f3e9e4, 0x28}, {0x104f542ee, 0x38}, 0xd6313df3698, {0x105c47200, 0x175, 0x175}, {0x8080808080755c18?, 0x104f1a53c?, ...})
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2583 +0x3f0
+testing.(*M).Run(0xd63140526e0)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2443 +0x578
+main.main()
+	_testmain.go:808 +0x80
+
+goroutine 50 [sync.WaitGroup.Wait]:
+sync.runtime_SemacquireWaitGroup(0xd6313e26ca8?, 0x80?)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/runtime/sema.go:114 +0x38
+sync.(*WaitGroup).Wait(0xd631402c890)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/sync/waitgroup.go:206 +0xa8
+github.com/fusion-gateway/fusion-gateway/internal/router.TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare(0xd6313fb3448)
+	/private/tmp/fg-all-fixes/internal/router/fair_queue_wiring_test.go:282 +0x284
+testing.tRunner(0xd6313fb3448, 0x105b63358)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2036 +0xc4
+created by testing.(*T).Run in goroutine 1
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2101 +0x3a8
+
+goroutine 51 [select]:
+github.com/fusion-gateway/fusion-gateway/internal/router.(*fairQueue).maintain(0xd6313fba500, {0x105b7b000, 0xd6313fa7680})
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:375 +0xf0
+github.com/fusion-gateway/fusion-gateway/internal/lifecycle.(*Worker).run.func1({0xd6313e85f18?, 0x10459b8ac?, 0x105c4dc80?}, 0xd6313fb7c20?, 0xd6313e85e78?, 0x104475690?, 0xd6313e85e78?, 0x10447570c?, {0x105b7b000?, 0xd6313fa7680?})
+	/private/tmp/fg-all-fixes/internal/lifecycle/worker.go:89 +0x68
+github.com/fusion-gateway/fusion-gateway/internal/lifecycle.(*Worker).run(0xd6314060b40, {0x105b7b000, 0xd6313fa7680}, 0xd631406ca30)
+	/private/tmp/fg-all-fixes/internal/lifecycle/worker.go:90 +0xc8
+created by github.com/fusion-gateway/fusion-gateway/internal/lifecycle.Start in goroutine 50
+	/private/tmp/fg-all-fixes/internal/lifecycle/worker.go:46 +0x118
+
+goroutine 52 [sleep]:
+time.Sleep(0x4e20)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/runtime/time.go:363 +0x150
+github.com/fusion-gateway/fusion-gateway/internal/router.(*fairQueue).dispatch(0xd6313fba500)
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:678 +0xec8
+github.com/fusion-gateway/fusion-gateway/internal/router.(*fairQueue).release(0xd6313fba500)
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:837 +0x34
+github.com/fusion-gateway/fusion-gateway/internal/router.(*fairLease).release(0xd6313e16ba0)
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:856 +0x150
+github.com/fusion-gateway/fusion-gateway/internal/router.(*FairLease).Release(...)
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:203
+github.com/fusion-gateway/fusion-gateway/internal/router.TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare.func2()
+	/private/tmp/fg-all-fixes/internal/router/fair_queue_wiring_test.go:276 +0xe0
+created by github.com/fusion-gateway/fusion-gateway/internal/router.TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare in goroutine 50
+	/private/tmp/fg-all-fixes/internal/router/fair_queue_wiring_test.go:266 +0x1cc
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/router	31.438s
+FAIL

@@ -1,0 +1,155 @@
+=== RUN   TestFairQueueProductionIdleWorkerStopsBeforeRedisClose
+2026/12/16 19:36:49 INFO session affinity initialized ttl=30m0s
+2026/12/16 19:36:49 INFO shared fair dispatch ledger constructed key=test:847:worker-stop max_tenants=4096
+2026/12/16 19:36:49 INFO fair dispatch queue constructed mode=enforced max_concurrent=1 max_queue=1024 max_per_tenant=64 queue_timeout=30s
+2026/12/16 19:36:49 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:36:49 INFO session affinity stopped
+2026/12/16 19:36:49 INFO lifecycle worker stopped worker=fair-dispatch-maintenance
+2026/12/16 19:36:49 INFO router engine shutdown complete
+--- PASS: TestFairQueueProductionIdleWorkerStopsBeforeRedisClose (0.00s)
+=== RUN   TestFairIdentityExpiryPreservesPositiveDebt
+2026/12/16 19:36:49 INFO shared fair dispatch ledger constructed key=test:847:identity-expiry max_tenants=16
+--- PASS: TestFairIdentityExpiryPreservesPositiveDebt (0.01s)
+=== RUN   TestFairRedisIdleExpiryCoversTokenAndWeightState
+2026/12/16 19:36:49 INFO shared fair dispatch ledger constructed key=test:847:expiry max_tenants=16
+--- PASS: TestFairRedisIdleExpiryCoversTokenAndWeightState (0.03s)
+=== RUN   TestFairMemorySelectAndChargeIsAtomic
+--- PASS: TestFairMemorySelectAndChargeIsAtomic (0.00s)
+=== RUN   TestFairMemoryCapacityRejectsSelectionWithoutNilPanic
+2026/12/16 19:36:49 ERROR fair tenant state cap reached; refusing new identity max_tenants=1
+--- PASS: TestFairMemoryCapacityRejectsSelectionWithoutNilPanic (0.00s)
+=== RUN   TestFairShadowObservationDoesNotChargeEnforcedDebt
+2026/12/16 19:36:49 INFO fair dispatch queue constructed mode=shadow max_concurrent=1 max_queue=1024 max_per_tenant=64 queue_timeout=1s
+2026/12/16 19:36:49 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:36:49 INFO fair dispatch lease settled tenant=tenant:a prompt_tokens=0 output_tokens=25 usage_complete=true
+2026/12/16 19:36:49 INFO fair dispatch lease settled tenant=tenant:b prompt_tokens=0 output_tokens=0 usage_complete=false
+--- PASS: TestFairShadowObservationDoesNotChargeEnforcedDebt (0.00s)
+=== RUN   TestFairReplicasShareRemoteCandidatesAndCapacity
+2026/12/16 19:36:49 INFO shared fair dispatch ledger constructed key=test:847:remote-candidates max_tenants=16
+2026/12/16 19:36:49 INFO fair dispatch queue constructed mode=enforced max_concurrent=2 max_queue=8 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:36:49 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:36:49 INFO shared fair dispatch ledger constructed key=test:847:remote-candidates max_tenants=16
+2026/12/16 19:36:49 INFO fair dispatch queue constructed mode=enforced max_concurrent=2 max_queue=8 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:36:49 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:36:49 INFO fair dispatch lease settled tenant=tenant:first-occupying prompt_tokens=0 output_tokens=0 usage_complete=false
+2026/12/16 19:36:49 INFO fair dispatch lease settled tenant=tenant:b prompt_tokens=100 output_tokens=0 usage_complete=false
+2026/12/16 19:36:49 INFO fair dispatch lease settled tenant=tenant:second-occupying prompt_tokens=0 output_tokens=0 usage_complete=false
+--- PASS: TestFairReplicasShareRemoteCandidatesAndCapacity (0.09s)
+=== RUN   TestFairTenantAcrossReplicasReceivesOneConfiguredShare
+2026/12/16 19:36:49 INFO shared fair dispatch ledger constructed key=test:847:replica-share max_tenants=16
+2026/12/16 19:36:49 INFO fair dispatch queue constructed mode=enforced max_concurrent=1 max_queue=4 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:36:49 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:36:49 INFO shared fair dispatch ledger constructed key=test:847:replica-share max_tenants=16
+2026/12/16 19:36:49 INFO fair dispatch queue constructed mode=enforced max_concurrent=1 max_queue=4 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:36:49 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:36:49 ERROR shared fair cancellation failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:50 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:50 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:50 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:50 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:51 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:51 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:51 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:51 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:52 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:52 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:52 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:52 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:53 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:53 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:53 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:53 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:54 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:54 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:54 ERROR shared fair maintenance failed error="shared fair expiry: redis: client is closed"
+2026/12/16 19:36:54 ERROR shared fair dispatch pump failed error="fair queue shared accounting unavailable: redis: client is closed"
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:occupying prompt_tokens=0 output_tokens=0 usage_complete=false
+--- PASS: TestFairTenantAcrossReplicasReceivesOneConfiguredShare (5.01s)
+=== RUN   TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare
+2026/12/16 19:36:54 INFO fair dispatch queue constructed mode=enforced max_concurrent=1 max_queue=64 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:36:54 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:36:54 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+    fair_queue_wiring_test.go:281: concurrent weighted service gold:standard = 400:400, want 600:200
+--- FAIL: TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare (0.00s)
+FAIL
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/router	6.726s
+FAIL

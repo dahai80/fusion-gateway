@@ -11,6 +11,7 @@ import (
     "sync"
     "time"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/httpx"
     "github.com/fusion-gateway/fusion-gateway/internal/logthrottle"
@@ -240,6 +241,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
             pr.Out.URL.Path = strings.TrimSuffix(target.Path, "/") + "/" + rest
             pr.Out.URL.RawPath = ""
             pr.Out.Host = target.Host
+            adapter.InjectFusionHeaders(r.Context(), pr.Out)
             // #199: identity-token plane — the caller's verified JWT IS the
             // upstream credential; the module re-verifies it against its own
             // JWKS (role-scoped). No api_key injection: the module's auth

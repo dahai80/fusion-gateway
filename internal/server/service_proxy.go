@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 	"github.com/fusion-gateway/fusion-gateway/internal/shell"
 )
@@ -72,6 +73,7 @@ func (s *Server) handleServiceRoute(name string, route config.ServiceRouteConfig
 		}
 		// Internal routing header never reaches platform services.
 		req.Header.Del(userTokenHeader)
+		adapter.InjectFusionHeaders(req.Context(), req)
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		r = s.wrapProxyBody(w, r)

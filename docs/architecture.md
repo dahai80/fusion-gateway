@@ -30,6 +30,8 @@ Preprocessing        tokenizer 计数、prompt 校验、参数默认值
         ▼
 Routing Engine       规则链 P0–P7 + 硬件负载感知（核心差异点）
         ▼
+Fair Dispatch        #847 加权 token 公平排队（admission 后排序，shadow/enforced）
+        ▼
 Adapter Pool         全后端统一接口（本地/私有化/云端）
         ▼
 MCP Gateway          MCP 集群工具注册、路由、token 预算

@@ -3,6 +3,7 @@ package server
 import (
     "context"
     "encoding/json"
+    "errors"
     "fmt"
     "io"
     "log/slog"
@@ -84,6 +85,14 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     antReq.MaxTokens = maxTokens
     budget := s.tokEngine.EstimateBudget(inputTokens, &maxTokens, antReq.Model, len(antReq.Tools) > 0, antReq.Stream)
     ctx = tokenizer.WithTokenBudget(ctx, budget)
+    ctx = harnessWithStart(ctx, time.Now())
+    harnessReq := adapter.AnthropicToOpenAIChatRequest(&antReq)
+    if !s.preLLMHarness(ctx, w, r, harnessReq, budget) {
+        return
+    }
+    compacted := adapter.OpenAIToAnthropic(harnessReq)
+    antReq.System = compacted.System
+    antReq.Messages = compacted.Messages
 
     // RC3: reject oversized requests before the cloud call instead of letting the
     // cloud model 400 (ContextWindowExceededError) and masking it as a 502.
@@ -137,8 +146,24 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     // §13.2/§13.4: alias/qualified-id resolution BEFORE the allowlist so
     // the key is authorized on the bare id that will actually run (an
     // alias cannot smuggle a disallowed model past CheckModelAllowlist).
-    modelIdent := s.resolveModelIdentity(antReq.Model)
-    if modelIdent.Bare != antReq.Model {
+    roleAlias := antReq.Model
+    isRole := strings.HasPrefix(roleAlias, "role:")
+    modelIdent, roleErr := s.resolveRole(ctx, antReq.Model)
+    if roleErr != nil {
+        writeRoleResolutionError(w, roleErr)
+        return
+    }
+    if isRole {
+        definition := s.snapshot().Config.Roles[roleAlias]
+        w.Header().Set("X-Gateway-Model", modelIdent.Qualified())
+        if entry := middleware.GetRequestLog(ctx); entry != nil {
+            entry.Role = roleAlias
+            entry.RolePrimary = definition.Primary
+            entry.FinalModel = modelIdent.Qualified()
+            entry.FallbackUsed = modelIdent.Qualified() != definition.Primary
+        }
+    }
+    if modelIdent.Bare != antReq.Model || isRole {
         antReq.Model = modelIdent.Bare
         stampModelIdentity(r, modelIdent)
     }
@@ -179,7 +204,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         decision = mmDecision
     } else {
         escFailures, escLastErr, escLastClass := escalationFromReq(r)
-        routeReq := &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r), EscalationFailures: escFailures, LastErrorCode: escLastErr, LastErrorClass: escLastClass, DeadlineMS: deadlineFromReq(r), RequestClass: requestClassFromReq(r), PrefixHash: prefixHashForText(textContent)}
+        routeReq := &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), Role: canaryRoleHeader(r.Header.Get("X-Agent-Role")), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r), EscalationFailures: escFailures, LastErrorCode: escLastErr, LastErrorClass: escLastClass, DeadlineMS: deadlineFromReq(r), RequestClass: requestClassFromReq(r), PrefixHash: prefixHashForText(textContent)}
         // #822: task-budget gate (soft header / hard action) before routing.
         if !s.taskBudgetAdmit(ctx, w, routeReq) {
             return
@@ -199,6 +224,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         return
     }
 
+    ctx = canaryDecisionContext(ctx, decision)
+    ctx = withCanaryRouteDecision(ctx, decision)
+
     slog.Info("anthropic messages route decision", "model", antReq.Model, "backend", string(decision.Backend), "reason", decision.Reason, "input_tokens", inputTokens)
 
     // #log-tokens: stamp model/route info on the request-log entry as soon as
@@ -211,7 +239,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         logEntry.ChannelType = string(decision.Backend)
     }
 
-    if !s.checkBackendAccess(w, r, string(decision.Backend)) {
+    backendForAccess := string(decision.Backend)
+    if isRole {
+        backendForAccess = modelIdent.Backend
+    }
+    if !s.checkBackendAccess(w, r, backendForAccess) {
         return
     }
 
@@ -237,6 +269,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         http.Error(w, `{"error":{"message":"No provider available","type":"server_error"}}`, http.StatusServiceUnavailable)
         return
     }
+    if isRole {
+        provider = newRoleProvider(s, roleAlias, modelIdent, provider, decision, w)
+    }
     // #log-tokens: record the resolved provider so both stream and non-stream
     // exits carry the channel in the request log.
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
@@ -255,6 +290,16 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
             return
         } else {
             defer release()
+        }
+        lease, err := s.acquireFairDispatch(ctx, fairPromptTokens(ctx))
+        if err != nil {
+            slog.Warn("fair anthropic dispatch rejected request", "reason", err.Error(), "model", antReq.Model)
+            writeQueue429(w, err)
+            return
+        }
+        if lease != nil {
+            defer lease.Release()
+            ctx = withFairDispatch(ctx, lease)
         }
     }
 
@@ -351,7 +396,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
             // message_* events (message_start on the first upstream chunk).
             bridge := newAnthropicSSEBridge(w)
             s.handleStreamChat(streamCtx, bridge, provider, chatReq, decision, budget, start)
-            bridge.Finalize()
+            if streamCtx.Err() == nil {
+                bridge.Finalize()
+            } else {
+                slog.Info("anthropic bridge stream canceled by client, suppressing terminal", "model", antReq.Model)
+            }
             // #351 follow-up: the bridge tracks the exact upstream usage chunk
             // (include_usage) as it converts frames — stamp it over the
             // estimate so the request log carries real prompt/completion
@@ -429,7 +478,15 @@ func (s *Server) writeMessagesError(ctx context.Context, w http.ResponseWriter, 
         body = fmt.Sprintf(`{"error":{"message":"upstream context length exceeded: %s","type":"context_length_exceeded"}}`, err.Error())
     }
     slog.Error("anthropic messages upstream error", "error", err, "status", status)
-    http.Error(w, body, status)
+    // Write the Anthropic JSON error envelope with the correct Content-Type.
+    // http.Error would force text/plain; charset=utf-8 and append a trailing
+    // newline, breaking the JSON contract that the bridge path
+    // (anthropic_openai_bridge.Finalize) already honors — fusion-code's error
+    // bridge (isApiErrorLike) and SDK clients must see the same shape on both
+    // native and bridge upstream failures.
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(status)
+    _, _ = w.Write([]byte(body))
 }
 
 // resolveMessagesProvider resolves a MessagesProvider through a chain of
@@ -481,6 +538,10 @@ func (s *Server) nonStreamClientCanceled(ctx context.Context, w http.ResponseWri
 
 func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.ResponseWriter, p adapter.MessagesProvider, req *adapter.AnthropicRequest) {
     start := time.Now()
+    if ctx.Err() != nil {
+        s.recordCanaryAnthropicTerminal(ctx, req, false, ctx.Err(), "incomplete")
+        return
+    }
     // Internal stream + aggregate: reasoning upstreams (glm5.2 via LiteLLM)
     // withhold non-stream response headers until full generation completes,
     // tripping Client.Timeout / client-cancel 502s. Stream path has a 2s TTFB,
@@ -508,8 +569,12 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         // error below: a cancel is a request-level signal, not an upstream
         // fault — don't log ERROR or write 502 to a dead pipe.
         if s.nonStreamClientCanceled(ctx, w, err, "connection phase") {
+            s.recordCanaryAnthropicTerminal(ctx, req, false, ctx.Err(), "incomplete")
+            s.emitHarnessPost(ctx, "", req.Model, 0, 0, true, "client_canceled")
             return
         }
+        s.recordCanaryAnthropicTerminal(ctx, req, true, err, "upstream_error")
+        s.emitHarnessPost(ctx, "", req.Model, 0, 0, false, "upstream_error")
         s.writeMessagesError(ctx, w, &streamReq, err)
         return
     }
@@ -526,11 +591,26 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         // branch (and the retry wrapper's <-ctx.Done() branch) also wrap
         // context.Canceled — the parent-ctx check is deterministic.
         if s.nonStreamClientCanceled(ctx, w, err, "aggregate") {
+            s.recordCanaryAnthropicTerminal(ctx, req, false, ctx.Err(), "incomplete")
+            s.emitHarnessPost(ctx, "", req.Model, 0, 0, true, "client_canceled")
             return
         }
+        failureKind := "upstream_error"
+        if errors.Is(err, context.DeadlineExceeded) {
+            failureKind = "watchdog_tripped"
+        }
+        s.recordCanaryAnthropicTerminal(ctx, req, true, err, failureKind)
+        s.emitHarnessPost(ctx, "", req.Model, 0, 0, false, "upstream_error")
         s.writeMessagesError(ctx, w, &streamReq, err)
         return
     }
+    if !resp.UpstreamMessageStop {
+        s.recordCanaryAnthropicTerminal(ctx, req, true, errors.New("upstream closed without message_stop"), "incomplete")
+    } else {
+        s.recordCanaryAnthropicTerminal(ctx, req, true, nil, "")
+    }
+    observeFairOutput(ctx, resp.Usage.OutputTokens)
+    settleFairOutput(ctx, true)
     w.Header().Set("Content-Type", "application/json")
     // #log-tokens: the aggregate response carries final usage — stamp it so
     // non-stream /v1/messages logs show real token counts (were 0/0/0).
@@ -552,6 +632,7 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         stampTimingMetrics(logEntry, nil, resp.Usage.OutputTokens, durationMS)
         observability.RecordLatencyMetrics(logEntry.ChannelType, req.Model, durationMS/1000, 0)
     }
+    s.emitHarnessPost(ctx, "", req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens, false, "")
     _ = json.NewEncoder(w).Encode(resp)
 }
 
@@ -576,9 +657,47 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     msgFn = middleware.RetryStreamMessages(s.cfg.Config.Routing.Retry, msgFn)
     ch, err := msgFn(wdCtx, req)
     if err != nil {
+        complete := true
+        failureKind := "upstream_error"
+        terminalErr := err
+        if ctx.Err() != nil {
+            complete = false
+            failureKind = "incomplete"
+            terminalErr = ctx.Err()
+            s.emitHarnessPost(ctx, "", req.Model, 0, 0, true, "client_canceled")
+        } else {
+            s.emitHarnessPost(ctx, "", req.Model, 0, 0, false, "upstream_error")
+        }
+        s.recordCanaryAnthropicTerminal(ctx, req, complete, terminalErr, failureKind)
         s.writeMessagesError(ctx, w, req, err)
         return
     }
+    usageInput, usageOutput, usageCached, usageCacheCreation := 0, 0, 0, 0
+    endReason := "upstream_error"
+    defer func() {
+        logEntry := middleware.GetRequestLog(ctx)
+        if logEntry != nil {
+            fullInput := usageInput + usageCacheCreation + usageCached
+            logEntry.InputTokens = fullInput
+            logEntry.OutputTokens = usageOutput
+            logEntry.TotalTokens = fullInput + usageOutput
+            logEntry.CachedTokens = usageCached
+        }
+        abort := ctx.Err() != nil
+        errorClass := endReason
+        if errorClass == "clean" {
+            errorClass = ""
+        }
+        // Merged vocabularies: main's default label (channel closed without
+        // message_stop) maps to the harness upstream_error class (#863).
+        if errorClass == "ch_closed_no_stop" {
+            errorClass = "upstream_error"
+        }
+        if abort {
+            errorClass = "client_canceled"
+        }
+        s.emitHarnessPost(ctx, "", req.Model, usageInput+usageCacheCreation+usageCached, usageOutput, abort, errorClass)
+    }()
 
     w.Header().Set("Content-Type", "text/event-stream")
     w.Header().Set("Cache-Control", "no-cache")
@@ -592,6 +711,20 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     // (especially a malformed data:{} with no "type") confuses the client
     // ("Content block not found" / stream-ended errors, issue #46).
     sawMessageStop := false
+    writeFailed := false
+    endReason = "ch_closed_no_stop"
+    defer func() {
+        switch {
+        case sawMessageStop:
+            s.recordCanaryAnthropicTerminal(ctx, req, true, nil, "")
+        case endReason == "watchdog_tripped":
+            s.recordCanaryAnthropicTerminal(ctx, req, true, context.DeadlineExceeded, "watchdog_tripped")
+        case endReason == "client_canceled" || endReason == "write_failed":
+            s.recordCanaryAnthropicTerminal(ctx, req, false, ctx.Err(), "incomplete")
+        default:
+            s.recordCanaryAnthropicTerminal(ctx, req, true, errors.New("upstream closed without message_stop"), "incomplete")
+        }
+    }()
     // openBlocks tracks content-block indices that have started but not yet
     // received their matching content_block_stop. The Anthropic SDK requires
     // every content_block_start to be closed by content_block_stop before the
@@ -644,12 +777,11 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         data := selectAnthropicEventData(event)
         return writeSSE("event: %s\ndata: %s\n\n", event.Type, data)
     }
-    writeFailed := false
     // #log-tokens: accumulate usage from message_start / message_delta usage
     // payloads so the request log gets real prompt/completion/total counts.
     // Claude Code traffic flows almost entirely through this stream path; the
     // log previously showed 0/0/0 for all of it.
-    usageInput, usageOutput, usageCached, usageCacheCreation := 0, 0, 0, 0
+    usageInput, usageOutput, usageCached, usageCacheCreation = 0, 0, 0, 0
     captureUsage := func(u *adapter.AnthropicUsage) {
         if u == nil {
             return
@@ -668,6 +800,8 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         }
     }
     stampStreamUsage := func() {
+        observeFairOutput(ctx, usageOutput)
+        settleFairOutput(ctx, sawMessageStop)
         logEntry := middleware.GetRequestLog(ctx)
         if logEntry == nil {
             return
@@ -718,7 +852,6 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     eventCount := 0
     deltaCount := 0
     pingCount := 0
-    endReason := "ch_closed_no_stop"
     streamSummary := func() {
         dur := time.Since(streamStart)
         firstTTFB := time.Duration(0)
@@ -906,7 +1039,7 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     // summaries report client_canceled. Only the default value is upgraded:
     // write_failed (issue #79: cancel is a downstream consequence of a dead
     // pipe) and watchdog_tripped (child-ctx cancel only) keep their labels.
-    if ctx.Err() != nil && endReason == "ch_closed_no_stop" {
+    if ctx.Err() != nil && endReason == "upstream_error" {
         endReason = "client_canceled"
     }
     // Client cancelled mid-stream (context canceled): the upstream goroutine

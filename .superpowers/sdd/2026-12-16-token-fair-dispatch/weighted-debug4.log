@@ -1,0 +1,194 @@
+=== RUN   TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare
+2026/12/16 19:58:13 INFO fair dispatch queue constructed mode=enforced max_concurrent=1 max_queue=64 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:58:13 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=0 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=0 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=3.3333333333333335 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=6.666666666666667 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=10 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=10 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=13.333333333333334 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=16.666666666666668 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=20 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=20 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=23.333333333333332 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=26.666666666666668 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=30 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=30 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=33.333333333333336 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=36.666666666666664 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=40 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=40 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=43.333333333333336 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=46.666666666666664 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=50 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=50 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=53.333333333333336 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=56.666666666666664 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=60 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=60 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=63.333333333333336 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=66.66666666666667 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=70 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=70 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=73.33333333333333 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=76.66666666666667 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=80 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=80 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=83.33333333333333 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=86.66666666666667 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=90 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=90 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=93.33333333333333 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=96.66666666666667 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=100 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=100 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=103.33333333333333 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=106.66666666666667 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=110 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=110 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=113.33333333333333 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=116.66666666666667 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=120 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=120 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=123.33333333333333 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=126.66666666666667 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:standard weight=1 minimum=130 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:standard prompt_tokens=10 output_tokens=0 usage_complete=false
+2026/12/16 19:58:13 INFO fair memory dispatch selected tenant=tenant:gold weight=3 minimum=130 candidates=2
+2026/12/16 19:58:13 INFO fair dispatch lease settled tenant=tenant:gold prompt_tokens=10 output_tokens=0 usage_complete=false
+    fair_queue_wiring_test.go:273: tenant standard acquire: fair queue timeout: no local slot freed in time
+    fair_queue_wiring_test.go:286: charged work = 540, want 800 conserved tokens
+panic: test timed out after 30s
+	running tests:
+		TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare (30s)
+
+goroutine 53 [running]:
+testing.(*M).startAlarm.func1()
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2802 +0x2cc
+created by time.goFunc
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/time/sleep.go:215 +0x38
+
+goroutine 1 [chan receive]:
+testing.(*T).Run(0x2ac7377d4008, {0x103227593?, 0x29262e00286be70?}, 0x103e33358)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2109 +0x3bc
+testing.runTests.func1(0x2ac7377d4008)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2585 +0x40
+testing.tRunner(0x2ac7377d4008, 0x2ac7376e9c48)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2036 +0xc4
+testing.runTests({0x10320ea44, 0x28}, {0x10322434e, 0x38}, 0x2ac737786018, {0x103f17200, 0x175, 0x175}, {0x8080808080803807?, 0x1031ea59c?, ...})
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2583 +0x3f0
+testing.(*M).Run(0x2ac7377932c0)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2443 +0x578
+main.main()
+	_testmain.go:808 +0x80
+
+goroutine 42 [sync.WaitGroup.Wait]:
+sync.runtime_SemacquireWaitGroup(0x103e40e98?, 0x30?)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/runtime/sema.go:114 +0x38
+sync.(*WaitGroup).Wait(0x2ac7377a1058)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/sync/waitgroup.go:206 +0xa8
+github.com/fusion-gateway/fusion-gateway/internal/lifecycle.(*Worker).Stop.func1()
+	/private/tmp/fg-all-fixes/internal/lifecycle/worker.go:129 +0x3c
+sync.(*Once).doSlow(0x2ac7377f9ae8?, 0x102869f33?)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/sync/once.go:78 +0xdc
+sync.(*Once).Do(...)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/sync/once.go:69
+github.com/fusion-gateway/fusion-gateway/internal/lifecycle.(*Worker).Stop(0x61?)
+	/private/tmp/fg-all-fixes/internal/lifecycle/worker.go:125 +0x40
+github.com/fusion-gateway/fusion-gateway/internal/router.(*fairQueue).Close.func1()
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:296 +0x2c
+sync.(*Once).doSlow(0x2ac7377f9bc8?, 0x102869fa0?)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/sync/once.go:78 +0xdc
+sync.(*Once).Do(...)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/sync/once.go:69
+github.com/fusion-gateway/fusion-gateway/internal/router.(*fairQueue).Close(0x2ac737880000)
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:294 +0x44
+github.com/fusion-gateway/fusion-gateway/internal/router.TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare.func1()
+	/private/tmp/fg-all-fixes/internal/router/fair_queue_wiring_test.go:256 +0x20
+testing.(*common).Cleanup.func1()
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:1317 +0xdc
+testing.(*common).runCleanup(0x2ac7377d4248, 0x2ac737479c20?)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:1667 +0xd4
+testing.tRunner.func2()
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2030 +0x2c
+runtime.Goexit()
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/runtime/panic.go:694 +0x60
+testing.(*common).FailNow(0x2ac7377d4248)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:1022 +0x48
+testing.(*common).Fatalf(0x2ac7377d4248, {0x103215035?, 0x8?}, {0x2ac7377f9f38?, 0x12a05f200?, 0x34630b8a000?})
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:1228 +0x60
+github.com/fusion-gateway/fusion-gateway/internal/router.TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare(0x2ac7377d4248)
+	/private/tmp/fg-all-fixes/internal/router/fair_queue_wiring_test.go:286 +0x32c
+testing.tRunner(0x2ac7377d4248, 0x103e33358)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2036 +0xc4
+created by testing.(*T).Run in goroutine 1
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/testing/testing.go:2101 +0x3a8
+
+goroutine 43 [sleep]:
+time.Sleep(0x4e20)
+	/Users/dahai/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/src/runtime/time.go:363 +0x150
+github.com/fusion-gateway/fusion-gateway/internal/router.(*fairQueue).dispatch(0x2ac737880000)
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:687 +0xec8
+github.com/fusion-gateway/fusion-gateway/internal/router.(*fairQueue).maintain(0x2ac737880000, {0x103e4b000, 0x2ac7377828c0})
+	/private/tmp/fg-all-fixes/internal/router/fair_queue.go:381 +0x114
+github.com/fusion-gateway/fusion-gateway/internal/lifecycle.(*Worker).run.func1({0x1?, 0x40?, 0x103f1dc80?}, 0x0?, 0x12a05f200?, 0x34630b8a000?, 0x1031e2c79?, 0x8?, {0x103e4b000?, 0x2ac7377828c0?})
+	/private/tmp/fg-all-fixes/internal/lifecycle/worker.go:89 +0x68
+github.com/fusion-gateway/fusion-gateway/internal/lifecycle.(*Worker).run(0x2ac7377a1040, {0x103e4b000, 0x2ac7377828c0}, 0x2ac7377892b0)
+	/private/tmp/fg-all-fixes/internal/lifecycle/worker.go:90 +0xc8
+created by github.com/fusion-gateway/fusion-gateway/internal/lifecycle.Start in goroutine 42
+	/private/tmp/fg-all-fixes/internal/lifecycle/worker.go:46 +0x118
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/router	31.548s
+FAIL

@@ -307,6 +307,7 @@ func (p *FusionMLXProvider) HealthDetail(ctx context.Context) MLXHealthDetail {
         slog.Warn("fusion-mlx health detail request build failed", "error", err)
         return MLXHealthDetail{FetchError: err}
     }
+    InjectFusionHeaders(ctx, req)
 
     resp, err := p.httpClient.Do(req)
     if err != nil {
@@ -750,6 +751,7 @@ func (p *FusionMLXProvider) ListModels(ctx context.Context) ([]ModelInfo, error)
     if p.routeHeader != "" {
         req.Header.Set(p.routeHeader, p.routeHeaderValue)
     }
+    InjectFusionHeaders(ctx, req)
 
     resp, err := p.httpClient.Do(req)
     if err != nil {
@@ -816,6 +818,7 @@ func (p *FusionMLXProvider) proxyDirector(backend *url.URL) func(*http.Request) 
         if _, ok := req.Header["User-Agent"]; !ok {
             req.Header.Set("User-Agent", "fusion-gateway/mlx-proxy")
         }
+        InjectFusionHeaders(req.Context(), req)
     }
 }
 

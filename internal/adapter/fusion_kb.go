@@ -200,6 +200,7 @@ func (p *FusionKBProvider) ListModels(ctx context.Context) ([]ModelInfo, error) 
     if p.apiKey != "" {
         req.Header.Set("Authorization", "Bearer "+p.apiKey)
     }
+    InjectFusionHeaders(ctx, req)
     resp, err := p.httpClient.Do(req)
     if err != nil {
         return nil, fmt.Errorf("kb list models failed: %w", err)

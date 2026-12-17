@@ -1,0 +1,9 @@
+=== RUN   TestFairLegacyCompletionsUsesSharedLocalAdmission
+redis: 2026/12/16 20:50:45 pool.go:724: redis: connection pool: failed to dial after 5 attempts: dial tcp 127.0.0.1:1: connect: connection refused
+redis: 2026/12/16 20:50:45 pool.go:724: redis: connection pool: failed to dial after 5 attempts: dial tcp 127.0.0.1:1: connect: connection refused
+redis: 2026/12/16 20:50:46 pool.go:724: redis: connection pool: failed to dial after 5 attempts: dial tcp 127.0.0.1:1: connect: connection refused
+redis: 2026/12/16 20:50:46 pool.go:724: redis: connection pool: failed to dial after 5 attempts: dial tcp 127.0.0.1:1: connect: connection refused
+redis: 2026/12/16 20:50:46 pool.go:724: redis: connection pool: failed to dial after 5 attempts: dial tcp 127.0.0.1:1: connect: connection refused
+--- PASS: TestFairLegacyCompletionsUsesSharedLocalAdmission (1.78s)
+PASS
+ok  	github.com/fusion-gateway/fusion-gateway/internal/server	6.133s

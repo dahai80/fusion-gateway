@@ -1,0 +1,24 @@
+=== RUN   TestFairReplicasShareRemoteCandidatesAndCapacity
+2026/12/16 19:23:01 INFO shared fair dispatch ledger constructed key=test:847:remote-candidates max_tenants=16
+2026/12/16 19:23:01 INFO fair dispatch queue constructed mode=enforced max_concurrent=2 max_queue=8 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:23:01 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:23:01 INFO shared fair dispatch ledger constructed key=test:847:remote-candidates max_tenants=16
+2026/12/16 19:23:01 INFO fair dispatch queue constructed mode=enforced max_concurrent=2 max_queue=8 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:23:01 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:23:01 INFO shared fair acquire result request_id=18f1b821be413e88-ad315d05eb3176bc raw="[active 18f1b821be413e88-ad315d05eb3176bc tenant:first-occupying]" error=<nil>
+2026/12/16 19:23:01 INFO shared fair acquire result request_id=18f1b821be8803b8-1b0be0d42df91bde raw="[active 18f1b821be8803b8-1b0be0d42df91bde tenant:second-occupying]" error=<nil>
+2026/12/16 19:23:01 INFO shared fair acquire result request_id=18f1b821bf3cc140-b2144315d80aea7e raw="[queued 1 tenant:a]" error=<nil>
+2026/12/16 19:23:01 INFO shared fair claim checked request_id=18f1b821bf3cc140-b2144315d80aea7e result=0
+2026/12/16 19:23:01 INFO fair dispatch lease settled tenant=tenant:first-occupying prompt_tokens=0 output_tokens=0 usage_complete=false
+2026/12/16 19:23:01 INFO shared fair release result request_id=18f1b821be413e88-ad315d05eb3176bc raw="[[18f1b821bf3cc140-b2144315d80aea7e 1 tenant:a 1 100]]"
+2026/12/16 19:23:01 INFO shared fair acquire result request_id=18f1b821bf9dfbe0-ea67d41b818bcb42 raw="[queued 2 tenant:b]" error=<nil>
+2026/12/16 19:23:01 INFO shared fair claim checked request_id=18f1b821bf3cc140-b2144315d80aea7e result=1
+    fair_queue_wiring_test.go:227: first shared-capacity dispatch = replica 1 lease &{lease:0x670ec1a0be00} err <nil>, want replica 2 tenant:b with lower shared debt
+2026/12/16 19:23:01 INFO fair dispatch lease settled tenant=tenant:second-occupying prompt_tokens=0 output_tokens=0 usage_complete=false
+2026/12/16 19:23:01 INFO shared fair claim checked request_id=18f1b821bf9dfbe0-ea67d41b818bcb42 result=0
+2026/12/16 19:23:01 INFO shared fair release result request_id=18f1b821be8803b8-1b0be0d42df91bde raw="[[18f1b821bf9dfbe0-ea67d41b818bcb42 2 tenant:b 1 100]]"
+2026/12/16 19:23:01 ERROR shared fair cancellation failed error="fair queue shared accounting unavailable: redis: client is closed"
+--- FAIL: TestFairReplicasShareRemoteCandidatesAndCapacity (0.03s)
+FAIL
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/router	1.561s
+FAIL

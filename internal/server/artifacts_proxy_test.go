@@ -13,6 +13,10 @@ import (
 // requireShellAdmin → handleArtifactsRpc) exactly as muxed in shell.go.
 func dispatchArtifacts(s *Server, token, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts", strings.NewReader(body))
+	req.Header.Set("X-Tenant-Id", "tenant-forged")
+	req.Header.Set("X-Fusion-Tenant-ID", "tenant-forged")
+	req.Header.Set("X-Fusion-Tenant", "tenant-forged")
+	req.Header.Set("X-Fusion-Trace", "trace-artifacts")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -46,6 +50,14 @@ func TestArtifactsProxy_StampsIdentityAndForwards(t *testing.T) {
 	}
 	if got := captured.Get("X-API-Key"); got != "test-engine-key" {
 		t.Fatalf("X-API-Key = %q, want engine key", got)
+	}
+	for _, header := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+		if got := captured.Get(header); got != "local" {
+			t.Errorf("%s = %q, want verified shell tenant local", header, got)
+		}
+	}
+	if got := captured.Get("X-Fusion-Trace"); got != "trace-artifacts" {
+		t.Errorf("X-Fusion-Trace = %q, want trace-artifacts", got)
 	}
 	var rpc struct {
 		Params map[string]any `json:"params"`

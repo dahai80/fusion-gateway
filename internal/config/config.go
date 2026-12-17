@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -343,6 +345,14 @@ type AgentTaskConfig struct {
 	ReaperInterval time.Duration `mapstructure:"reaper_interval"`
 }
 
+type RouteTelemetryConfig struct {
+	// SHMEnabled is intentionally opt-in. The publisher must be local because
+	// both the shared-memory snapshot and transition socket live on this host.
+	SHMEnabled bool `mapstructure:"shm_enabled"`
+	// StaleMS bounds publisher monotonic-clock age before /metrics fallback.
+	StaleMS int `mapstructure:"stale_ms"`
+}
+
 type RoutingConfig struct {
 	Mode         string `mapstructure:"mode"`
 	DefaultModel string `mapstructure:"default_model"`
@@ -376,6 +386,7 @@ type RoutingConfig struct {
 	Multimodal                     MultimodalConfig          `mapstructure:"multimodal"`
 	AgentTasks                     AgentTaskConfig           `mapstructure:"agent_tasks"`
 	TierQueue                      TierQueueConfig           `mapstructure:"tier_queue"`
+	FairQueue                      FairQueueConfig           `mapstructure:"fair_queue"`
 	BnupMode                       bool                      `mapstructure:"bnup_mode"`
 	BnupModel                      string                    `mapstructure:"bnup_model"`
 	BnupGrammar                    string                    `mapstructure:"bnup_grammar"`
@@ -390,6 +401,75 @@ type RoutingConfig struct {
 	AdmissionV2                    AdmissionV2Config         `mapstructure:"admission_v2"`
 	PrefixAffinity                 PrefixAffinityConfig      `mapstructure:"prefix_affinity"`
 	Canary                         CanaryConfig              `mapstructure:"canary"`
+	Telemetry                      RouteTelemetryConfig       `mapstructure:"telemetry"`
+	CanaryRollback                 CanaryRollbackConfig      `mapstructure:"canary_rollback"`
+	Harness                        HarnessConfig             `mapstructure:"harness"`
+}
+
+type CanaryRollbackConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	DryRun bool `mapstructure:"dry_run"`
+	ErrorRateThreshold float64 `mapstructure:"error_rate_threshold"`
+	TimeoutRateThreshold float64 `mapstructure:"timeout_rate_threshold"`
+	WindowSeconds int `mapstructure:"window_seconds"`
+	CooldownSeconds int `mapstructure:"cooldown_seconds"`
+	WarmupSeconds int `mapstructure:"warmup_seconds"`
+	MinimumSamples int `mapstructure:"minimum_samples"`
+	StableMinimumSamples int `mapstructure:"stable_minimum_samples"`
+	Roles []string `mapstructure:"roles"`
+}
+
+var canaryRollbackRolePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+func ValidateCanaryRollback(cfg *Config) error {
+	rollback := &cfg.Routing.CanaryRollback
+	if !rollback.Enabled {
+		return nil
+	}
+	if rollback.ErrorRateThreshold == 0 {
+		rollback.ErrorRateThreshold = 0.10
+	}
+	if rollback.TimeoutRateThreshold == 0 {
+		rollback.TimeoutRateThreshold = 0.05
+	}
+	if math.IsNaN(rollback.ErrorRateThreshold) || math.IsInf(rollback.ErrorRateThreshold, 0) || rollback.ErrorRateThreshold <= 0 || rollback.ErrorRateThreshold > 1 {
+		return fmt.Errorf("routing.canary_rollback.error_rate_threshold must be finite and in (0, 1]")
+	}
+	if math.IsNaN(rollback.TimeoutRateThreshold) || math.IsInf(rollback.TimeoutRateThreshold, 0) || rollback.TimeoutRateThreshold <= 0 || rollback.TimeoutRateThreshold > 1 {
+		return fmt.Errorf("routing.canary_rollback.timeout_rate_threshold must be finite and in (0, 1]")
+	}
+	if rollback.WindowSeconds < 0 || rollback.CooldownSeconds < 0 || rollback.WarmupSeconds < 0 {
+		return fmt.Errorf("routing.canary_rollback durations cannot be negative")
+	}
+	if rollback.MinimumSamples < 0 || rollback.StableMinimumSamples < 0 {
+		return fmt.Errorf("routing.canary_rollback sample minimums cannot be negative")
+	}
+	if rollback.WindowSeconds == 0 {
+		rollback.WindowSeconds = 60
+	}
+	if rollback.CooldownSeconds == 0 {
+		rollback.CooldownSeconds = 300
+	}
+	if rollback.WarmupSeconds == 0 {
+		rollback.WarmupSeconds = 30
+	}
+	if rollback.MinimumSamples == 0 {
+		rollback.MinimumSamples = 20
+	}
+	if rollback.StableMinimumSamples == 0 {
+		rollback.StableMinimumSamples = 20
+	}
+	if len(rollback.Roles) == 0 {
+		return fmt.Errorf("routing.canary_rollback.enabled=true requires at least one role")
+	}
+	for i, role := range rollback.Roles {
+		role = strings.ToLower(strings.TrimSpace(role))
+		if len(role) == 0 || len(role) > 64 || !canaryRollbackRolePattern.MatchString(role) {
+			return fmt.Errorf("routing.canary_rollback.roles contains an invalid bounded role label")
+		}
+		rollback.Roles[i] = role
+	}
+	return nil
 }
 
 // CanaryConfig is the routing.canary namespace (gateway#836): sticky canary
@@ -616,6 +696,20 @@ type TierQueueConfig struct {
 	QueueTimeout   time.Duration `mapstructure:"queue_timeout"`
 	HeavyGuarantee int           `mapstructure:"heavy_guarantee"`
 	LightGuarantee int           `mapstructure:"light_guarantee"`
+}
+
+type FairQueueConfig struct {
+	Enabled     bool              `mapstructure:"enabled"`
+	Mode        string            `mapstructure:"mode"`
+	MaxConcurrent int             `mapstructure:"max_concurrent"`
+	MaxQueue    int               `mapstructure:"max_queue"`
+	MaxPerTenant int              `mapstructure:"max_per_tenant"`
+	MaxTenants  int               `mapstructure:"max_tenants"`
+	QueueTimeout time.Duration     `mapstructure:"queue_timeout"`
+	IdentityTTL time.Duration      `mapstructure:"identity_ttl"`
+	Weights     map[string]float64 `mapstructure:"weights"`
+	Redis       RedisConfig        `mapstructure:"redis"`
+	KeyPrefix   string             `mapstructure:"key_prefix"`
 }
 
 // IntentClassifierConfig configures the D4 semantic intent layer (issue #22).
@@ -1409,6 +1503,8 @@ type Config struct {
 	// aliases, cross-supply toggle. Optional — zero value keeps the
 	// historical routing chain untouched.
 	Models        ModelsConfig        `mapstructure:"models"`
+	Roles         map[string]RoleConfig `mapstructure:"-"`
+	ModelCapabilities map[string]ModelCapabilityConfig `mapstructure:"-"`
 	Validation    ValidationConfig    `mapstructure:"validation"`
 	Hardware      HardwareConfig      `mapstructure:"hardware"`
 	Tokenizer     TokenizerConfig     `mapstructure:"tokenizer"`
@@ -1515,6 +1611,13 @@ type Config struct {
 	// (event.publish, reserved gateway.* kinds). Default off — zero
 	// behavior change, no socket dialed.
 	RoutingEvents RoutingEventsConfig `mapstructure:"routing_events"`
+	// Accounting is the accounting.* namespace (#844): durable local
+	// attempt journal for exact usage settlement. Records are fsynced to a
+	// JSONL file before publication, so a crash between stream end and the
+	// in-memory publication cannot lose or double-count final usage.
+	// Default off — zero behavior change until
+	// accounting.attempt_journal.enabled=true.
+	Accounting AccountingConfig `mapstructure:"accounting"`
 }
 
 // RoutingEventsConfig points the #832 routing-decision emitter at the
@@ -1529,6 +1632,32 @@ type RoutingEventsConfig struct {
 	// MaxQueue bounds the in-flight event buffer (default 512). Overflow
 	// drops are counted, never blocking.
 	MaxQueue int `mapstructure:"max_queue"`
+}
+
+// AccountingConfig is the accounting.* namespace (#844): durable exact-usage
+// attempt journaling. Streams can terminate without a final usage frame
+// (client disconnect, upstream close before [DONE]); the journal records
+// each settled attempt on local disk (fsync) BEFORE publication, marks it
+// published after, and reconciles incomplete records from an authoritative
+// upstream usage request — so a restart never loses or double-counts final
+// usage.
+type AccountingConfig struct {
+    // AttemptJournal configures the local attempt journal. Default off —
+    // no journal file is opened and settlement behaves exactly as before.
+    AttemptJournal AttemptJournalConfig `mapstructure:"attempt_journal"`
+}
+
+// AttemptJournalConfig tunes the durable attempt journal.
+type AttemptJournalConfig struct {
+    // Enabled gates the journal (fail-closed OFF: no file, no extra
+    // fsync on the hot path).
+    Enabled bool `mapstructure:"enabled"`
+    // Path is the JSONL journal file. Empty resolves to
+    // <store.data_dir>/attempt-journal.jsonl.
+    Path string `mapstructure:"path"`
+    // MaxBytes caps the journal file; compaction rewrites it keeping only
+    // pending/incomplete records. Default 8 MiB.
+    MaxBytes int64 `mapstructure:"max_bytes"`
 }
 
 // RoutingReasonTaxonomy (#832): the frozen routing_reason taxonomy — the
@@ -2593,6 +2722,7 @@ func Load(path string) (*ConfigSnapshot, error) {
 		return nil, fmt.Errorf("read config for models.*: %w", err)
 	}
 	loadModelsNamespace(&cfg, rawCfg)
+	loadRolesNamespace(&cfg, rawCfg)
 
 	// Dotted backend names: viper re-nests them (kimi-k2.7-code → ghost
 	// "kimi-k2"), so re-derive Backends from the raw file bytes.
@@ -2720,6 +2850,7 @@ func Reload(path string) (*ConfigSnapshot, error) {
 		return nil, fmt.Errorf("read config for models.*: %w", err)
 	}
 	loadModelsNamespace(&cfg, rawCfg)
+	loadRolesNamespace(&cfg, rawCfg)
 
 	// Dotted backend names: viper re-nests them (kimi-k2.7-code → ghost
 	// "kimi-k2"), so re-derive Backends from the raw file bytes.
@@ -2927,6 +3058,9 @@ func validate(cfg *Config) error {
 	if cfg.Routing.TokenThreshold <= 0 {
 		return fmt.Errorf("token_threshold must be positive, got: %d", cfg.Routing.TokenThreshold)
 	}
+	if cfg.Routing.Telemetry.StaleMS < 0 {
+		return fmt.Errorf("routing.telemetry.stale_ms must be non-negative, got: %d", cfg.Routing.Telemetry.StaleMS)
+	}
 
 	// G1: cloud_routing cooldown sanity (EI8: numeric range checks).
 	if cfg.CloudRouting.CooldownSeconds < 0 || cfg.CloudRouting.CooldownSeconds > 3600 {
@@ -3086,6 +3220,9 @@ func validate(cfg *Config) error {
 	if err := validateModels(cfg); err != nil {
 		return err
 	}
+	if err := validateRoles(cfg); err != nil {
+		return err
+	}
 
 	// Plan §6: persistence.* namespace. Repairs degenerate tuning values
 	// in place (defaults, not errors) — they are knobs, not correctness.
@@ -3110,6 +3247,15 @@ func validate(cfg *Config) error {
 
 	// #832: routing_events.* namespace. Same repair-in-place contract.
 	if err := ValidateRoutingEvents(cfg); err != nil {
+		return err
+	}
+
+	if err := ValidateCanaryRollback(cfg); err != nil {
+		return err
+	}
+
+	// #863: fusion-harness pre/post interception and durable spool bounds.
+	if err := ValidateHarness(cfg); err != nil {
 		return err
 	}
 
@@ -3218,6 +3364,31 @@ func validate(cfg *Config) error {
 			// door. (Plaintext passwords here are hashed at startup by AdminAuth.)
 			if isKnownInsecureSecret(password) {
 				return fmt.Errorf("admin user %q password must not be a known placeholder; set a unique strong password", username)
+			}
+		}
+	}
+
+	if cfg.Routing.FairQueue.Enabled {
+		if mode := cfg.Routing.FairQueue.Mode; mode != "shadow" && mode != "enforced" {
+			return fmt.Errorf("fair_queue.mode must be shadow or enforced, got %q", mode)
+		}
+		if cfg.Routing.FairQueue.MaxConcurrent < 0 || cfg.Routing.FairQueue.MaxQueue < 0 || cfg.Routing.FairQueue.MaxPerTenant < 0 || cfg.Routing.FairQueue.MaxTenants < 0 {
+			return fmt.Errorf("fair_queue capacities must be non-negative")
+		}
+		if cfg.Routing.FairQueue.QueueTimeout < 0 || cfg.Routing.FairQueue.IdentityTTL < 0 {
+			return fmt.Errorf("fair_queue durations must be non-negative")
+		}
+		for tenant, weight := range cfg.Routing.FairQueue.Weights {
+			if weight <= 0 {
+				return fmt.Errorf("fair_queue weight for tenant %q must be positive", tenant)
+			}
+		}
+		if cfg.Routing.FairQueue.Mode == "enforced" {
+			if strings.TrimSpace(cfg.Routing.FairQueue.Redis.Addr) == "" {
+				return fmt.Errorf("fair_queue.redis.addr is required in enforced mode")
+			}
+			if strings.TrimSpace(cfg.Routing.FairQueue.KeyPrefix) == "" {
+				return fmt.Errorf("fair_queue.key_prefix is required in enforced mode")
 			}
 		}
 	}
@@ -4011,6 +4182,10 @@ func DefaultConfig() Config {
 			Mode:                           "hybrid",
 			DefaultModel:                   "",
 			TokenThreshold:                 8000,
+			Telemetry: RouteTelemetryConfig{
+				SHMEnabled: false,
+				StaleMS:    250,
+			},
 			OutputInputRatioThreshold:      0.6,
 			OutputInputRatioMinInputTokens: 32,
 			RFCStages: RFCStagesConfig{
@@ -4064,6 +4239,18 @@ func DefaultConfig() Config {
 			},
 			Canary: CanaryConfig{
 				Enabled: false,
+			},
+			CanaryRollback: CanaryRollbackConfig{
+				Enabled: false,
+				DryRun: true,
+				ErrorRateThreshold: 0.10,
+				TimeoutRateThreshold: 0.05,
+				WindowSeconds: 60,
+				CooldownSeconds: 300,
+				WarmupSeconds: 30,
+				MinimumSamples: 20,
+				StableMinimumSamples: 20,
+				Roles: []string{},
 			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,

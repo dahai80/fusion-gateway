@@ -7,6 +7,7 @@ import (
     "net/http/httptest"
     "testing"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/golang-jwt/jwt/v5"
 )
@@ -269,10 +270,64 @@ func TestRBACAuth_TeamAssignment(t *testing.T) {
         w.WriteHeader(http.StatusOK)
     }))
     req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-    handler.ServeHTTP(httptest.NewRecorder(), req)
+    ctx := ContextWithPrincipal(req.Context(), &Principal{
+        AuthMethod: "api-key",
+        KeyConfig:  &config.AuthKeyConfig{Name: "verified-key"},
+    })
+    handler.ServeHTTP(httptest.NewRecorder(), req.WithContext(ctx))
     if !called {
-        t.Fatal("default team should be assigned")
+        t.Fatal("verified API key should receive configured default team")
     }
+}
+
+func Test860_RBACDefaultTeam_RequiresVerifiedTenantIdentity(t *testing.T) {
+    tests := []struct {
+        name      string
+        principal *Principal
+    }{
+        {name: "anonymous"},
+        {name: "master-key", principal: &Principal{IsMaster: true, AuthMethod: "master-key"}},
+        {name: "legacy-key", principal: &Principal{AuthMethod: "legacy-key"}},
+        {name: "unknown-principal", principal: &Principal{AuthMethod: "service-key"}},
+    }
+    for _, test := range tests {
+        t.Run(test.name, func(t *testing.T) {
+            cfg := &config.RBACConfig{Enabled: true, DefaultRole: "admin"}
+            teamCfg := &config.TeamConfig{Enabled: true, DefaultTeam: "default-team"}
+            handler := RBACAuth(cfg, teamCfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+                if got := adapter.TenantFromContext(r.Context()); got != "" {
+                    t.Errorf("tenant = %q, want empty for unbound identity", got)
+                }
+                if p := PrincipalFromContext(r.Context()); p != nil && p.Team != nil {
+                    t.Errorf("team = %q, want nil for unbound identity", p.Team.ID)
+                }
+            }))
+            req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+            handler.ServeHTTP(httptest.NewRecorder(), req.WithContext(ContextWithPrincipal(req.Context(), test.principal)))
+        })
+    }
+}
+
+func Test860_RBACDefaultTeam_PreservesCredentialBinding(t *testing.T) {
+    cfg := &config.RBACConfig{Enabled: true, DefaultRole: "admin"}
+    teamCfg := &config.TeamConfig{Enabled: true, DefaultTeam: "default-team"}
+    handler := RBACAuth(cfg, teamCfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        p := PrincipalFromContext(r.Context())
+        if p.Team == nil || p.Team.ID != "credential-team" {
+            t.Fatalf("credential team = %#v, want credential-team", p.Team)
+        }
+        if got := adapter.TenantFromContext(r.Context()); got != "credential-team" {
+            t.Errorf("tenant = %q, want credential-team", got)
+        }
+    }))
+    req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+    ctx := ContextWithPrincipal(req.Context(), &Principal{
+        AuthMethod: "api-key",
+        KeyConfig:  &config.AuthKeyConfig{Name: "verified-key"},
+        Team:       &TeamInfo{ID: "credential-team", Name: "credential-team"},
+    })
+    ctx = adapter.WithTenant(ctx, "credential-team")
+    handler.ServeHTTP(httptest.NewRecorder(), req.WithContext(ctx))
 }
 
 func TestRBACAuth_TeamFromOIDCClaim(t *testing.T) {

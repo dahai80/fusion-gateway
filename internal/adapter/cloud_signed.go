@@ -387,11 +387,28 @@ func AggregateAnthropicStreamEvents(ctx context.Context, evCh <-chan AnthropicSt
 			if ev.StopReason != "" {
 				resp.StopReason = ev.StopReason
 			}
+			if len(ev.Delta) > 0 {
+				var delta struct {
+					StopReason   string  `json:"stop_reason"`
+					StopSequence *string `json:"stop_sequence"`
+				}
+				if err := json.Unmarshal(ev.Delta, &delta); err != nil {
+					slog.Warn("anthropic aggregate message_delta unmarshal error", "error", err)
+				} else {
+					if delta.StopReason != "" {
+						resp.StopReason = delta.StopReason
+					}
+					if delta.StopSequence != nil {
+						resp.StopSequence = delta.StopSequence
+					}
+				}
+			}
 			if ev.StopSequence != nil {
 				resp.StopSequence = ev.StopSequence
 			}
 		case "message_stop":
 			resp.Content = blocks
+			resp.UpstreamMessageStop = true
 			return resp, nil
 		case "error":
 			var errBody struct {

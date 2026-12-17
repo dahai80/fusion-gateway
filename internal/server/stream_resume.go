@@ -76,6 +76,9 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     if fh := adapter.FusionHeadersFromContext(ctx); fh != nil {
         liveCtx = adapter.WithFusionHeadersMap(liveCtx, fh)
     }
+    if canaryAdapter, canaryGroup := adapter.CanarySelectionFromContext(ctx); canaryAdapter != "" || canaryGroup != "" {
+        liveCtx = adapter.WithCanarySelection(liveCtx, canaryAdapter, canaryGroup)
+    }
     // #157: carry the gateway-authoritative tenant + identity lease signals
     // onto the decoupled liveCtx so the outbound upstream request still gets
     // X-Fusion-Tenant + X-Fusion-Priority/Max-Tokens (InjectFusionHeaders
@@ -103,6 +106,20 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     wantUsage := isBridge || streamCfg.TerminatorUsageEnabled() || (req.StreamOptions != nil && req.StreamOptions.IncludeUsage)
     ch, err := streamChatWithUsage(liveCtx, provider, req, wantUsage, decision.Backend == router.LocalBackend)
     if err != nil {
+        emitError := func() {
+            abort := ctx.Err() != nil
+            errorClass := "upstream_error"
+            if abort {
+                errorClass = "client_canceled"
+            }
+            s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, abort, errorClass)
+        }
+        if ctx.Err() != nil {
+            s.recordCanaryTerminal(decision, req, false, ctx.Err(), "incomplete")
+            s.streamBuffers.Release(sid)
+            emitError()
+            return
+        }
         // RR4 slot-full diversion mirrors the plain path.
         if errors.Is(err, adapter.ErrLocalSlotFull) && decision.Backend == router.LocalBackend {
             slog.Info("RR4 local slot full, diverting resumable stream to cloud",
@@ -118,17 +135,19 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
                 return
             }
             slog.Error("RR4 resumable cloud diversion failed: no cloud provider", "model", req.Model)
-            s.streamBuffers.Release(sid)
             s.stampRouteInfo(ctx, req, decision, provider.Name())
             writeChatFailedError(ctx, w, "Stream chat failed", err)
+            emitError()
             return
         }
+        s.recordCanaryTerminal(decision, req, true, err, "upstream_error")
         slog.Error("resumable stream chat failed", "provider", provider.Name(), "error", err)
         s.streamBuffers.Release(sid)
         observability.RecordRequest(string(decision.Backend), req.Model, "error")
         s.recordOutcome(decision.Backend, decision.NodeID, false)
         s.stampRouteInfo(ctx, req, decision, provider.Name())
         writeChatFailedError(ctx, w, "Stream chat failed", err)
+        emitError()
         return
     }
 
@@ -158,6 +177,10 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     var terminalUsage streamTerminalUsage
     endReason := "ch_closed_no_done"
     clientGone := false
+    // #847: track finish_reason like the plain stream path so settleFairOutput
+    // uses the same streamUsageComplete predicate — finish_reason seen but
+    // channel closed before [DONE] is still a complete generation.
+    sawFinishReason := false
 
     // R6: the watchdog, keepalive, and chunk consumer run in ONE select loop on
     // this goroutine — mirroring the plain handleStreamChat forward loop. The
@@ -235,6 +258,14 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         lastChunkAt = time.Now()
         if chunk.Usage != nil && chunk.Usage.CompletionTokens > outputTokens {
             outputTokens = chunk.Usage.CompletionTokens
+        }
+        if !sawFinishReason {
+            for _, c := range chunk.Choices {
+                if c.FinishReason != nil {
+                    sawFinishReason = true
+                    break
+                }
+            }
         }
         if !isBridge && terminalUsage.observe(chunk) {
             return true
@@ -344,9 +375,20 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     if endReason == "watchdog_tripped" {
         observability.RecordRequest(string(decision.Backend), req.Model, "stall")
         s.recordOutcome(decision.Backend, decision.NodeID, false)
-    } else {
+    } else if endReason == "done" {
         observability.RecordRequest(string(decision.Backend), req.Model, "success")
         s.recordOutcome(decision.Backend, decision.NodeID, true)
+    } else {
+        observability.RecordRequest(string(decision.Backend), req.Model, "error")
+        s.recordOutcome(decision.Backend, decision.NodeID, false)
+    }
+    switch endReason {
+    case "done":
+        s.recordCanaryTerminal(decision, req, true, nil, "")
+    case "watchdog_tripped":
+        s.recordCanaryTerminal(decision, req, true, context.DeadlineExceeded, "watchdog_tripped")
+    default:
+        s.recordCanaryTerminal(decision, req, true, errors.New("upstream closed without terminal marker"), "incomplete")
     }
     duration := time.Since(start).Seconds()
     observability.RecordDuration(string(decision.Backend), req.Model, duration)
@@ -362,8 +404,24 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     if s.latencyTracker != nil {
         s.latencyTracker.Record(provider.Name(), time.Duration(duration*float64(time.Second)))
     }
+    // #847: settle the fair lease with the shared completion predicate —
+    // finish_reason observed before the channel closed is a complete
+    // generation even without [DONE] (#844 semantics). Must run on every
+    // terminal path, including the non-done early return below.
+    complete := streamUsageComplete(sawFinishReason, endReason)
+    observeFairOutput(ctx, outputTokens)
+    settleFairOutput(ctx, complete)
+    if endReason != "done" {
+        if endReason == "ch_closed_no_done" {
+            endReason = "incomplete"
+        }
+        errorClass := endReason
+        s.emitHarnessPost(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, false, errorClass)
+        s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+        return
+    }
     // Cost tracking (#159: record + charge quota in one sink)
-    s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+    s.recordLLMAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
     // Buffer is retained for the TTL reconnect window — NOT released here.
     // reapExpiredStreamBuffers evicts past-TTL entries.
 }

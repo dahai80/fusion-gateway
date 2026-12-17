@@ -163,10 +163,11 @@ func openAICompletionToAnthropicMessage(raw []byte, status int) ([]byte, int) {
         resp.StopReason = anthropicStopReasonFromOpenAI(ch.FinishReason)
     }
     if cc.Usage != nil {
+        cachedTokens := cc.Usage.CachedTokenCount()
         resp.Usage = adapter.AnthropicUsage{
-            InputTokens:          cc.Usage.PromptTokens,
+            InputTokens:          max(0, cc.Usage.PromptTokens-cachedTokens),
             OutputTokens:         cc.Usage.CompletionTokens,
-            CacheReadInputTokens: cc.Usage.CachedTokenCount(),
+            CacheReadInputTokens: cachedTokens,
         }
     }
     // #363 F2: a 200 completion with zero content blocks (no reasoning, text,
@@ -483,7 +484,7 @@ func (b *anthropicSSEBridge) emitThinkingDelta(text string) {
         slog.Debug("bridge: thinking block opened", "model", b.model, "index", b.thinkIdx)
         raw, _ := json.Marshal(adapter.AnthropicStreamEvent{
             Type: "content_block_start", Index: b.thinkIdx,
-            ContentBlock: &adapter.AnthropicContentBlock{Type: "thinking", Thinking: ""},
+            ContentBlock: &adapter.AnthropicContentBlock{Type: "thinking", Thinking: "", Signature: ""},
         })
         b.forward("event: content_block_start\ndata: " + string(raw) + "\n\n")
     }
@@ -683,15 +684,16 @@ func (b *anthropicSSEBridge) forward(frame string) {
 func (b *anthropicSSEBridge) Finalize() {
     if !b.headerSent {
         b.headerSent = true
-        b.ResponseWriter.WriteHeader(b.status)
         isJSONError := b.status >= 400 || len(b.pending) > 0
         if isJSONError {
-            out := anthropicErrorEnvelope(b.pending, b.status)
             b.ResponseWriter.Header().Set("Content-Type", "application/json")
+            b.ResponseWriter.WriteHeader(b.status)
+            out := anthropicErrorEnvelope(b.pending, b.status)
             _, _ = b.ResponseWriter.Write(out)
             b.pending = nil
             return
         }
+        b.ResponseWriter.WriteHeader(b.status)
         // 200 with zero bytes: an SSE stream that produced no chunks — fall
         // through to the minimal-message terminal below.
     }

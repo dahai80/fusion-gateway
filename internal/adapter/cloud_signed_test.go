@@ -167,6 +167,22 @@ func TestAggregateAnthropicStreamEvents_Text(t *testing.T) {
 	}
 }
 
+func TestAggregateAnthropicStreamEvents_StopReasonFromDelta(t *testing.T) {
+    evCh := make(chan AnthropicStreamEvent, 4)
+    evCh <- AnthropicStreamEvent{Type: "message_start", Message: &AnthropicResponse{ID: "msg_stop"}}
+    evCh <- AnthropicStreamEvent{Type: "message_delta", Delta: json.RawMessage(`{"stop_reason":"max_tokens","stop_sequence":null}`)}
+    evCh <- AnthropicStreamEvent{Type: "message_stop"}
+    close(evCh)
+
+    resp, err := AggregateAnthropicStreamEvents(context.Background(), evCh, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if resp.StopReason != "max_tokens" {
+        t.Fatalf("StopReason = %q, want nested message_delta value max_tokens", resp.StopReason)
+    }
+}
+
 // TestAggregateAnthropicStreamEvents_InputFromDelta (#430 live finding):
 // some Anthropic-compatible upstreams (glm-5 proxy) report input_tokens=0 in
 // message_start and the real count only in message_delta — the aggregator
@@ -213,6 +229,24 @@ func TestAggregateAnthropicStreamEvents_ThinkingAndSignature(t *testing.T) {
 	if resp.Content[0].Type != "thinking" || resp.Content[0].Thinking != "reason here" || resp.Content[0].Signature != "sig-abc" {
 		t.Fatalf("unexpected thinking block: %+v", resp.Content[0])
 	}
+}
+
+func TestAggregateAnthropicStreamEvents_RedactedThinking(t *testing.T) {
+    evCh := make(chan AnthropicStreamEvent, 4)
+    evCh <- AnthropicStreamEvent{Type: "message_start", Message: &AnthropicResponse{ID: "msg_redacted"}}
+    evCh <- AnthropicStreamEvent{Type: "content_block_start", Index: 0, ContentBlock: &AnthropicContentBlock{Type: "redacted_thinking", Data: "encrypted-reasoning"}}
+    evCh <- AnthropicStreamEvent{Type: "content_block_stop", Index: 0}
+    evCh <- AnthropicStreamEvent{Type: "message_stop"}
+    close(evCh)
+
+    resp, err := AggregateAnthropicStreamEvents(context.Background(), evCh, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if len(resp.Content) != 1 || resp.Content[0].Data != "encrypted-reasoning" {
+        raw, _ := json.Marshal(resp)
+        t.Fatalf("redacted thinking data was dropped: %s", raw)
+    }
 }
 
 func TestAggregateAnthropicStreamEvents_ToolUse(t *testing.T) {

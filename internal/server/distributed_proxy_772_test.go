@@ -101,6 +101,34 @@ func Test772_ForwardsToDistributedSurface(t *testing.T) {
     }
 }
 
+func Test860_DistributedPeerProxy_VerifiedTenantOverridesForgedHeaders(t *testing.T) {
+    var captured http.Header
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        captured = r.Header.Clone()
+        w.WriteHeader(http.StatusNoContent)
+    }))
+    defer upstream.Close()
+    s := newTestServer772(t, config.DistributedConfig{
+        Peers: []config.DistributedPeerConfig{{Name: "alpha", BaseURL: upstream.URL}},
+    })
+    mux := http.NewServeMux()
+    s.registerDistributedRoutes(mux)
+    req := httptest.NewRequest(http.MethodPost, "/gw/distributed/alpha/pipeline_step", strings.NewReader("{}"))
+    for _, header := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+        req.Header.Set(header, "tenant-forged")
+    }
+    ctx := adapter.WithTenant(req.Context(), "tenant-distributed")
+    rec := httptest.NewRecorder()
+
+    mux.ServeHTTP(rec, req.WithContext(ctx))
+
+    for _, header := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+        if got := captured.Get(header); got != "tenant-distributed" {
+            t.Errorf("%s = %q, want tenant-distributed", header, got)
+        }
+    }
+}
+
 // Test772_NoPeersNoRoutes: empty distributed.peers registers nothing — the
 // pre-#772 fail-closed default.
 func Test772_NoPeersNoRoutes(t *testing.T) {

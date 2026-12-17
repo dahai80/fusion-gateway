@@ -24,6 +24,7 @@ import (
 
 	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/admin"
+	"github.com/fusion-gateway/fusion-gateway/internal/attemptjournal"
 	adminui "github.com/fusion-gateway/fusion-gateway/internal/admin/ui"
 	"github.com/fusion-gateway/fusion-gateway/internal/billing"
 	"github.com/fusion-gateway/fusion-gateway/internal/browser"
@@ -37,6 +38,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/exchange"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
+	"github.com/fusion-gateway/fusion-gateway/internal/harness"
 	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 	"github.com/fusion-gateway/fusion-gateway/internal/identity"
 	pb "github.com/fusion-gateway/fusion-gateway/internal/identity/pb"
@@ -104,6 +106,10 @@ type Server struct {
 	// sink for fusion-trainer RL datasets. nil when the plane is disabled —
 	// every touchpoint is nil-safe.
 	rolloutTap *rollout.Tap
+	// attemptJournal (#844): durable idempotent settlement journal for
+	// per-attempt token usage. nil when accounting.attempt_journal.enabled
+	// is false — every touchpoint is nil-safe and behavior is unchanged.
+	attemptJournal *attemptjournal.Journal
 	cache      *cache.Cache
 	// R2: coalesces concurrent same-key non-stream chat fetches to prevent
 	// cold-key cache stampede (N misses → N upstream calls). nil-safe: the
@@ -206,6 +212,7 @@ type Server struct {
 	// first Add) so hot-reload can enable the feature without a restart.
 	// nil-safe: gates and the record sink skip when nil.
 	taskLedger *TaskBudgetLedger
+	harness    *harness.Manager
 	// feedbackStore is the fusion_ops.feedback ingest (fusion-site#215),
 	// wired by main.go when the ops DSN is present; nil keeps the endpoint
 	// answering 503.
@@ -483,9 +490,39 @@ func (s *Server) chargeQuota(keyName, teamID string, costUSD float64) {
 // the per-key + per-tenant quota counters. Replaces the prior
 // costTracker.Record-only call sites so a request actually decrements the
 // budget it consumed. ctx carries the Principal (key name + bound team).
+func (s *Server) recordLLMAndCharge(ctx context.Context, backend, model string, promptTokens, completionTokens int) {
+	s.emitHarnessPost(ctx, backend, model, promptTokens, completionTokens, false, "")
+	s.recordAndCharge(ctx, backend, model, promptTokens, completionTokens)
+}
+
 func (s *Server) recordAndCharge(ctx context.Context, backend, model string, promptTokens, completionTokens int) {
 	if s.costTracker == nil {
 		return
+	}
+	// #844: fsync the exact usage to the durable journal BEFORE publication
+	// so a crash between the two is recoverable without loss or
+	// double-counting. An incomplete attempt (upstream closed without a
+	// terminal chunk) already has a zero-billable partial on disk — never
+	// settle over it.
+	journalKey := ""
+	if s.attemptJournal != nil && !attemptJournalIncomplete(ctx) {
+		if entry := middleware.GetRequestLog(ctx); entry != nil && entry.ID != "" {
+			journalKey = attemptjournal.Key(entry.ID, backend)
+			if err := s.attemptJournal.CommitSettled(attemptjournal.Record{
+				ClientRequestID:   entry.ID,
+				UpstreamAttemptID: backend,
+				State:             attemptjournal.StatePending,
+				Backend:           backend,
+				Model:             model,
+				Usage: attemptjournal.Usage{
+					PromptTokens:     int64(promptTokens),
+					CompletionTokens: int64(completionTokens),
+				},
+			}); err != nil {
+				slog.Warn("attempt journal: settlement commit failed; publishing without durable record", "error", err, "backend", backend, "model", model)
+				journalKey = ""
+			}
+		}
 	}
 	// #172: propagate the config file's cost_markup into the tracker on the
 	// request path so the admin knob actually affects billing. Reads the live
@@ -515,6 +552,13 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 	}
 	tc := taskContextForSink(ctx, keyName, isMaster, trustedKeys)
 	billed := s.costTracker.RecordWithTask(keyName, backend, model, promptTokens, completionTokens, trafficFeaturesFromLog(ctx), tc.toCostTask(), tc.IdempotencyKey)
+	// #844: the publication succeeded — mark the durable record published so
+	// a restart never replays it (idempotency: no double-count).
+	if journalKey != "" {
+		if err := s.attemptJournal.MarkPublished(journalKey); err != nil {
+			slog.Warn("attempt journal: publish marker failed; record stays pending for restart replay", "error", err, "backend", backend, "model", model)
+		}
+	}
 	s.chargeQuota(keyName, teamID, billed)
 	// #822: accumulate the accounted call into the per-task budget ledger
 	// (trusted work-item attribution only; no-op when the feature is off or
@@ -1031,10 +1075,14 @@ func New(
 		mcpHandler:        initMCPHandler(cfg),
 		taskRegistry:      NewTaskRegistry(),
 		taskLedger:        newTaskBudgetLedgerFromConfig(cfg),
+		harness:           harness.NewManager(),
 		activeReqs:        newActiveRequests(),
 		shutdownCtx:       shutdownCtx,
 		shutdownCancel:    shutdownCancel,
 		browserHandler:    browserHandler,
+	}
+	if err := srv.harness.Configure(cfg.Config.Routing.Harness); err != nil {
+		slog.Error("harness hooks remain unavailable after initialization failure", "error", err)
 	}
 	// Governance dashboard: cooldown arm/clear land in fg_gateway_events
 	// via the persistence sink (no-op log-only when persistence is off).
@@ -1072,6 +1120,18 @@ func New(
 			MaxQueue:    cfg.Config.RolloutTap.MaxQueue,
 		})
 		slog.Info("rollout tap plane wired (#608)", "sink_path", cfg.Config.RolloutTap.SinkPath, "content_mode", cfg.Config.RolloutTap.ContentMode, "tenants", len(cfg.Config.RolloutTap.Tenants))
+	}
+	// #844: durable attempt journal. nil when disabled — no file is opened
+	// and settlement behaves exactly as before (fail-closed off).
+	if cfg.Config.Accounting.AttemptJournal.Enabled {
+		if j, jerr := openAttemptJournal(cfg.Config.Store.DataDir, cfg.Config.Accounting.AttemptJournal.Path, cfg.Config.Accounting.AttemptJournal.MaxBytes); jerr != nil {
+			slog.Error("attempt journal open failed; settlement journaling disabled this run", "error", jerr)
+		} else {
+			srv.attemptJournal = j
+			if rerr := srv.recoverAttemptJournal(); rerr != nil {
+				slog.Error("attempt journal recovery incomplete; pending records kept for next restart", "error", rerr)
+			}
+		}
 	}
 	// #157: build the fusion-identity gRPC control-plane client. NewClient
 	// returns nil on empty endpoint (caller convention: nil = disabled,
@@ -1467,6 +1527,11 @@ func (s *Server) Start() error {
 		mux.HandleFunc("/admin/api/canary/promote", s.withMiddleware(s.handleCanaryPromote))
 		mux.HandleFunc("/admin/api/canary/", s.withMiddleware(s.handleCanaryDelete))
 		mux.HandleFunc("/admin/api/canary", s.withMiddleware(s.handleCanaryList))
+		// #843: role rollback state/history reads and audited stable overrides
+		// stay on the management plane; inference keys are never admin actors.
+		mux.HandleFunc("/admin/api/canary/rollback/state", s.withAdminOnly(s.handleCanaryRollbackState))
+		mux.HandleFunc("/admin/api/canary/rollback/history", s.withAdminOnly(s.handleCanaryRollbackHistory))
+		mux.HandleFunc("/admin/api/canary/rollback/override", s.withAdminOnly(s.handleCanaryRollbackOverride))
 		mux.Handle("/admin/", http.StripPrefix("/admin/", adminui.Handler()))
 	}
 
@@ -1721,6 +1786,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.shellPoller.Stop()
 	}
 	s.rateLimiter.Close()
+	// #844: close the attempt journal last-ish so any settlement written
+	// during the drain is fsynced before exit.
+	if s.attemptJournal != nil {
+		if jerr := s.attemptJournal.Close(); jerr != nil {
+			slog.Warn("attempt journal close error", "error", jerr)
+		}
+	}
 	s.cache.Close()
 	s.semanticCache.Close()
 	// #157: tear down the identity gRPC control-plane channel. Best-effort —
@@ -1740,6 +1812,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// #633: flush prepaid balances so a graceful restart never loses
 	// deductions from the last second.
 	s.billingLedger.Flush()
+	if s.harness != nil {
+		s.harness.Close()
+	}
 	return err
 }
 
@@ -1897,6 +1972,7 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		slot := s.activeReqs.Begin(r.Method, r.URL.Path, entry.TraceID)
 		defer s.activeReqs.End(slot)
 		r = middleware.WithRequestLogContext(r, entry)
+		r = r.WithContext(adapter.WithFusionHeaders(r.Context(), r))
 		// #790: parse the task-context headers once (trust is decided later,
 		// at each sink, from the authenticated principal).
 		r = withTaskContext(r, parseTaskContext(r))
@@ -2178,6 +2254,7 @@ func (s *Server) releaseIdentityLease(ctx context.Context, entry *store.RequestL
 // buildMiddlewareChain constructs the static middleware chain (everything except ConfigSnapshot)
 func (s *Server) buildMiddlewareChain() {
 	chain := []func(http.Handler) http.Handler{
+		middleware.StripUntrustedTenantHeaders,
 		middleware.RequestID,
 		observability.HTTPMiddleware,
 		middleware.CORS(&s.cfg.Config.CORS),
@@ -2243,6 +2320,11 @@ func (s *Server) buildMiddlewareChain() {
 
 // RebuildMiddlewareChain rebuilds the middleware chain on config reload
 func (s *Server) RebuildMiddlewareChain(newCfg *config.ConfigSnapshot) {
+	if s.harness != nil {
+		if err := s.harness.Configure(newCfg.Config.Routing.Harness); err != nil {
+			slog.Error("harness hooks reload failed", "error", err, "config_version", newCfg.Version)
+		}
+	}
 	// Issue #541: a reload that disables overflow (or zeroes the cooldown)
 	// must drop the stale in-memory cooldown window — the gate already
 	// checks Enabled, but arming is self-perpetuating while local fails, so

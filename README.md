@@ -209,7 +209,7 @@ See `config.example.yaml` for full reference. Key settings:
 | `rbac.default_role` | viewer | Default role when no OIDC claims: admin, editor, viewer |
 | `rbac.trust_oidc_claims` | false | Opt-in: map OIDC role/groups claims onto the RBAC role. Off by default so claim pollution cannot grant admin |
 | `team.enabled` | false | Enable team/org management |
-| `team.default_team` | default | Default team for unassigned keys |
+| `team.default_team` | default | Default team for verified API-key or OIDC identities without a credential-bound team; anonymous, master-key, legacy-key, and service-key-only identities remain tenantless |
 | `semantic_cache.enabled` | false | Enable semantic cache (similarity-based hit) |
 | `semantic_cache.similarity_threshold` | 0.92 | Cosine similarity threshold for cache hit |
 | `semantic_cache.max_entries` | 5000 | Max entries in semantic cache |
@@ -468,6 +468,25 @@ fusion-trainer's NightlyFlywheel (fusion-trainer#181) registers each nightly-gat
 
 #834's `/admin/api/routing/{canary,promote}` proposal is superseded by this namespace (noted on that issue).
 
+### Role-scoped automatic canary rollback (gateway#843)
+
+`routing.canary_rollback` adds health-based stable fallback on top of deterministic canary sampling. An allowlisted `X-Agent-Role` is evaluated independently for each `(model, role, adapter revision)`. Settled requests in the sliding window trigger rollback when canary error rate is above `error_rate_threshold` (default `0.10`) or timeout rate is above `timeout_rate_threshold` (default `0.05`), after warmup and both canary and stable-control minimum samples are met. Rollback changes only future dispatches for that role; active streams and other roles are not moved, and no retry or reroute occurs after response bytes.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.canary_rollback.enabled` | `false` | Enable role-scoped outcome evaluation and stable fallback |
+| `routing.canary_rollback.dry_run` | `true` | Record `would_rollback` history without changing dispatch |
+| `routing.canary_rollback.window_seconds` | `60` | Sliding evidence window |
+| `routing.canary_rollback.cooldown_seconds` | `300` | Stable fallback duration before warmup restarts |
+| `routing.canary_rollback.warmup_seconds` | `30` | Initial canary period excluded from settled evidence |
+| `routing.canary_rollback.minimum_samples` | `20` | Minimum settled canary samples |
+| `routing.canary_rollback.stable_minimum_samples` | `20` | Minimum stable-control samples |
+| `routing.canary_rollback.roles` | `[]` | Lowercase role labels accepted from `X-Agent-Role`; required when enabled |
+
+Only actual upstream terminal outcomes count as generation evidence. Exact/semantic cache hits and coalesced waiters record no independent outcome; client cancellation or downstream write failure remains incomplete and forces `HOLD` rather than healthy evidence. A local failure remains a failure even when cloud fallback later succeeds. State, sticky decisions, cooldowns, and history persist at `<store.data_dir>/canary_rollback.json`; corrupt or unwritable state fails closed to stable for controlled roles.
+
+Admin-only endpoints: `GET /admin/api/canary/rollback/state` (role metrics, state, generation, and cooldown), `GET /admin/api/canary/rollback/history` (rollback/dry-run/override audit records), and `POST /admin/api/canary/rollback/override` with `{model, role, reason}`. Override requires a verified admin identity, records the actor and reason, and pins only the selected role/revision to stable. Configuration changes hot-reload without discarding controller state.
+
 ### Shell factory dashboard stream proxy (gateway#837)
 
 The shell factory dashboard (MemoryLeaseMonitor / AdapterEvalCard / QuoteCalibrationCard) opens a shell-session-authenticated SSE at `GET /api/v1/factory/dashboard/stream`; the gateway proxies it to the fusion-supervisor admin face `GET /admin/api/stream/dashboard` (`catalog.supervisor_admin_url`, default `http://127.0.0.1:9100`). Framing and heartbeat comments pass through verbatim (`FlushInterval: -1`); client session credentials (Authorization / Cookie) are stripped before forwarding. Until supervisor implements the stream (supervisor#204) the upstream 404 passes through unchanged — the shell degrades honestly; an unreachable supervisor answers a 502 `supervisor_unreachable` envelope.
@@ -566,6 +585,33 @@ Half-open recovery is not starved by long probes (#763): the half-open single-pr
 
 `models.supply`/`models.aliases` are loaded from the raw YAML with a plain yaml parse, not through viper: model-name keys contain dots and viper's flattened settings tree re-nests dotted keys, which broke reload. As a related hardening, every admin config write (PUT handlers, optimization-finding apply) is dry-run validated against the full load pipeline (`config.ProbeValidate`) before it touches `config.yaml` — a mutation that cannot load is rejected with the file left unchanged instead of leaving broken YAML on disk.
 
+### Role aliases and structured output (#858/#859)
+
+`role:*` aliases resolve before normal model routing. `primary` and `fallback` use qualified model IDs; `mlx-community/...` binds to the configured local `fusion-mlx` provider without changing direct-model resolution. Authenticated tenant overrides are selected only from server-side `overrides`; client headers cannot choose them. Provider health, recent route failures, TTFT p99, key allowlists, shell tenant policy, and privacy routing filter candidates. Responses carry `X-Gateway-Model` with the final qualified model, and request logs persist role, primary, final model, fallback use, and latency. Direct model names remain accepted but emit a deprecation warning.
+
+```yaml
+roles:
+    role:editor_json:
+        primary: mlx-community/Qwen3-32B-4bit
+        fallback: dashscope/qwen3-32b-instruct
+        constraints:
+            requires_json_schema: true
+            max_tokens: 4096
+        overrides:
+            tenant-a: dashscope/qwen3-32b-instruct
+model_capabilities:
+    fusion-mlx/mlx-community/Qwen3-32B-4bit:
+        supports_json_schema: true
+        supports_json_object: true
+        supports_grammar: true
+        structured_output_backend: xgrammar
+    dashscope/qwen3-32b-instruct:
+        supports_json_object: true
+        structured_output_backend: prompt_only
+```
+
+`GET /v1/models/{model}/capabilities` is authenticated and read-only. Configure grammar-backed claims only after backend verification; `supports_json_schema: false` downgrades unproven XGrammar/Outlines advertisements to `prompt_only`. JSON Schema requests use Draft 2020-12 validation. Native-capable providers receive the original `response_format`; JSON-object-only providers receive `json_object` plus a schema system prompt; prompt-only providers may configure `repair_model` for one centralized helper repair. Invalid output gets at most two provider attempts in total across retry, repair, and role failover, with retry temperature zero. Final failure is HTTP 422 with `error: schema_validation_failed` and `raw`. Structured streaming is rejected with HTTP 400 before upstream dispatch; invalid streamed JSON is never returned as success. Structured requests bypass response caches and generic cloud fallback.
+
 ### Minimal backend entries
 
 `backends.<name>.api_key_env` names the environment variable holding the key (resolved at load/reload; plaintext `api_key` still works but logs a deprecation WARN). When `base_url`/`timeout` are omitted, a built-in vendor table fills them per `type` (deepseek, dashscope, baichuan, moonshot, minimax, hunyuan, qianfan, glm, anthropic, openai, siliconflow, openrouter, lingyiwanwu, zhipu). Resource-specific providers (bedrock, foundry) still require an explicit `base_url`.
@@ -619,6 +665,8 @@ save), timeout, and optional model list. Keys live in this gateway's
 default model. Changes are written atomically and the live config is reloaded
 immediately. Deleting the last enabled provider is refused so the gateway
 cannot be left with no upstream.
+
+Real structured-output acceptance is available through `go test ./internal/server/ -run TestLiveStructuredOutputGoldenCorpus -v` with `FUSION_GATEWAY_LIVE_BASE_URL`, `FUSION_GATEWAY_LIVE_MODEL`, `FUSION_GATEWAY_LIVE_CORPUS` (a non-empty JSON array of `{prompt,schema}`), and optional `FUSION_GATEWAY_LIVE_API_KEY`/`FUSION_GATEWAY_LIVE_RUNS`. The default is 1000 runs; the test fails when measured acceptance is below 99% or the gateway health endpoint reports no loaded model. It never simulates a loaded model or an acceptance result.
 
 ## API Endpoints
 
@@ -1901,11 +1949,13 @@ The gateway is the **authoritative source of tenant identity** for every proxied
 
 ### Gateway → backend contract
 
-On **every** outbound upstream request the gateway injects two headers:
+On every **authenticated** outbound upstream request the gateway derives tenant identity from the authenticated request context, strips all client-supplied tenant headers, and injects these headers. Request-scoped model discovery follows the same contract. Background health and discovery work without an authenticated context remains tenantless; the gateway never invents tenant identity for it.
 
 | Header | Value | Meaning |
 |--------|-------|---------|
-| `X-Fusion-Tenant` | `<team_id>` | **Authoritative tenant** for this request, derived solely from the credential. NOT in the client passthrough set — a client cannot set or override it. Omitted only for master/legacy keys with no team binding (single-tenant default). |
+| `X-Tenant-Id` | `<team_id>` | Canonical tenant header for downstream services. Omitted for anonymous callers and master/legacy keys with no verified team binding. |
+| `X-Fusion-Tenant-ID` | `<team_id>` | Fusion canonical alias carrying the same verified tenant value. |
+| `X-Fusion-Tenant` | `<team_id>` | Legacy compatibility alias carrying the same verified tenant value; downstream services should migrate to `X-Tenant-Id`. |
 | `X-Fusion-Route` | `gateway-decision` | **Origin signal** — the request passed through the gateway's auth + tenant derivation. A request reaching a backend without this header did NOT originate from the gateway. |
 
 Backends (fusion-mlx, fusion-memory, fusion-model-hub, ...) consume these as follows:
@@ -1918,6 +1968,8 @@ Backends (fusion-mlx, fusion-memory, fusion-model-hub, ...) consume these as fol
 The CLI and local clients can reach backend services on their **direct local ports** (fusion-mlx :11434, fusion-memory :11435, ...) without going through the gateway. The gateway cannot close this on its own — each backend must enforce the origin gate. This is tracked as upstream issues:
 
 - fusion-mlx#756 — direct-port rejection + `X-Fusion-Tenant` scoping
+- fusion-mlx#2000 — tenant-namespaced KV cache and fail-closed tenant validation
+- fusion-office#143 — `DeckRecord` tenant/owner binding and per-call ownership verification
 - fusion-memory#16 — direct-port rejection + tenant-scoped memory/KG stores
 - fusion-model-hub#53 — **implemented** (gateway-origin + `X-Fusion-Tenant` enforcement shipped)
 - fusion-rag#61 — **implemented** (fusion-kb renamed fusion-rag; gateway-origin + tenant scoping shipped)

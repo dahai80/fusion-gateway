@@ -80,10 +80,15 @@ type RouteDecision struct {
     // tokens = 0 — a conservative upper bound). 0 when unpriced or when
     // the backend prices only against post-dispatch GPU wall seconds.
     EstCostUSD float64
+    CanaryGroup string
+    CanaryAdapter string
+    CanaryGeneration uint64
+    Role string
 }
 
 type RouteRequest struct {
     Model    string
+    Role string
     Messages interface{}
     // Text is the flattened request text (last user message for chat). Populated
     // by the server for the D4 semantic intent classifier (issue #22) so the
@@ -199,6 +204,7 @@ type Engine struct {
     // constructed so hot-reload can enable routing.canary without a restart
     // (#617 boot-time-state trap); disabled = Apply consults nothing.
     canary *CanaryRegistry
+    canaryRollback *CanaryRollbackController
     // #832: optional routing-decision event sink (fusion-event UDS bus).
     // Nil = emission disabled; wired once at startup by main.go.
     routingEventSink RoutingEventSink
@@ -257,6 +263,7 @@ type Engine struct {
     // the handler falls back to localQueue (single-tier) or no queue. The
     // handler gates before forwarding; the engine stays pure (no blocking).
     tierQueue *TierQueue
+    fairQueue *fairQueue
     // eventRecorder is the P3b structured-audit hook: breaker trip transitions
     // land in fg_gateway_events so the anomaly detector (plan §15.1 熔断异常)
     // has a durable signal. Wired via SetEventRecorder; nil = not wired. The
@@ -319,6 +326,7 @@ func NewEngine(cfg *config.ConfigSnapshot, hwCollector *hardware.Collector) *Eng
         // is configured (empty dir = in-memory only).
         canary: newCanaryRegistry(cfg),
     }
+    e.canaryRollback = newCanaryRollbackController(e, cfg)
 
     // Sub-task 3 (#102 ADR-001): opt-in local wait-queue, engaged ONLY in
     // mode=local + queue_enabled. In hybrid/cloud mode the engine falls back
@@ -329,6 +337,7 @@ func NewEngine(cfg *config.ConfigSnapshot, hwCollector *hardware.Collector) *Eng
     // mode=local only; tier_queue.enabled gates it independently. The handler
     // prefers tierQueue when set, else localQueue.
     e.tierQueue = buildTierQueue(cfg)
+    e.fairQueue = buildFairQueue(cfg)
 
     return e
 }
@@ -417,6 +426,9 @@ func (e *Engine) UpdateConfig(cfg *config.ConfigSnapshot) {
     e.inFlightMu.Lock()
     defer e.inFlightMu.Unlock()
     e.cfg = cfg
+    if e.canaryRollback != nil {
+        e.canaryRollback.UpdateConfig(cfg.Config.Routing.CanaryRollback)
+    }
     slog.Info("router engine config updated", "version", cfg.Version)
 }
 
@@ -433,6 +445,7 @@ func (e *Engine) DrainAndApply(cfg *config.ConfigSnapshot) {
     inFlightFn := e.localInFlight
     oldLocalQueue := e.localQueue
     oldTierQueue := e.tierQueue
+    oldFairQueue := e.fairQueue
     e.inFlightMu.RUnlock()
     // B8 (audit): drain previously watched only the in-flight count — with
     // in-flight==0 but queued waiters on localQueue/tierQueue, the queues were
@@ -449,6 +462,9 @@ func (e *Engine) DrainAndApply(cfg *config.ConfigSnapshot) {
             for _, n := range oldTierQueue.Waiters() {
                 total += n
             }
+        }
+        if oldFairQueue != nil {
+            total += oldFairQueue.WaiterCount()
         }
         return total
     }
@@ -485,12 +501,29 @@ func (e *Engine) DrainAndApply(cfg *config.ConfigSnapshot) {
     oldTierEnabled := e.tierQueue != nil
     e.tierQueue = buildTierQueue(cfg)
     newTierEnabled := e.tierQueue != nil
+    oldFairEnabled := e.fairQueue != nil
+    e.fairQueue = buildFairQueue(cfg)
+    newFairEnabled := e.fairQueue != nil
     e.inFlightMu.Unlock()
+    if e.canaryRollback != nil {
+        e.canaryRollback.UpdateConfig(cfg.Config.Routing.CanaryRollback)
+    }
     if oldQueueState != newQueueState {
         slog.Info("config applied: local queue rebuilt", "version", cfg.Version, "before", oldQueueState, "after", newQueueState)
     }
     if oldTierEnabled != newTierEnabled {
         slog.Info("config applied: tier queue rebuilt", "version", cfg.Version, "before_enabled", oldTierEnabled, "after_enabled", newTierEnabled)
+    }
+
+    if oldFairEnabled != newFairEnabled {
+        slog.Info("config applied: fair queue rebuilt", "version", cfg.Version, "before_enabled", oldFairEnabled, "after_enabled", newFairEnabled)
+    }
+    if oldFairQueue != nil && oldFairQueue != e.fairQueue {
+        if err := oldFairQueue.Close(); err != nil {
+            slog.Error("closing replaced fair dispatch queue failed", "error", err)
+        } else {
+            slog.Info("replaced fair dispatch queue closed")
+        }
     }
 
     // EI3: inherit the OLD breakers' trip state onto the NEW ones. Without
@@ -612,6 +645,12 @@ func (e *Engine) LocalTierQueue() *TierQueue {
     return e.tierQueue
 }
 
+func (e *Engine) LocalFairQueue() *fairQueue {
+    e.inFlightMu.RLock()
+    defer e.inFlightMu.RUnlock()
+    return e.fairQueue
+}
+
 // Shutdown releases engine-owned background goroutines. B9: the session
 // affinity evict loop is a long-lived worker launched in NewSessionAffinity;
 // without an explicit Stop it survives process exit as a dangling goroutine
@@ -624,6 +663,15 @@ func (e *Engine) Shutdown() {
     e.affinityMu.RUnlock()
     if sa != nil {
         sa.Stop()
+    }
+    e.inFlightMu.Lock()
+    fairQueue := e.fairQueue
+    e.fairQueue = nil
+    e.inFlightMu.Unlock()
+    if fairQueue != nil {
+        if err := fairQueue.Close(); err != nil {
+            slog.Error("closing fair dispatch queue during shutdown failed", "error", err)
+        }
     }
     slog.Info("router engine shutdown complete")
 }
@@ -1014,6 +1062,10 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     // lock-free, then take breakerMu for the dispatch. The IntentResult is
     // threaded back into decideLocked.
     snap := e.snapshotWiring()
+    hwMetrics := hardware.HardwareMetrics{}
+    if snap.hwCollector != nil {
+        hwMetrics = snap.hwCollector.RouteMetricsForDecision()
+    }
     intentResult := e.classifyIntentUnlocked(ctx, cfg, req, snap.classifier, snap.heuristicClassifier)
 
     // RFC-012 2b (#800): allowed backend set FIRST — privacy pin resolved
@@ -1069,7 +1121,7 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     } else if stageD != nil {
         decision = stageD
     } else {
-        decision = e.decideLocked(ctx, cfg, req, &trips, intentResult, snap)
+        decision = e.decideLocked(ctx, cfg, req, &trips, intentResult, snap, hwMetrics)
     }
     // #800: enforce the allowed set INSIDE the same RLock — the conversion
     // may need tryClusterLocked (breakerMu held) and must see the same
@@ -1084,15 +1136,45 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     // cowork space id when present (P0.3 precedent); anonymous local
     // requests sample per-request only when share >= 1.
     if decision != nil && !decision.Rejected && decision.Backend == LocalBackend && decision.Adapter == "" {
+        decision.Role = req.Role
         if cfg.Config.Routing.Canary.Enabled && e.canary != nil {
+            if entry := e.canary.Entry(req.Model); entry != nil {
+                decision.CanaryAdapter = entry.Adapter
+            }
             if adapter, variant := e.canary.Apply(req.Model, req.SpaceID); adapter != "" {
                 decision.Adapter = adapter
+                decision.CanaryAdapter = adapter
                 decision.Reason = "canary_" + variant
+                decision.CanaryGroup = "canary"
                 observability.CanaryRoutedTotal(req.Model, variant)
                 slog.Info("canary adapter sampled",
                     "model", req.Model, "adapter", adapter, "variant", variant)
-            } else if variant == "none" && req.SpaceID != "" {
-                observability.CanaryRoutedTotal(req.Model, "stable")
+                if e.canaryRollback != nil {
+                    roleDecision := e.canaryRollback.Apply(req.Model, req.Role, req.SpaceID)
+                    if roleDecision.Group == "stable" {
+                        decision.Adapter = ""
+                        decision.CanaryGroup = "stable"
+                        decision.CanaryGeneration = roleDecision.Generation
+                        decision.Reason = "canary_rollback_" + roleDecision.Reason
+                    } else if roleDecision.Group == "canary" {
+                        decision.CanaryGeneration = roleDecision.Generation
+                    }
+                }
+            } else if variant == "none" {
+                roleControlled := false
+                if e.canaryRollback != nil {
+                    roleDecision := e.canaryRollback.Apply(req.Model, req.Role, req.SpaceID)
+                    if roleDecision.Group != "legacy" {
+                        decision.CanaryGroup = "stable"
+                        decision.CanaryGeneration = roleDecision.Generation
+                        decision.Reason = "canary_rollback_stable_control"
+                        roleControlled = true
+                    }
+                }
+                if req.SpaceID != "" || roleControlled {
+                    decision.CanaryGroup = "stable"
+                    observability.CanaryRoutedTotal(req.Model, "stable")
+                }
             }
         }
     }
@@ -1128,6 +1210,12 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     decision.Tier = tierForModel(cfg, req.Model)
     decision.EstCostUSD = estimatePickedCost(ctx, cfg, decision)
     decision.DecideMS = float64(time.Since(started).Nanoseconds()) / 1e6
+    telemetrySource := hwMetrics.TelemetrySource
+    if telemetrySource == "" {
+        telemetrySource = hardware.TelemetrySourceHTTP
+    }
+    slog.Info("routing decision telemetry",
+        "routing_reason", decision.Reason, "telemetry_source", telemetrySource)
     if ms := decision.DecideMS; ms > 50 {
         slog.Warn("routing decision latency above acceptance target",
             "decide_ms", ms, "reason", decision.Reason)
@@ -1404,7 +1492,7 @@ func (e *Engine) tryLocalClusterHALocked(cfg *config.ConfigSnapshot, model strin
     return &RouteDecision{Backend: ClusterBackend, Reason: "ha_routing:mac", NodeID: nodeID}
 }
 
-func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, req *RouteRequest, trips *[]string, intent *IntentResult, snap routeSnapshot) *RouteDecision {
+func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, req *RouteRequest, trips *[]string, intent *IntentResult, snap routeSnapshot, hwMetrics hardware.HardwareMetrics) *RouteDecision {
 
     // Fast path: embedding/rerank request type routing
     switch req.Type {
@@ -1619,7 +1707,6 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
     }
 
     // P0.5: Hardware metrics collection error
-    hwMetrics := snap.hwCollector.Latest()
     if hwMetrics.CollectionError != nil && cfg.Config.Hardware.CollectionErrorProtection {
         slog.Error("hardware metrics collection error, refusing local routing",
             "error", hwMetrics.CollectionError)
