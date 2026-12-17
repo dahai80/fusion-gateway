@@ -51,3 +51,5 @@ Coverage added (already-correct behavior, confirmed): shared global cap across r
 - #858-859 dirty layer committed 3da6ebd: blue-green test timeout 20s→60s.
 - #844 (feat/844-attempt-journal): attemptjournal pkg 7/7 + server wiring (settle-before-publish, incomplete zero-billable, restart recover, shutdown close) + docs; full -race running. Ruling: exact settlement supersedes incomplete; incomplete ctx flag blocks recordAndCharge settlement. Ruling: incomplete-record reconciliation blocked upstream (mlx#1985), noted in docs.
 - Pending: #847 Task 4 measurement, #860 suites, #862 suites, #845 suites, integration/release/deploy.
+- #860 committed b23e5f5, suites green. #862 f017738 full suite green. #845 acbe293 suites green. #844 committed 7518a78, full -race green.
+- Integration branch fix/all-open-issues: merged 845, 843 (3 conflicts: streamDone union, RoutingConfig union, anthropic canary+harness union), 844 (CHANGELOG), 858-859 (4 conflicts), 860, 862, 863 (5 conflicts). HEAD 307c489. Build+vet clean. Full -race running.

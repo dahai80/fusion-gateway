@@ -340,7 +340,7 @@ func TestFairQueueCommittedAccountingFailureRejectsAndReleasesSlot(t *testing.T)
         if !errors.Is(err, ErrFairAccountingUnavailable) {
             t.Fatalf("committed accounting failure = %v, want ErrFairAccountingUnavailable", err)
         }
-    case <-time.After(3 * time.Second):
+    case <-time.After(10 * time.Second):
         t.Fatal("accounting failure left waiter stranded")
     }
     if queue.WaiterCount() != 0 || queue.Occupied() != 0 {

@@ -688,6 +688,11 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         if errorClass == "clean" {
             errorClass = ""
         }
+        // Merged vocabularies: main's default label (channel closed without
+        // message_stop) maps to the harness upstream_error class (#863).
+        if errorClass == "ch_closed_no_stop" {
+            errorClass = "upstream_error"
+        }
         if abort {
             errorClass = "client_canceled"
         }

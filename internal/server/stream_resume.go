@@ -404,6 +404,13 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     if s.latencyTracker != nil {
         s.latencyTracker.Record(provider.Name(), time.Duration(duration*float64(time.Second)))
     }
+    // #847: settle the fair lease with the shared completion predicate —
+    // finish_reason observed before the channel closed is a complete
+    // generation even without [DONE] (#844 semantics). Must run on every
+    // terminal path, including the non-done early return below.
+    complete := streamUsageComplete(sawFinishReason, endReason)
+    observeFairOutput(ctx, outputTokens)
+    settleFairOutput(ctx, complete)
     if endReason != "done" {
         if endReason == "ch_closed_no_done" {
             endReason = "incomplete"
@@ -414,8 +421,6 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         return
     }
     // Cost tracking (#159: record + charge quota in one sink)
-    observeFairOutput(ctx, outputTokens)
-    settleFairOutput(ctx, streamUsageComplete(sawFinishReason, endReason))
     s.recordLLMAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
     // Buffer is retained for the TTL reconnect window — NOT released here.
     // reapExpiredStreamBuffers evicts past-TTL entries.
