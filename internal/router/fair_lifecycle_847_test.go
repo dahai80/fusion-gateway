@@ -75,13 +75,23 @@ func TestFairQueueProductionIdleWorkerLiftsAndExpiresZeroDebt(t *testing.T) {
         t.Fatalf("production idle worker left dormant debt = %d, want 0", got)
     }
     active.Release()
+    // #864: the released tenant keeps its positive debt (fairness state is
+    // preserved per the identity-expiry contract); only the zero-debt dormant
+    // tenant rows are cleaned up by the TTL worker.
+    oldWeightGone := func() bool {
+        _, err := ledger.client.HGet(t.Context(), ledger.key+":weights", "tenant:old").Result()
+        return err != nil
+    }
     deadline = time.Now().Add(2 * time.Second)
-    for time.Now().Before(deadline) && (server.Exists(ledger.key) || server.Exists(ledger.key+":weights")) {
+    for time.Now().Before(deadline) && !oldWeightGone() {
         time.Sleep(5 * time.Millisecond)
     }
     server.FastForward(time.Second)
-    if server.Exists(ledger.key) || server.Exists(ledger.key+":weights") {
-        t.Fatal("production TTL worker left zero-debt token/weight identity state")
+    if !oldWeightGone() {
+        t.Fatal("production TTL worker left zero-debt dormant identity state")
+    }
+    if got := ledger.tokens("active"); got != 10 {
+        t.Fatalf("production TTL worker erased released tenant debt = %d, want 10", got)
     }
     engine.Shutdown()
 }

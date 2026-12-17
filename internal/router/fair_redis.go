@@ -333,6 +333,13 @@ for _, record in ipairs(remaining) do
     local decoded = cjson.decode(record)
     queued_tenants[decoded.tenant] = true
 end
+-- No per-tick debt forgiveness for competing tenants (#864): subtracting the
+-- minimum normalized debt every maintenance tick collapses the deficit signal
+-- that weighted fair selection depends on, pinning the current winner at ~0
+-- and starving low-weight tenants under sustained backlog. Active and queued
+-- tenants keep their accumulated debt; pure deficit comparison drives dispatch
+-- order. Dormant tenants (neither active nor queued) still decay toward zero
+-- so stale debt does not penalize a tenant that returns after idling.
 local minimum = nil
 for tenant, _ in pairs(active_tenants) do
     local weight = tonumber(redis.call('HGET', KEYS[6], tenant) or '1')
@@ -354,12 +361,14 @@ if minimum ~= nil and minimum > 0 then
     local debts = redis.call('HGETALL', KEYS[4])
     for i = 1, #debts, 2 do
         local tenant = debts[i]
-        local weight = tonumber(redis.call('HGET', KEYS[6], tenant) or '1')
-        local remaining_debt = tonumber(debts[i + 1]) - math.floor(minimum * weight)
-        if remaining_debt < 0 then
-            remaining_debt = 0
+        if not active_tenants[tenant] and not queued_tenants[tenant] then
+            local weight = tonumber(redis.call('HGET', KEYS[6], tenant) or '1')
+            local remaining_debt = tonumber(debts[i + 1]) - math.floor(minimum * weight)
+            if remaining_debt < 0 then
+                remaining_debt = 0
+            end
+            redis.call('HSET', KEYS[4], tenant, remaining_debt)
         end
-        redis.call('HSET', KEYS[4], tenant, remaining_debt)
     end
 end
 local debts = redis.call('HGETALL', KEYS[4])
