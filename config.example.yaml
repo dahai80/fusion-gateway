@@ -235,6 +235,19 @@ routing:
         enabled: false
         on_miss: "serve_local"                # serve_local | reject_504
 
+    telemetry:
+        # gateway#845: opt-in low-latency fusion-mlx route telemetry. Requires a
+        # loopback hardware.mlx_metrics URL; changes require a restart. Fresh
+        # shared-memory samples replace only publisher-owned fields. Stale,
+        # invalid, or missing snapshots fall back to the real HTTP /metrics
+        # collection. Each routing decision rechecks snapshot freshness without
+        # blocking on HTTP; the collector performs fallback collection. Paths
+        # derive from the metrics port:
+        # /tmp/fusion-mlx-route-snapshot-<port>.bin and
+        # /tmp/fusion-mlx-route-events-<port>.sock.
+        shm_enabled: false
+        stale_ms: 250                           # publisher monotonic-clock freshness window
+
     signals:
         # gateway#825: consume the decision-grade fusion-mlx gauges
         # (memory_pressure_level, queued_prompt_tokens, head_of_line_wait_ms,

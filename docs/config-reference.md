@@ -81,5 +81,6 @@ Surfaces gated: `/v1/chat/completions`, legacy `/v1/completions`, `/v1/messages`
 
 - config.Load 启动即拒绝占位密钥（`fg-*`、`*-change-me`、`your-*-key`）。
 - `persistence.enabled` 翻转经热更新无效，必须重启。
+- `routing.telemetry` 默认关闭，配置变更需重启。启用后要求 `hardware.mlx_metrics.url` 使用 loopback 地址，按端口读取 `/tmp/fusion-mlx-route-snapshot-<port>.bin` 和 `/tmp/fusion-mlx-route-events-<port>.sock`。`stale_ms` 默认 250；每次路由决策都重验快照时效，过期、无效或缺失时使用已采集的 HTTP 遥测，不在决策热路径同步等待 HTTP。后台采集与 UDS 转换事件负责真实 `/metrics` 回退，不伪造未发布字段。
 - `start.sh` 启动及蓝绿 handover 前用 `--check-config` 严格只读预检活动配置：重复键等错误直接显示键名和行号并 exit 78，不恢复、不隔离、不刷新 `config.yaml.lastgood`。正常服务启动及热重载才从 last-good 恢复损坏文件，并将其隔离为 `config.yaml.corrupt-<timestamp>`。
 - 容器部署用 `config.container.yaml`（auth 关、0.0.0.0），生产切勿原样上公网。

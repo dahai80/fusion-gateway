@@ -20,6 +20,16 @@ type Collector struct {
     latest  HardwareMetrics
     worker  *lifecycle.Worker
 
+    telemetryMu     sync.Mutex
+    telemetry       config.RouteTelemetryConfig
+    telemetryStale  time.Duration
+    telemetryWorker *lifecycle.Worker
+    telemetryStarted bool
+    telemetryTransition func(context.Context, string)
+    routeSnapshotPath string
+    routeSocketPath string
+    routeReader *RouteShmReader
+
     prevPageIn  uint64
     prevPageOut uint64
     prevSampleTime time.Time
@@ -65,6 +75,7 @@ func (c *Collector) Start(ctx context.Context) {
     // EI10: launch the collect loop as a tracked lifecycle.Worker so Stop joins
     // (waits for exit) instead of just cancelling and racing a mid-collect stop.
     c.worker = lifecycle.Start(ctx, "hardware_collect_loop", c.collectLoop)
+    c.startRouteTelemetry(ctx)
     slog.Info("hardware collector started", "interval", c.cfg.CollectInterval)
 }
 
@@ -74,6 +85,7 @@ func (c *Collector) Stop() {
     } else {
         slog.Info("hardware collector stopped (never started)")
     }
+    c.stopRouteTelemetry()
 }
 
 func (c *Collector) Latest() HardwareMetrics {
@@ -86,6 +98,20 @@ func (c *Collector) SetLatestForTest(m HardwareMetrics) {
     c.mu.Lock()
     defer c.mu.Unlock()
     c.latest = m
+}
+
+func (c *Collector) storeLatest(m HardwareMetrics) {
+    c.mu.Lock()
+    c.latest = m
+    c.mu.Unlock()
+    observability.UpdateHardwareMetrics(
+        m.MemoryUsedRatio,
+        m.SwapUsed, m.SwapPageInRate, m.SwapPageOutRate,
+        m.GPUDeviceUtilization, m.GPURendererUtilization, m.GPUTilerUtilization,
+        m.GPUInUseMemory, m.GPUAllocMemory,
+        m.MLXActiveMemory,
+        m.MLXModelsLoaded, m.MLXInferenceQueueDepth,
+    )
 }
 
 func (c *Collector) collectLoop(ctx context.Context) {
@@ -144,29 +170,27 @@ func (c *Collector) collect() {
     }
 
     // Source 4: MLX /metrics
-    if c.cfg.MLXMetrics.Enabled {
+    c.telemetryMu.Lock()
+    defer c.telemetryMu.Unlock()
+    if c.telemetry.SHMEnabled {
+        c.mu.RLock()
+        previous := c.latest
+        c.mu.RUnlock()
+        preserveHTTPOnlyMetrics(&previous, &m)
+        c.refreshRouteTelemetryLocked("initial_poll", m, true, collectErr)
+    } else if c.cfg.MLXMetrics.Enabled {
         if err := collectMLXMetricsFn(&m); err != nil {
             slog.Warn("mlx metrics collection error", "error", err)
             // MLX metrics failure is not fatal - local might be offline
         }
+        m.CollectionError = collectErr
+        m.TelemetrySource = TelemetrySourceHTTP
+        c.storeLatest(m)
+    } else {
+        m.CollectionError = collectErr
+        c.storeLatest(m)
     }
 
-    m.CollectionError = collectErr
-
-    c.mu.Lock()
-    c.latest = m
-    c.mu.Unlock()
-
-    // Publish to Prometheus (#96): hw* gauges were declared but never set, so
-    // /metrics reported stale zeros while /stats JSON showed live values.
-    observability.UpdateHardwareMetrics(
-        m.MemoryUsedRatio,
-        m.SwapUsed, m.SwapPageInRate, m.SwapPageOutRate,
-        m.GPUDeviceUtilization, m.GPURendererUtilization, m.GPUTilerUtilization,
-        m.GPUInUseMemory, m.GPUAllocMemory,
-        m.MLXActiveMemory,
-        m.MLXModelsLoaded, m.MLXInferenceQueueDepth,
-    )
     if collectErr != nil {
         // RecordCollectionError was declared but never called (#96).
         observability.RecordCollectionError("hardware_collect")
