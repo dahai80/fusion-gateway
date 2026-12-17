@@ -35,7 +35,7 @@ func TestWALPersistsBeforeOrderedReplay(t *testing.T) {
         t.Fatalf("events were not retained after dead peer: %d", got)
     }
     received := make(chan PostLLMEvent, 2)
-    listener := startNotificationPeer(t, cfg.SocketPath, received)
+    listener := startAckPostPeer(t, cfg.SocketPath, received)
     defer listener.Close()
     restarted, err := NewSpool(cfg)
     if err != nil {
@@ -157,18 +157,101 @@ func shortSocketPath(t *testing.T) string {
     return filepath.Join(dir, "h.sock")
 }
 
-type notificationPeer struct {
+type ackPostPeer struct {
     net.Listener
     wg sync.WaitGroup
 }
 
-func startNotificationPeer(t *testing.T, path string, events chan<- PostLLMEvent) *notificationPeer {
+func startAckPostPeer(t *testing.T, path string, events chan<- PostLLMEvent) *ackPostPeer {
     t.Helper()
     listener, err := listenUnix(path)
     if err != nil {
         t.Fatal(err)
     }
-    peer := &notificationPeer{Listener: listener}
+    peer := &ackPostPeer{Listener: listener}
+    peer.wg.Add(1)
+    go func() {
+        defer peer.wg.Done()
+        for {
+            conn, err := listener.Accept()
+            if err != nil {
+                return
+            }
+            scanner := bufio.NewScanner(conn)
+            for scanner.Scan() {
+                var request struct {
+                    JSONRPC string       `json:"jsonrpc"`
+                    ID      int64        `json:"id"`
+                    Method  string       `json:"method"`
+                    Params  PostLLMEvent `json:"params"`
+                }
+                if json.Unmarshal(scanner.Bytes(), &request) != nil {
+                    break
+                }
+                if request.JSONRPC != "2.0" || request.Method != "post_llm" || request.ID == 0 {
+                    continue
+                }
+                events <- request.Params
+                _ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "ok": true, "event_id": request.Params.RequestID, "deduped": false})
+            }
+            _ = conn.Close()
+        }
+    }()
+    t.Cleanup(func() {
+        _ = listener.Close()
+        peer.wg.Wait()
+    })
+    return peer
+}
+
+func TestSpoolRequiresIngestAcknowledgement(t *testing.T) {
+    socketPath := shortSocketPath(t)
+    listener := startNotificationPeer(t, socketPath, make(chan PostLLMEvent, 1))
+    defer listener.Close()
+    spool, err := NewSpool(SpoolConfig{Dir: t.TempDir(), SocketPath: socketPath, MaxQueue: 1, MaxRecords: 1, MaxBytes: 1 << 20, WriteTimeout: 20 * time.Millisecond})
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer spool.Close()
+    if !spool.Enqueue(testEvent("ack-required")) {
+        t.Fatal("enqueue failed")
+    }
+    if err := spool.Flush(context.Background()); err == nil {
+        t.Fatal("one-way notification peer must not be treated as an acknowledgement")
+    }
+    if spool.Pending() != 1 || spool.Delivered() != 0 {
+        t.Fatalf("unacknowledged event was removed: pending=%d delivered=%d", spool.Pending(), spool.Delivered())
+    }
+}
+
+func TestSpoolIngestAcknowledgementSettlesWAL(t *testing.T) {
+    socketPath := shortSocketPath(t)
+    events := make(chan PostLLMEvent, 1)
+    listener := startAckPostPeer(t, socketPath, events)
+    defer listener.Close()
+    spool, err := NewSpool(SpoolConfig{Dir: t.TempDir(), SocketPath: socketPath, MaxQueue: 1, MaxRecords: 1, MaxBytes: 1 << 20, WriteTimeout: 100 * time.Millisecond})
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer spool.Close()
+    if !spool.Enqueue(testEvent("ack-accepted")) {
+        t.Fatal("enqueue failed")
+    }
+    if err := spool.Flush(context.Background()); err != nil {
+        t.Fatal(err)
+    }
+    if spool.Pending() != 0 || spool.Delivered() != 1 {
+        t.Fatalf("acknowledged event not settled: pending=%d delivered=%d", spool.Pending(), spool.Delivered())
+    }
+}
+
+func startNotificationPeer(t *testing.T, path string, events chan<- PostLLMEvent) *ackPostPeer {
+    t.Helper()
+    listener, err := listenUnix(path)
+    if err != nil {
+        t.Fatal(err)
+    }
+    peer := &ackPostPeer{Listener: listener}
     peer.wg.Add(1)
     go func() {
         defer peer.wg.Done()
@@ -190,7 +273,10 @@ func startNotificationPeer(t *testing.T, path string, events chan<- PostLLMEvent
                 if notification.JSONRPC != "2.0" || notification.Method != "post_llm" {
                     continue
                 }
-                events <- notification.Params
+                select {
+                case events <- notification.Params:
+                default:
+                }
             }
             _ = conn.Close()
         }

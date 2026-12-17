@@ -43,10 +43,11 @@ func newHarnessMessageProvider863() *harnessMessagesProvider863 {
 
 func Test863LegacyCompletionsBudgetDenied(t *testing.T) {
     socketPath := startHarnessPrePeer863(t, func(call harnessRPC863) any {
-        return map[string]any{"proceed": false, "reason": "budget exhausted", "spent_tokens": 11, "limit_tokens": 10}
+        return "block"
     })
     provider := &mockProvider{name: "fusion-mlx", healthy: true, chatResp: &adapter.ChatResponse{Model: "test-model"}}
     s := newTestServerWithProvider("fusion-mlx", provider)
+    s.router.SetLocalReady(true)
     s.harness = harness.NewManager()
     if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socketPath, WALDir: t.TempDir(), Timeout: 50 * time.Millisecond}); err != nil {
         t.Fatal(err)
@@ -62,10 +63,11 @@ func Test863LegacyCompletionsBudgetDenied(t *testing.T) {
 
 func Test863AnthropicPreLLMBudgetDenied(t *testing.T) {
     socketPath := startHarnessPrePeer863(t, func(call harnessRPC863) any {
-        return map[string]any{"proceed": false, "reason": "budget exhausted", "spent_tokens": 11, "limit_tokens": 10}
+        return "block"
     })
     provider := &mockProvider{name: "fusion-mlx", healthy: true, chatResp: &adapter.ChatResponse{Model: "test-model"}}
     s := newTestServerWithProvider("fusion-mlx", provider)
+    s.router.SetLocalReady(true)
     s.harness = harness.NewManager()
     if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socketPath, WALDir: t.TempDir(), Timeout: 50 * time.Millisecond}); err != nil {
         t.Fatal(err)
@@ -79,17 +81,15 @@ func Test863AnthropicPreLLMBudgetDenied(t *testing.T) {
     }
 }
 
-func Test863AnthropicNativeCompactionApplied(t *testing.T) {
+func Test863AnthropicPreLLMPassForwardsNativeRequest(t *testing.T) {
     socketPath := startHarnessPrePeer863(t, func(call harnessRPC863) any {
-        return map[string]any{
-            "proceed": true, "spent_tokens": 0, "limit_tokens": 1000,
-            "messages": []map[string]any{{"role": "system", "content": "compacted-system"}, {"role": "user", "content": "compacted-user"}},
-        }
+        return "pass"
     })
     provider := newHarnessMessageProvider863()
     provider.err = errors.New("stop after capture")
     s := newTestServer()
     s.cfg.Config.Routing.Mode = "local"
+    s.router.SetLocalReady(true)
     s.pool.Register("fusion-mlx", provider, config.BackendConfig{Type: "anthropic", BaseURL: "http://localhost:0", Enabled: true})
     s.harness = harness.NewManager()
     if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socketPath, WALDir: t.TempDir(), Timeout: 50 * time.Millisecond}); err != nil {
@@ -103,14 +103,14 @@ func Test863AnthropicNativeCompactionApplied(t *testing.T) {
     if provider.lastReq == nil {
         t.Fatalf("native provider did not receive request: %d %s", rec.Code, rec.Body.String())
     }
-    if system, ok := provider.lastReq.System.(string); !ok || system != "compacted-system" || len(provider.lastReq.Messages) != 1 {
-        t.Fatalf("native compaction was not forwarded: %#v", provider.lastReq)
+    if system, ok := provider.lastReq.System.(string); !ok || system != "original-system" || len(provider.lastReq.Messages) != 1 {
+        t.Fatalf("pre-LLM pass verdict altered native payload: %#v", provider.lastReq)
     }
-    if len(provider.lastReq.Messages[0].Content) != 1 || provider.lastReq.Messages[0].Content[0].Text != "compacted-user" {
-        t.Fatalf("unexpected compacted native content: %#v", provider.lastReq.Messages[0].Content)
+    if len(provider.lastReq.Messages[0].Content) != 1 || provider.lastReq.Messages[0].Content[0].Text != "original-user" {
+        t.Fatalf("unexpected native content after pass verdict: %#v", provider.lastReq.Messages[0].Content)
     }
     if provider.lastReq.Thinking == nil || provider.lastReq.Thinking.Type != "enabled" || provider.lastReq.Thinking.BudgetTokens != 8 {
-        t.Fatalf("compaction dropped thinking configuration: %#v", provider.lastReq.Thinking)
+        t.Fatalf("pre-LLM hook dropped thinking configuration: %#v", provider.lastReq.Thinking)
     }
 }
 

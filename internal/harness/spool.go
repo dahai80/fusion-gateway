@@ -1,6 +1,7 @@
 package harness
 
 import (
+    "bufio"
     "bytes"
     "context"
     "encoding/binary"
@@ -90,6 +91,7 @@ type Spool struct {
     closeOnce sync.Once
     closed   atomic.Bool
     flushMu   sync.Mutex
+    nextID    atomic.Int64
     mu        sync.Mutex
     records   []pendingRecord
     walSize   int64
@@ -472,8 +474,9 @@ func (s *Spool) send(ctx context.Context, event PostLLMEvent) error {
         return err
     }
     defer conn.Close()
-    notification := rpcRequest{JSONRPC: "2.0", Method: "post_llm", Params: event}
-    line, err := json.Marshal(notification)
+    id := s.nextID.Add(1)
+    request := rpcRequest{JSONRPC: "2.0", ID: id, Method: "post_llm", Params: event}
+    line, err := json.Marshal(request)
     if err != nil {
         return err
     }
@@ -482,14 +485,35 @@ func (s *Spool) send(ctx context.Context, event PostLLMEvent) error {
     if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
         deadline = value
     }
-    if err := conn.SetWriteDeadline(deadline); err != nil {
+    if err := conn.SetDeadline(deadline); err != nil {
         return err
     }
     written, err := conn.Write(line)
-    if err == nil && written != len(line) {
+    if err != nil {
+        return err
+    }
+    if written != len(line) {
         return io.ErrShortWrite
     }
-    return err
+    reader := bufio.NewReaderSize(conn, 64*1024)
+    responseLine, err := reader.ReadSlice('\n')
+    if err != nil {
+        if errors.Is(err, bufio.ErrBufferFull) {
+            return errors.New("harness post_llm acknowledgement exceeds 64KiB buffer")
+        }
+        return err
+    }
+    var response rpcResponse
+    if err := json.Unmarshal(responseLine, &response); err != nil {
+        return err
+    }
+    if response.ID != id {
+        return fmt.Errorf("harness post_llm acknowledgement id mismatch: got %d want %d", response.ID, id)
+    }
+    if !response.OK || response.EventID != event.RequestID {
+        return fmt.Errorf("harness post_llm event not acknowledged: %s", response.EventID)
+    }
+    return nil
 }
 
 func (s *Spool) ackFirst() error {

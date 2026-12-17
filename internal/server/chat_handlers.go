@@ -853,6 +853,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                 // #568: request never reaches local — release the probe slot.
                 s.router.ReleaseProbe(string(decision.Backend))
                 s.stampRouteInfo(ctx, req, decision, provider.Name())
+                s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
                 http.Error(w, `{"error":{"message":"local slot cap reached and the multimodal request cannot be diverted to the text-only cloud default (routing.fallback.cloud_default); configure routing.multimodal.cloud_backend + cloud_model or raise routing.local_priority.max_concurrent","type":"server_error"}}`, http.StatusServiceUnavailable)
                 return
             }
@@ -867,6 +868,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
             }
             slog.Error("RR4 stream cloud diversion failed: no cloud provider available", "model", req.Model)
             s.stampRouteInfo(ctx, req, decision, provider.Name())
+            s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
             writeChatFailedError(ctx, w, "Stream chat failed", err)
             return
         }

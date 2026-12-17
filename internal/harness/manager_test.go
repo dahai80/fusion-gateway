@@ -31,7 +31,7 @@ func TestManagerSameWALReloadPreservesQueuedEvents(t *testing.T) {
         t.Fatal(err)
     }
     received := make(chan PostLLMEvent, 2)
-    listener := startNotificationPeer(t, socketPath, received)
+    listener := startAckPostPeer(t, socketPath, received)
     defer listener.Close()
     changed := cfg
     changed.MaxQueue = cfg.MaxQueue + 1
@@ -55,7 +55,7 @@ func TestManagerSameWALReloadPreservesQueuedEvents(t *testing.T) {
 
 func TestManagerHotReloadLifecycle(t *testing.T) {
     first := newTestUDSPeer(t, func(call testRPC) any {
-        return map[string]any{"proceed": true, "spent_tokens": 1, "limit_tokens": 10}
+        return "block"
     })
     manager := NewManager()
     defer manager.Close()
@@ -67,11 +67,11 @@ func TestManagerHotReloadLifecycle(t *testing.T) {
     if err := manager.Configure(enabled); err != nil {
         t.Fatal(err)
     }
-    if _, err := manager.PreLLM(context.Background(), PreLLMRequest{Model: "test-model"}); err != nil {
-        t.Fatal(err)
+    if _, err := manager.PreLLM(context.Background(), PreLLMRequest{Model: "test-model"}); err == nil {
+        t.Fatal("first peer verdict block was not surfaced")
     }
     second := newTestUDSPeer(t, func(call testRPC) any {
-        return map[string]any{"proceed": true, "spent_tokens": 2, "limit_tokens": 20}
+        return "pass"
     })
     replacement := enabled
     replacement.SocketPath = second.path
@@ -80,7 +80,7 @@ func TestManagerHotReloadLifecycle(t *testing.T) {
         t.Fatal(err)
     }
     decision, err := manager.PreLLM(context.Background(), PreLLMRequest{Model: "test-model"})
-    if err != nil || decision.LimitTokens != 20 {
+    if err != nil || !decision.Proceed {
         t.Fatalf("hot reload kept stale peer: %#v %v", decision, err)
     }
     if err := manager.Configure(config.HarnessConfig{}); err != nil {

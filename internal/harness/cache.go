@@ -60,7 +60,7 @@ func (g *Gate) cacheDecisionLocked(req PreLLMRequest, decision PreLLMDecision) {
             }
             delete(g.buckets, oldestKey)
         }
-        bucket = &budgetBucket{key: key}
+        bucket = &budgetBucket{key: key, limit: g.localBudget}
         g.buckets[key] = bucket
     }
     current := int64(0)
@@ -70,9 +70,9 @@ func (g *Gate) cacheDecisionLocked(req PreLLMRequest, decision PreLLMDecision) {
     } else {
         current = req.BudgetTokens
     }
-    bucket.spent = max(decision.SpentTokens-current, 0)
-    bucket.localSpent = 0
-    bucket.limit = decision.LimitTokens
+    if decision.LimitTokens > 0 {
+        bucket.limit = decision.LimitTokens
+    }
     bucket.reserved = max(bucket.reserved-current, 0)
     if req.BudgetTokens > 0 {
         bucket.reserved += req.BudgetTokens

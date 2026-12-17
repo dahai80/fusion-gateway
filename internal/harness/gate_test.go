@@ -106,55 +106,59 @@ func (p *testUDSPeer) serveConn(conn net.Conn) {
             return
         }
         if call.Method == "hello" {
-            _ = json.NewEncoder(writer).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": map[string]any{"protocol_version": 1}})
+            _ = json.NewEncoder(writer).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "ok": true, "protocol": "fusion-telemetry", "version": "1.0", "capabilities": []string{"post_llm", "pre_llm"}})
             _ = writer.Flush()
             continue
         }
         result := p.handler(call)
         if result != nil {
-            _ = json.NewEncoder(writer).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
+            _ = json.NewEncoder(writer).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "ok": true, "verdict": result})
             _ = writer.Flush()
         }
     }
 }
 
-func TestPreLLMHelloProtocolAndCompaction(t *testing.T) {
+func TestPreLLMHelloProtocolAndPolicyVerdict(t *testing.T) {
     peer := newTestUDSPeer(t, func(call testRPC) any {
         if call.Method != "pre_llm" {
             t.Errorf("unexpected method %q", call.Method)
         }
-        if call.Params["request_id"] != "request-1" || call.Params["trace_id"] != "trace-1" {
-            t.Errorf("request/trace not propagated: %#v", call.Params)
+        if call.Params["budget_tokens"] != float64(8) || call.Params["raw_tokens"] != float64(12) || call.Params["cache_miss_ratio"] != 0.25 {
+            t.Errorf("policy fields not propagated: %#v", call.Params)
         }
-        return map[string]any{
-            "proceed": true,
-            "reason": "",
-            "messages": []any{map[string]any{"role": "user", "content": "compact"}},
-            "spent_tokens": 4,
-            "limit_tokens": 10,
-        }
+        return "pass"
     })
     gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
     decision, err := gate.Check(context.Background(), PreLLMRequest{
         RequestID: "request-1", TraceID: "trace-1", Model: "test-model",
-        Messages: []Message{{Role: "user", Content: "long original prompt"}},
+        BudgetTokens: 8, RawTokens: 12, CacheMissRatio: 0.25,
+        Messages: []Message{{Role: "user", Content: "prompt"}},
     })
-    if err != nil {
-        t.Fatal(err)
-    }
-    if !decision.Proceed || len(decision.Messages) != 1 || decision.Messages[0].Content != "compact" {
-        t.Fatalf("compaction not applied: %#v", decision)
+    if err != nil || !decision.Proceed {
+        t.Fatalf("policy pass rejected: decision=%#v err=%v", decision, err)
     }
     hello := <-peer.calls
-    if hello.Method != "hello" || hello.Params["protocol_version"] != float64(1) {
-        t.Fatalf("invalid hello: %#v", hello)
+    if hello.Method != "hello" || hello.Params["protocol"] != "fusion-telemetry" || hello.Params["version"] != "1.0" {
+        t.Fatalf("invalid telemetry hello: %#v", hello)
+    }
+}
+
+func TestPreLLMTelemetryPolicyBlock(t *testing.T) {
+    peer := newTestUDSPeer(t, func(call testRPC) any {
+        return "block"
+    })
+    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
+    _, err := gate.Check(context.Background(), PreLLMRequest{BudgetTokens: 99, RawTokens: 12})
+    var denied *BudgetDeniedError
+    if !errors.As(err, &denied) || denied.Code != "L3_GLOBAL_BUDGET_EXHAUSTED" {
+        t.Fatalf("telemetry block did not become budget denial: %v", err)
     }
 }
 
 func TestPreLLMHardTimeoutRiskPolicy(t *testing.T) {
     peer := newTestUDSPeer(t, func(call testRPC) any {
         time.Sleep(200 * time.Millisecond)
-        return map[string]any{"proceed": true}
+        return "pass"
     })
     gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
     start := time.Now()
@@ -173,7 +177,7 @@ func TestPreLLMHardTimeoutRiskPolicy(t *testing.T) {
 
 func TestPreLLMBudgetDenied(t *testing.T) {
     peer := newTestUDSPeer(t, func(call testRPC) any {
-        return map[string]any{"proceed": false, "reason": "budget exhausted", "spent_tokens": 11, "limit_tokens": 10}
+        return "block"
     })
     gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
     _, err := gate.Check(context.Background(), PreLLMRequest{Model: "test-model"})
@@ -188,7 +192,7 @@ func TestPreLLMCancellation(t *testing.T) {
     peer := newTestUDSPeer(t, func(call testRPC) any {
         close(started)
         time.Sleep(time.Second)
-        return map[string]any{"proceed": true}
+        return "pass"
     })
     gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
     ctx, cancel := context.WithCancel(context.Background())

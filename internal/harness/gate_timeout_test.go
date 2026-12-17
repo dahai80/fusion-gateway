@@ -11,7 +11,7 @@ import (
 func TestPreLLMHardDeadlineIncludesQueuedCallers(t *testing.T) {
     peer := newTestUDSPeer(t, func(call testRPC) any {
         time.Sleep(200 * time.Millisecond)
-        return map[string]any{"proceed": true}
+        return "pass"
     })
     gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
     start := time.Now()
@@ -47,7 +47,7 @@ func TestPreLLMCancelWhileQueuedReturnsContextCanceled(t *testing.T) {
             close(started)
         }
         time.Sleep(200 * time.Millisecond)
-        return map[string]any{"proceed": true}
+        return "pass"
     })
     gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
     firstDone := make(chan struct{})

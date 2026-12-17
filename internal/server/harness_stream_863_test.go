@@ -112,6 +112,7 @@ func Test863TruncatedStreamEmitsError(t *testing.T) {
     provider.streamCh <- adapter.StreamChunk{ID: "chunk-1", Raw: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")}
     close(provider.streamCh)
     s := newTestServerWithProvider("fusion-mlx", provider)
+    s.router.SetLocalReady(true)
     s.harness = harness.NewManager()
     if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socketPath, WALDir: t.TempDir(), RetryBackoff: time.Millisecond}); err != nil {
         t.Fatal(err)
@@ -151,6 +152,40 @@ func Test863ResumableEstablishFailureEmitsPost(t *testing.T) {
         }
     case <-time.After(time.Second):
         t.Fatal("resumable establish failure did not emit post_llm event")
+    }
+}
+
+func Test863SlotFullWithoutCloudEmitsLocalFailure(t *testing.T) {
+    for _, stream := range []bool{false, true} {
+        t.Run(map[bool]string{false: "nonstream", true: "stream"}[stream], func(t *testing.T) {
+            socketPath := shortServerSocket863(t)
+            events := make(chan harness.PostLLMEvent, 1)
+            listener := startHarnessPostPeer863(t, socketPath, events)
+            defer listener.Close()
+            s := newTestServer()
+            s.harness = harness.NewManager()
+            if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socketPath, WALDir: t.TempDir(), RetryBackoff: time.Millisecond}); err != nil {
+                t.Fatal(err)
+            }
+            t.Cleanup(s.harness.Close)
+            provider := &harnessCancelProvider863{started: make(chan struct{}), chunks: make(chan adapter.StreamChunk), err: adapter.ErrLocalSlotFull}
+            req := &adapter.ChatRequest{Model: "test-model", Stream: stream}
+            decision := &router.RouteDecision{Backend: router.LocalBackend}
+            ctx := harnessWithStart(context.Background(), time.Now())
+            if stream {
+                s.handleStreamChat(ctx, httptest.NewRecorder(), provider, req, decision, tokenizer.TokenBudget{InputTokens: 4}, time.Now())
+            } else {
+                s.handleNonStreamChat(ctx, httptest.NewRecorder(), provider, req, decision, tokenizer.TokenBudget{InputTokens: 4}, time.Now(), "anonymous")
+            }
+            select {
+            case event := <-events:
+                if event.Abort || event.Error != "upstream_error" || event.RawTokens != 4 {
+                    t.Fatalf("slot-full local failure missing: %#v", event)
+                }
+            case <-time.After(time.Second):
+                t.Fatal("slot-full no-cloud path did not emit local failure")
+            }
+        })
     }
 }
 
@@ -197,6 +232,7 @@ func Test863StreamPostDoesNotBlockResponse(t *testing.T) {
     provider.streamCh <- adapter.StreamChunk{ID: "chunk-1", Raw: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n")}
     close(provider.streamCh)
     s := newTestServerWithProvider("fusion-mlx", provider)
+    s.router.SetLocalReady(true)
     s.harness = harness.NewManager()
     if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socketPath, WALDir: t.TempDir(), MaxQueue: 2, MaxRecords: 2}); err != nil {
         t.Fatal(err)

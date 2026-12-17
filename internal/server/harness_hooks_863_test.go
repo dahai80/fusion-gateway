@@ -59,11 +59,11 @@ func startHarnessPrePeer863(t *testing.T, handler func(harnessRPC863) any) strin
                     if json.Unmarshal(scanner.Bytes(), &call) != nil {
                         return
                     }
-                    result := any(map[string]any{"protocol_version": 1})
-                    if call.Method != "hello" {
-                        result = handler(call)
+                    if call.Method == "hello" {
+                        _ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "ok": true, "protocol": "fusion-telemetry", "version": "1.0"})
+                        continue
                     }
-                    _ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
+                    _ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "ok": true, "verdict": handler(call)})
                 }
             }()
         }
@@ -81,10 +81,11 @@ func Test863ChatPreLLMBudgetDenied(t *testing.T) {
         if call.Method != "pre_llm" {
             t.Errorf("unexpected method %q", call.Method)
         }
-        return map[string]any{"proceed": false, "reason": "budget exhausted", "spent_tokens": 11, "limit_tokens": 10}
+        return "block"
     })
     provider := &mockProvider{name: "fusion-mlx", healthy: true, chatResp: &adapter.ChatResponse{Model: "test-model"}}
     s := newTestServerWithProvider("fusion-mlx", provider)
+    s.router.SetLocalReady(true)
     s.harness = harness.NewManager()
     t.Cleanup(s.harness.Close)
     if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socketPath, WALDir: t.TempDir(), Timeout: 50 * time.Millisecond}); err != nil {
@@ -141,23 +142,33 @@ func Test863RecordAndChargeEmitsPostWithoutCostTracker(t *testing.T) {
             return
         }
         defer conn.Close()
-        var notification struct {
-            JSONRPC string                `json:"jsonrpc"`
-            Method  string                `json:"method"`
-            Params  harness.PostLLMEvent `json:"params"`
-        }
-        if json.NewDecoder(bufio.NewReader(conn)).Decode(&notification) == nil && notification.JSONRPC == "2.0" && notification.Method == "post_llm" {
-            events <- notification.Params
+        scanner := bufio.NewScanner(conn)
+        for scanner.Scan() {
+            var request struct {
+                JSONRPC string                `json:"jsonrpc"`
+                ID      int64                 `json:"id"`
+                Method  string                `json:"method"`
+                Params  harness.PostLLMEvent `json:"params"`
+            }
+            if json.Unmarshal(scanner.Bytes(), &request) != nil {
+                return
+            }
+            if request.JSONRPC != "2.0" || request.Method != "post_llm" || request.ID == 0 {
+                continue
+            }
+            events <- request.Params
+            _ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "ok": true, "event_id": request.Params.RequestID})
         }
     }()
     t.Cleanup(func() { _ = listener.Close(); _ = os.RemoveAll(dir) })
     s := newTestServer()
     s.costTracker = nil
+    walDir := t.TempDir()
     s.harness = harness.NewManager()
-    t.Cleanup(s.harness.Close)
-    if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: path, WALDir: t.TempDir(), RetryBackoff: time.Millisecond}); err != nil {
+    if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: path, WALDir: walDir, RetryBackoff: time.Millisecond}); err != nil {
         t.Fatal(err)
     }
+    t.Cleanup(s.harness.Close)
     start := time.Now().Add(-25 * time.Millisecond)
     ctx := harnessWithStart(context.Background(), start)
     httpReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)

@@ -13,9 +13,9 @@ func TestLocalBudgetReconcilesOutOfOrderUsagePerRequest(t *testing.T) {
     var calls atomic.Int64
     peer := newTestUDSPeer(t, func(call testRPC) any {
         calls.Add(1)
-        return map[string]any{"proceed": true, "spent_tokens": 0, "limit_tokens": 10}
+        return "pass"
     })
-    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
+    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond, LocalBudgetTokens: 10})
     for _, requestID := range []string{"one", "two"} {
         if _, err := gate.Check(context.Background(), PreLLMRequest{RequestID: requestID, SessionID: "shared", BudgetTokens: 4}); err != nil {
             t.Fatal(err)
@@ -56,9 +56,9 @@ func TestLocalBudgetConcurrentChecksPreserveReservations(t *testing.T) {
 
 func TestLocalBudgetUnknownUsageDoesNotReleaseReservations(t *testing.T) {
     peer := newTestUDSPeer(t, func(call testRPC) any {
-        return map[string]any{"proceed": true, "spent_tokens": 0, "limit_tokens": 10}
+        return "pass"
     })
-    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
+    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond, LocalBudgetTokens: 10})
     if _, err := gate.Check(context.Background(), PreLLMRequest{RequestID: "one", SessionID: "shared", BudgetTokens: 8}); err != nil {
         t.Fatal(err)
     }
@@ -72,9 +72,9 @@ func TestLocalBudgetSeparatesTenantScope(t *testing.T) {
     var calls atomic.Int64
     peer := newTestUDSPeer(t, func(call testRPC) any {
         calls.Add(1)
-        return map[string]any{"proceed": true, "spent_tokens": 0, "limit_tokens": 10}
+        return "pass"
     })
-    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
+    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond, LocalBudgetTokens: 10})
     for i, tenant := range []string{"tenant-a", "tenant-b"} {
         if _, err := gate.Check(context.Background(), PreLLMRequest{RequestID: fmt.Sprintf("request-%d", i), TenantID: tenant, SessionID: "shared", BudgetTokens: 8}); err != nil {
             t.Fatal(err)

@@ -66,6 +66,7 @@ type GateConfig struct {
     SocketPath  string
     Timeout     time.Duration
     CacheEntries int
+    LocalBudgetTokens int64
 }
 
 type budgetBucket struct {
@@ -81,6 +82,7 @@ type Gate struct {
     socketPath  string
     timeout     time.Duration
     cacheEntries int
+    localBudget  int64
     nextID      atomic.Int64
     checkSem    chan struct{}
     mu          sync.Mutex
@@ -105,7 +107,7 @@ func NewGate(cfg GateConfig) *Gate {
     if entries <= 0 {
         entries = 1024
     }
-    return &Gate{socketPath: cfg.SocketPath, timeout: timeout, cacheEntries: entries, checkSem: make(chan struct{}, 32), buckets: make(map[string]*budgetBucket)}
+    return &Gate{socketPath: cfg.SocketPath, timeout: timeout, cacheEntries: entries, localBudget: cfg.LocalBudgetTokens, checkSem: make(chan struct{}, 32), buckets: make(map[string]*budgetBucket)}
 }
 
 type rpcRequest struct {
@@ -118,14 +120,13 @@ type rpcRequest struct {
 type rpcResponse struct {
     JSONRPC string          `json:"jsonrpc"`
     ID      int64           `json:"id"`
+    OK      bool            `json:"ok"`
+    Protocol string         `json:"protocol"`
+    Version string          `json:"version"`
+    Verdict string          `json:"verdict"`
+    EventID string          `json:"event_id"`
     Result  json.RawMessage `json:"result"`
-    Error   *rpcError       `json:"error"`
-}
-
-type rpcError struct {
-    Code    any    `json:"code"`
-    Message string `json:"message"`
-    Data    any    `json:"data"`
+    Error   json.RawMessage `json:"error"`
 }
 
 func (g *Gate) Close() error {
@@ -279,7 +280,7 @@ func (g *Gate) check(ctx context.Context, req PreLLMRequest) (PreLLMDecision, er
         }
         g.conn = conn
         g.reader = bufio.NewReaderSize(conn, 64*1024)
-        if err := g.callLocked(ctx, "hello", map[string]any{"protocol_version": 1}, nil); err != nil {
+        if err := g.callLocked(ctx, "hello", map[string]any{"protocol": "fusion-telemetry", "version": "1.0"}, nil); err != nil {
             _ = g.closeLocked()
             return decision, fmt.Errorf("harness hello: %w", err)
         }
@@ -299,17 +300,17 @@ func (g *Gate) check(ctx context.Context, req PreLLMRequest) (PreLLMDecision, er
         "messages": req.Messages,
     }
     var result struct {
-        Proceed     bool      `json:"proceed"`
-        Reason      string    `json:"reason"`
-        Messages    []Message `json:"messages"`
-        SpentTokens int64     `json:"spent_tokens"`
-        LimitTokens int64     `json:"limit_tokens"`
+        Verdict string `json:"verdict"`
     }
     if err := g.callLocked(ctx, "pre_llm", params, &result); err != nil {
         _ = g.closeLocked()
         return decision, err
     }
-    return PreLLMDecision{Proceed: result.Proceed, Reason: result.Reason, Messages: result.Messages, SpentTokens: result.SpentTokens, LimitTokens: result.LimitTokens}, nil
+    decision.Proceed = result.Verdict == "pass"
+    if !decision.Proceed {
+        decision.Reason = "harness policy blocked request"
+    }
+    return decision, nil
 }
 
 func (g *Gate) callLocked(ctx context.Context, method string, params any, result any) error {
@@ -350,8 +351,12 @@ func (g *Gate) callLocked(ctx context.Context, method string, params any, result
     if err := conn.SetDeadline(deadline); err != nil {
         return err
     }
-    if _, err := conn.Write(line); err != nil {
+    written, err := conn.Write(line)
+    if err != nil {
         return err
+    }
+    if written != len(line) {
+        return io.ErrShortWrite
     }
     responseLine, err := reader.ReadSlice('\n')
     if err != nil {
@@ -373,11 +378,25 @@ func (g *Gate) callLocked(ctx context.Context, method string, params any, result
     if response.ID != id {
         return fmt.Errorf("harness response id mismatch: got %d want %d", response.ID, id)
     }
-    if response.Error != nil {
-        return fmt.Errorf("harness %s failed: %s", method, response.Error.Message)
+    if len(response.Error) > 0 && string(response.Error) != "null" {
+        var message string
+        if err := json.Unmarshal(response.Error, &message); err != nil {
+            message = string(response.Error)
+        }
+        return fmt.Errorf("harness %s failed: %s", method, message)
+    }
+    if !response.OK {
+        return fmt.Errorf("harness %s returned unsuccessful response", method)
     }
     if result != nil {
-        return json.Unmarshal(response.Result, result)
+        if len(response.Result) > 0 {
+            return json.Unmarshal(response.Result, result)
+        }
+        encoded, err := json.Marshal(response)
+        if err != nil {
+            return err
+        }
+        return json.Unmarshal(encoded, result)
     }
     return nil
 }

@@ -12,9 +12,9 @@ func TestLocalBudgetReservesWithoutUDSAndReconciles(t *testing.T) {
     var calls atomic.Int64
     peer := newTestUDSPeer(t, func(call testRPC) any {
         calls.Add(1)
-        return map[string]any{"proceed": true, "spent_tokens": 0, "limit_tokens": 10}
+        return "pass"
     })
-    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond, CacheEntries: 8})
+    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond, CacheEntries: 8, LocalBudgetTokens: 10})
     for i := 0; i < 2; i++ {
         decision, err := gate.Check(context.Background(), PreLLMRequest{Model: "test-model", SessionID: "one", BudgetTokens: 4})
         if err != nil || !decision.Proceed {
@@ -36,11 +36,11 @@ func TestLocalBudgetReservesWithoutUDSAndReconciles(t *testing.T) {
     }
 }
 
-func TestLocalBudgetAuthoritativeSpentDoesNotDoubleCountUsage(t *testing.T) {
+func TestLocalBudgetUsageReconciliationDoesNotDoubleCount(t *testing.T) {
     peer := newTestUDSPeer(t, func(call testRPC) any {
-        return map[string]any{"proceed": true, "spent_tokens": 4, "limit_tokens": 10}
+        return "pass"
     })
-    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond, CacheEntries: 8})
+    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond, CacheEntries: 8, LocalBudgetTokens: 10})
     req := PreLLMRequest{RequestID: "request-1", Model: "test-model", SessionID: "one", BudgetTokens: 4}
     if _, err := gate.Check(context.Background(), req); err != nil {
         t.Fatal(err)
@@ -54,7 +54,7 @@ func TestLocalBudgetAuthoritativeSpentDoesNotDoubleCountUsage(t *testing.T) {
 
 func TestLocalBudgetCacheIsBounded(t *testing.T) {
     peer := newTestUDSPeer(t, func(call testRPC) any {
-        return map[string]any{"proceed": true, "spent_tokens": 0, "limit_tokens": 100}
+        return "pass"
     })
     gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond, CacheEntries: 2})
     for _, session := range []string{"one", "two", "three"} {
@@ -69,7 +69,7 @@ func TestLocalBudgetCacheIsBounded(t *testing.T) {
 
 func TestPreLLMReconnectsAfterPeerRestart(t *testing.T) {
     first := newTestUDSPeer(t, func(call testRPC) any {
-        return map[string]any{"proceed": true}
+        return "pass"
     })
     gate := NewGate(GateConfig{SocketPath: first.path, Timeout: 50 * time.Millisecond})
     if _, err := gate.Check(context.Background(), PreLLMRequest{Model: "test-model"}); err != nil {
@@ -82,7 +82,7 @@ func TestPreLLMReconnectsAfterPeerRestart(t *testing.T) {
         t.Fatal(err)
     }
     second := newTestUDSPeerAt(t, first.path, func(call testRPC) any {
-        return map[string]any{"proceed": true, "spent_tokens": 0, "limit_tokens": 100}
+        return "pass"
     })
     if _, err := gate.Check(context.Background(), PreLLMRequest{Model: "test-model"}); err != nil {
         t.Fatalf("reconnect failed: %v", err)
