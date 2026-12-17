@@ -1326,6 +1326,17 @@ func NewClusterSelectorAdapter(d *Discovery) *ClusterSelectorAdapter {
 	return &ClusterSelectorAdapter{discovery: d}
 }
 
+// MasterDelegated reports whether chat selection belongs exclusively to a
+// configured fusion-multi-node Master. The explicit local-strategy opt-out
+// retains direct node selection.
+func (a *ClusterSelectorAdapter) MasterDelegated() bool {
+	a.discovery.mu.RLock()
+	defer a.discovery.mu.RUnlock()
+	return a.discovery.cfg.Mode == config.ClusterModeMaster &&
+		!a.discovery.cfg.Master.IgnoreMasterStrategy &&
+		a.discovery.masterClient != nil
+}
+
 func (a *ClusterSelectorAdapter) HealthyNodes() int {
 	return a.discovery.HealthyNodes()
 }
