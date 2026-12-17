@@ -639,6 +639,19 @@ routing_events:
     # socket_path: "/tmp/fusion-event.sock"   # fusion-event daemon UDS socket
     max_queue: 512
 
+# Durable exact-usage settlement (#844). The attempt journal fsyncs each
+# settled usage record to a local JSONL file BEFORE publishing it to the
+# cost ledger, then marks it published — a crash between the two replays the
+# pending record on restart instead of losing or double-counting usage.
+# Streams that end without a terminal chunk record zero-billable partials
+# (never published as exact) until an authoritative reconciliation replaces
+# them. Default off — no journal file, no hot-path fsync.
+accounting:
+    attempt_journal:
+        enabled: false
+        # path: ""                       # default: <store.data_dir>/attempt-journal.jsonl
+        # max_bytes: 8388608             # compact (keep pending/incomplete) beyond this
+
 cors:
     allowed_origins:
         - "*"

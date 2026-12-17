@@ -43,6 +43,16 @@ on tag push; this file is the maintained, human-curated counterpart.
   `fusion_gateway_fair_dispatch_rejections_total`,
   `fusion_gateway_fair_shadow_divergence_total`,
   `fusion_gateway_fair_queue_waiters`, `fusion_gateway_fair_queue_occupied`.
+=======
+- **Durable attempt journal for exact usage settlement (#844)**: opt-in
+  `accounting.attempt_journal` fsyncs each settled usage record to a local
+  JSONL journal before publication to the cost ledger and marks it published
+  after, so a crash between commit and publication replays the pending
+  record on restart instead of losing or double-counting exact usage.
+  Streams that close without a terminal chunk record zero-billable partials
+  (physical usage preserved, billing withheld) until an authoritative
+  reconciliation replaces them; compaction keeps only pending/incomplete
+  records and a corrupt torn tail is quarantined, not discarded.
 
 ### Fixed
 

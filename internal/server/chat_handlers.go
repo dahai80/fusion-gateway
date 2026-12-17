@@ -1289,6 +1289,13 @@ streamDone:
             "provider", provider.Name(), "model", req.Model, "chunks", chunkCount)
         observability.RecordRequest(string(decision.Backend), req.Model, "incomplete")
         s.recordOutcome(decision.Backend, decision.NodeID, false)
+        // #844: durably record the partial attempt with zero billable usage
+        // and mark the context so the follow-up recordAndCharge cannot
+        // settle estimated truncation as exact usage. The journal record
+        // stays incomplete until an authoritative reconciliation replaces
+        // its usage (upstream blocker: fusion-mlx#1985 exact aborted usage).
+        s.commitIncompleteAttempt(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, "incomplete")
+        ctx = context.WithValue(ctx, attemptJournalIncompleteKey{}, true)
     } else {
         observability.RecordRequest(string(decision.Backend), req.Model, "success")
         s.recordOutcome(decision.Backend, decision.NodeID, true)

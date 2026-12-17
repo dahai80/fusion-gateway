@@ -39,6 +39,7 @@ source_of_truth:
 | `cluster` / `realtime` / `admin` | 集群、实时、admin（jwt_secret 必填） |
 | `store` | memory\|redis，data_dir 磁盘持久化 |
 | `usage_alerts` / `mcp` / `browser` / `web_shell` / `service_routes` / `auth_portal` / `try_quota` | 用量告警、MCP、浏览器调度、web-shell、服务路由、认证门户、试用配额 |
+| `accounting` | #844 精确用量结算日志（`attempt_journal.enabled`，默认关）：结算先 fsync JSONL 再发布到成本台账，崩溃后重启重放 pending 记录；无终止帧的流记零计费 partial，等待权威对账（上游阻塞：fusion-mlx#1985） |
 
 ## Empty-model default health (#857)
 
