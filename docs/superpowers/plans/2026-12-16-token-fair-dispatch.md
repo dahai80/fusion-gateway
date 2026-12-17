@@ -1,3 +1,18 @@
+---
+doc_id: fusion-gateway/guide
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "令牌公平调度实施计划", en: "Token-Fair Local Dispatch Implementation Plan" }
+audience: engineer
+status: draft
+version: 0.9.248
+updated: 2026-12-16
+owner: "@dahai"
+source_of_truth:
+  - docs/superpowers/plans/2026-12-16-token-fair-dispatch.md
+---
 # Token-Fair Local Dispatch Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans. Steps use checkbox (`- [ ]`) syntax for tracking.
