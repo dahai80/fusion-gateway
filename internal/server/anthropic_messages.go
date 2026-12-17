@@ -388,7 +388,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
             // message_* events (message_start on the first upstream chunk).
             bridge := newAnthropicSSEBridge(w)
             s.handleStreamChat(streamCtx, bridge, provider, chatReq, decision, budget, start)
-            bridge.Finalize()
+            if streamCtx.Err() == nil {
+                bridge.Finalize()
+            } else {
+                slog.Info("anthropic bridge stream canceled by client, suppressing terminal", "model", antReq.Model)
+            }
             // #351 follow-up: the bridge tracks the exact upstream usage chunk
             // (include_usage) as it converts frames — stamp it over the
             // estimate so the request log carries real prompt/completion
@@ -466,7 +470,15 @@ func (s *Server) writeMessagesError(ctx context.Context, w http.ResponseWriter, 
         body = fmt.Sprintf(`{"error":{"message":"upstream context length exceeded: %s","type":"context_length_exceeded"}}`, err.Error())
     }
     slog.Error("anthropic messages upstream error", "error", err, "status", status)
-    http.Error(w, body, status)
+    // Write the Anthropic JSON error envelope with the correct Content-Type.
+    // http.Error would force text/plain; charset=utf-8 and append a trailing
+    // newline, breaking the JSON contract that the bridge path
+    // (anthropic_openai_bridge.Finalize) already honors — fusion-code's error
+    // bridge (isApiErrorLike) and SDK clients must see the same shape on both
+    // native and bridge upstream failures.
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(status)
+    _, _ = w.Write([]byte(body))
 }
 
 // resolveMessagesProvider resolves a MessagesProvider through a chain of

@@ -1,6 +1,7 @@
 package server
 
 import (
+    "encoding/json"
     "net/http/httptest"
     "strings"
     "testing"
@@ -47,6 +48,34 @@ func TestSSEBridge_ThinkingStream(t *testing.T) {
 
 // TestSSEBridge_ThinkingOnlyStream (#329 degenerate case): model emits
 // reasoning then EOS with no content — thinking block still seals cleanly.
+func TestSSEBridge_ThinkingStartIncludesEmptyFields(t *testing.T) {
+    inner := httptest.NewRecorder()
+    b := newAnthropicSSEBridge(inner)
+    b.Write([]byte("data: {\"id\":\"c9\",\"model\":\"qwen3\",\"choices\":[{\"delta\":{\"reasoning_content\":\"reason\"}}]}\n\n"))
+
+    var start *struct {
+        ContentBlock map[string]json.RawMessage `json:"content_block"`
+    }
+    for _, frame := range bridgeFrames(t, inner.Body.String()) {
+        if frame[0] != "content_block_start" {
+            continue
+        }
+        if err := json.Unmarshal([]byte(frame[1]), &start); err != nil {
+            t.Fatal(err)
+        }
+    }
+    if start == nil {
+        t.Fatal("missing thinking content_block_start")
+    }
+    for _, field := range []string{"thinking", "signature"} {
+        value, ok := start.ContentBlock[field]
+        if !ok || string(value) != `""` {
+            raw, _ := json.Marshal(start.ContentBlock)
+            t.Fatalf("thinking start field %q must be present and empty: %s", field, raw)
+        }
+    }
+}
+
 func TestSSEBridge_ThinkingOnlyStream(t *testing.T) {
     inner := httptest.NewRecorder()
     b := newAnthropicSSEBridge(inner)
