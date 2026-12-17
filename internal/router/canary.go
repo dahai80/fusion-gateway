@@ -165,6 +165,19 @@ func (c *CanaryRegistry) List() []CanaryEntry {
     return out
 }
 
+// Entry returns a copy of the registered revision for stable-control
+// attribution without changing deterministic sampling or sticky state.
+func (c *CanaryRegistry) Entry(model string) *CanaryEntry {
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    entry := c.entries[model]
+    if entry == nil {
+        return nil
+    }
+    copy := *entry
+    return &copy
+}
+
 // Apply resolves the canary verdict for a local-backend request. Returns the
 // adapter to hot-mount ("none" = no override) and the routing variant
 // ("sticky" | "sampled" | "none") for reason strings and metrics. Sticky

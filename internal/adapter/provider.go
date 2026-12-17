@@ -27,10 +27,15 @@ type canarySelectionKey struct{}
 // variant ("sticky" | "sampled"). An empty adapter stores nothing —
 // non-canary requests must not carry the headers.
 func WithCanarySelection(ctx context.Context, adapter, group string) context.Context {
-    if adapter == "" {
+    if adapter == "" && group == "" {
         return ctx
     }
     return context.WithValue(ctx, canarySelectionKey{}, canarySelection{Adapter: adapter, Group: group})
+}
+
+func CanarySelectionFromContext(ctx context.Context) (adapter, group string) {
+    selection, _ := ctx.Value(canarySelectionKey{}).(canarySelection)
+    return selection.Adapter, selection.Group
 }
 
 type canarySelection struct {

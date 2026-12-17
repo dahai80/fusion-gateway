@@ -76,6 +76,9 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     if fh := adapter.FusionHeadersFromContext(ctx); fh != nil {
         liveCtx = adapter.WithFusionHeadersMap(liveCtx, fh)
     }
+    if canaryAdapter, canaryGroup := adapter.CanarySelectionFromContext(ctx); canaryAdapter != "" || canaryGroup != "" {
+        liveCtx = adapter.WithCanarySelection(liveCtx, canaryAdapter, canaryGroup)
+    }
     // #157: carry the gateway-authoritative tenant + identity lease signals
     // onto the decoupled liveCtx so the outbound upstream request still gets
     // X-Fusion-Tenant + X-Fusion-Priority/Max-Tokens (InjectFusionHeaders
@@ -103,6 +106,11 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     wantUsage := isBridge || streamCfg.TerminatorUsageEnabled() || (req.StreamOptions != nil && req.StreamOptions.IncludeUsage)
     ch, err := streamChatWithUsage(liveCtx, provider, req, wantUsage, decision.Backend == router.LocalBackend)
     if err != nil {
+        if ctx.Err() != nil {
+            s.recordCanaryTerminal(decision, req, false, ctx.Err(), "incomplete")
+            s.streamBuffers.Release(sid)
+            return
+        }
         // RR4 slot-full diversion mirrors the plain path.
         if errors.Is(err, adapter.ErrLocalSlotFull) && decision.Backend == router.LocalBackend {
             slog.Info("RR4 local slot full, diverting resumable stream to cloud",
@@ -123,6 +131,7 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
             writeChatFailedError(ctx, w, "Stream chat failed", err)
             return
         }
+        s.recordCanaryTerminal(decision, req, true, err, "upstream_error")
         slog.Error("resumable stream chat failed", "provider", provider.Name(), "error", err)
         s.streamBuffers.Release(sid)
         observability.RecordRequest(string(decision.Backend), req.Model, "error")
@@ -344,9 +353,20 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     if endReason == "watchdog_tripped" {
         observability.RecordRequest(string(decision.Backend), req.Model, "stall")
         s.recordOutcome(decision.Backend, decision.NodeID, false)
-    } else {
+    } else if endReason == "done" {
         observability.RecordRequest(string(decision.Backend), req.Model, "success")
         s.recordOutcome(decision.Backend, decision.NodeID, true)
+    } else {
+        observability.RecordRequest(string(decision.Backend), req.Model, "error")
+        s.recordOutcome(decision.Backend, decision.NodeID, false)
+    }
+    switch endReason {
+    case "done":
+        s.recordCanaryTerminal(decision, req, true, nil, "")
+    case "watchdog_tripped":
+        s.recordCanaryTerminal(decision, req, true, context.DeadlineExceeded, "watchdog_tripped")
+    default:
+        s.recordCanaryTerminal(decision, req, true, errors.New("upstream closed without terminal marker"), "incomplete")
     }
     duration := time.Since(start).Seconds()
     observability.RecordDuration(string(decision.Backend), req.Model, duration)

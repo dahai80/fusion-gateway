@@ -118,6 +118,7 @@ func (s *Server) bridgeShellSession(r *http.Request) *http.Request {
             }
             ctx := middleware.ContextWithPrincipal(r.Context(), &middleware.Principal{
                 AuthMethod: "shell-session",
+                Identity:   claims.Sub,
                 Role:       middleware.RoleAdmin,
                 IsMaster:   false,
             })
@@ -154,6 +155,7 @@ func (s *Server) bridgeShellSession(r *http.Request) *http.Request {
     }
     ctx := middleware.ContextWithPrincipal(r.Context(), &middleware.Principal{
         AuthMethod: "shell-session",
+        Identity:   claims.Sub,
         Role:       middleware.RoleTenantAdmin,
         IsMaster:   false,
     })
@@ -271,6 +273,7 @@ func bridgeAdminJWT(r *http.Request, adminAuth *admin.AdminAuth) *http.Request {
     }
     ctx := middleware.ContextWithPrincipal(r.Context(), &middleware.Principal{
         AuthMethod: "admin-jwt",
+        Identity:   claims.Username,
         Role:       middleware.RoleAdmin,
     })
     slog.Debug("admin JWT bridged to Principal", "path", r.URL.Path, "username", claims.Username)

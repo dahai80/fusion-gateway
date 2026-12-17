@@ -80,10 +80,15 @@ type RouteDecision struct {
     // tokens = 0 — a conservative upper bound). 0 when unpriced or when
     // the backend prices only against post-dispatch GPU wall seconds.
     EstCostUSD float64
+    CanaryGroup string
+    CanaryAdapter string
+    CanaryGeneration uint64
+    Role string
 }
 
 type RouteRequest struct {
     Model    string
+    Role string
     Messages interface{}
     // Text is the flattened request text (last user message for chat). Populated
     // by the server for the D4 semantic intent classifier (issue #22) so the
@@ -199,6 +204,7 @@ type Engine struct {
     // constructed so hot-reload can enable routing.canary without a restart
     // (#617 boot-time-state trap); disabled = Apply consults nothing.
     canary *CanaryRegistry
+    canaryRollback *CanaryRollbackController
     // #832: optional routing-decision event sink (fusion-event UDS bus).
     // Nil = emission disabled; wired once at startup by main.go.
     routingEventSink RoutingEventSink
@@ -319,6 +325,7 @@ func NewEngine(cfg *config.ConfigSnapshot, hwCollector *hardware.Collector) *Eng
         // is configured (empty dir = in-memory only).
         canary: newCanaryRegistry(cfg),
     }
+    e.canaryRollback = newCanaryRollbackController(e, cfg)
 
     // Sub-task 3 (#102 ADR-001): opt-in local wait-queue, engaged ONLY in
     // mode=local + queue_enabled. In hybrid/cloud mode the engine falls back
@@ -417,6 +424,9 @@ func (e *Engine) UpdateConfig(cfg *config.ConfigSnapshot) {
     e.inFlightMu.Lock()
     defer e.inFlightMu.Unlock()
     e.cfg = cfg
+    if e.canaryRollback != nil {
+        e.canaryRollback.UpdateConfig(cfg.Config.Routing.CanaryRollback)
+    }
     slog.Info("router engine config updated", "version", cfg.Version)
 }
 
@@ -486,6 +496,9 @@ func (e *Engine) DrainAndApply(cfg *config.ConfigSnapshot) {
     e.tierQueue = buildTierQueue(cfg)
     newTierEnabled := e.tierQueue != nil
     e.inFlightMu.Unlock()
+    if e.canaryRollback != nil {
+        e.canaryRollback.UpdateConfig(cfg.Config.Routing.CanaryRollback)
+    }
     if oldQueueState != newQueueState {
         slog.Info("config applied: local queue rebuilt", "version", cfg.Version, "before", oldQueueState, "after", newQueueState)
     }
@@ -1084,15 +1097,45 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
     // cowork space id when present (P0.3 precedent); anonymous local
     // requests sample per-request only when share >= 1.
     if decision != nil && !decision.Rejected && decision.Backend == LocalBackend && decision.Adapter == "" {
+        decision.Role = req.Role
         if cfg.Config.Routing.Canary.Enabled && e.canary != nil {
+            if entry := e.canary.Entry(req.Model); entry != nil {
+                decision.CanaryAdapter = entry.Adapter
+            }
             if adapter, variant := e.canary.Apply(req.Model, req.SpaceID); adapter != "" {
                 decision.Adapter = adapter
+                decision.CanaryAdapter = adapter
                 decision.Reason = "canary_" + variant
+                decision.CanaryGroup = "canary"
                 observability.CanaryRoutedTotal(req.Model, variant)
                 slog.Info("canary adapter sampled",
                     "model", req.Model, "adapter", adapter, "variant", variant)
-            } else if variant == "none" && req.SpaceID != "" {
-                observability.CanaryRoutedTotal(req.Model, "stable")
+                if e.canaryRollback != nil {
+                    roleDecision := e.canaryRollback.Apply(req.Model, req.Role, req.SpaceID)
+                    if roleDecision.Group == "stable" {
+                        decision.Adapter = ""
+                        decision.CanaryGroup = "stable"
+                        decision.CanaryGeneration = roleDecision.Generation
+                        decision.Reason = "canary_rollback_" + roleDecision.Reason
+                    } else if roleDecision.Group == "canary" {
+                        decision.CanaryGeneration = roleDecision.Generation
+                    }
+                }
+            } else if variant == "none" {
+                roleControlled := false
+                if e.canaryRollback != nil {
+                    roleDecision := e.canaryRollback.Apply(req.Model, req.Role, req.SpaceID)
+                    if roleDecision.Group != "legacy" {
+                        decision.CanaryGroup = "stable"
+                        decision.CanaryGeneration = roleDecision.Generation
+                        decision.Reason = "canary_rollback_stable_control"
+                        roleControlled = true
+                    }
+                }
+                if req.SpaceID != "" || roleControlled {
+                    decision.CanaryGroup = "stable"
+                    observability.CanaryRoutedTotal(req.Model, "stable")
+                }
             }
         }
     }

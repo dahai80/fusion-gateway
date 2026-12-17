@@ -237,6 +237,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             SpaceID:      adapter.SpaceIDFromContext(ctx),
             HarnessState: harnessStateFromReq(r),
             TierHint:     tierHintFromReq(r),
+            Role:         canaryRoleHeader(r.Header.Get("X-Agent-Role")),
         }
         routeReq.EscalationFailures, routeReq.LastErrorCode, routeReq.LastErrorClass = escalationFromReq(r)
         routeReq.DeadlineMS = deadlineFromReq(r)
@@ -338,17 +339,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         // engine (FUSION_LORA_INPLACE_SWAP=1 = ms-scale, no base reload).
         if decision.Adapter != "" {
             req.Adapters = decision.Adapter
-            // #834: carry the canary outcome on the request context so the
-            // outbound fusion-mlx call is stamped with X-Fusion-Adapter-Id +
-            // X-Fusion-Canary-Group (eval verdict attribution).
-            if variant, ok := strings.CutPrefix(decision.Reason, "canary_"); ok {
-                ctx = adapter.WithCanarySelection(ctx, decision.Adapter, variant)
-            }
             slog.Info("lora adapter hot-swap on local backend",
                 "adapter", decision.Adapter,
                 "model", req.Model,
                 "reason", decision.Reason,
             )
+        }
+        // #834/#843: carry the selected canary revision for both variants.
+        // Stable controls report the revision they compare against but leave
+        // req.Adapters empty so fusion-mlx keeps the base model mounted.
+        if decision.CanaryGroup != "" {
+            ctx = canaryDecisionContext(ctx, decision)
+        } else if decision.Adapter != "" {
+            if variant, ok := strings.CutPrefix(decision.Reason, "canary_"); ok {
+                ctx = adapter.WithCanarySelection(ctx, decision.Adapter, variant)
+            }
         }
 
     case router.ClusterBackend:
@@ -820,6 +825,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         if ctx.Err() != nil {
             slog.Info("stream chat establish aborted by client disconnect, skipping failure record and overflow",
                 "provider", provider.Name(), "model", req.Model, "error", err, "ctx_err", ctx.Err())
+            s.recordCanaryTerminal(decision, req, false, ctx.Err(), "incomplete")
             // #568: the aborted request may have been the half-open probe —
             // release the slot or recovery starves until the window expires.
             if decision.Backend == router.LocalBackend {
@@ -865,6 +871,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
             writeChatFailedError(ctx, w, "Stream chat failed", err)
             return
         }
+        s.recordCanaryTerminal(decision, req, true, err, "")
         slog.Error("stream chat failed", "provider", provider.Name(), "error", err)
         observability.RecordRequest(string(decision.Backend), req.Model, "error")
         s.recordOutcome(decision.Backend, decision.NodeID, false)
@@ -1159,6 +1166,15 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     }
 
 streamDone:
+    if ctx.Err() != nil || endReason == "write_failed" {
+        s.recordCanaryTerminal(decision, req, false, nil, "")
+    } else if endReason == "watchdog_tripped" {
+        s.recordCanaryTerminal(decision, req, true, context.DeadlineExceeded, "watchdog_tripped")
+    } else if !sawFinishReason && endReason == "ch_closed_no_done" {
+        s.recordCanaryTerminal(decision, req, true, errors.New("upstream closed without terminal marker"), "incomplete")
+    } else {
+        s.recordCanaryTerminal(decision, req, true, nil, "")
+    }
     // #363 F3: the channel closed. A stream that completed with a finish_reason
     // chunk (or an explicit [DONE] sentinel from parseSSEStream) is a clean
     // end — label it "done" so summaries no longer show the misleading
@@ -1290,11 +1306,23 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     if bypass {
         w.Header().Set("X-Cache", "BYPASS")
     }
-    // Cache lookup
+    // Cache lookup. #843: canary identity (role/adapter/group/generation)
+    // participates in the exact cache key and disables the semantic cache —
+    // a canary generation's response must never serve stable traffic through
+    // any cache or coalescer path, and vice versa.
+    canaryIdentity := canaryCacheIdentity(decision)
     var cacheKey string
     if s.cache != nil && !bypass && s.cacheModelCacheable(req.Model) {
-        cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
-            "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop)
+        // Plain decisions keep the pre-#843 key byte-identical (external
+        // key computation must still hit); canary decisions extend it.
+        if canaryIdentity != "" {
+            cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
+                "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop,
+                "canary", canaryIdentity)
+        } else {
+            cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
+                "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop)
+        }
         if cached, ok := s.cache.Get(cacheKey); ok {
             slog.Debug("cache hit for non-stream chat", "model", req.Model)
             // #log-model: stamp route info even on cache hits — the request
@@ -1339,6 +1367,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // default-path dedup behavior is unchanged.
     semanticSkip := semanticCacheOptedOut(ctx) ||
         (req.Temperature != nil && *req.Temperature > 0) ||
+        canaryIdentity != "" || // #843: canary generations are not semantically cacheable
         !s.cacheModelCacheable(req.Model) // #829: per-model cache allowlist
     semanticKey := semanticCacheKey{}
     if !semanticSkip {
@@ -1395,6 +1424,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             if e != nil {
                 return
             }
+            // The leader returns through the cache re-check below, bypassing
+            // the ordinary terminal recorder. Its upstream generation is the
+            // only independent evidence; cache-served waiters record nothing.
+            s.recordCanaryTerminal(decision, req, true, nil, "")
             // #510: an empty-content response is never published to either
             // cache — the leader still serves it to its own caller, but the
             // coalesced waiters re-check the cache, miss, and fetch fresh.
@@ -1473,6 +1506,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         if ctx.Err() != nil {
             slog.Info("chat aborted by client cancel/deadline, skipping breaker failure record and overflow",
                 "provider", provider.Name(), "model", req.Model, "error", err, "ctx_err", ctx.Err())
+            s.recordCanaryTerminal(decision, req, false, ctx.Err(), "incomplete")
             if decision.Backend == router.LocalBackend {
                 s.router.ReleaseProbe(string(decision.Backend))
             }
@@ -1504,6 +1538,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // with an explicit error instead of a silent fallback to the broken
         // local backend; every overflow lands in fg_gateway_events.
         if decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend {
+            if !slotFull {
+                s.recordCanaryTerminal(decision, req, true, err, "")
+            }
             ov := s.overflowConfig(ctx)
             now := time.Now()
             if !ov.Enabled {
@@ -1617,8 +1654,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         observability.RecordTokens("output", string(decision.Backend), resp.Usage.CompletionTokens)
     }
     s.recordOutcome(decision.Backend, decision.NodeID, true)
-
-    // Update request log with model/channel/token details
+    s.recordCanaryTerminal(decision, req, true, nil, "")
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         logEntry.Model = req.Model
         logEntry.ChannelName = provider.Name()
@@ -1750,6 +1786,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         Model:        chatReq.Model,
         Text:         textContent,
         Stream:       chatReq.Stream,
+        Role:         canaryRoleHeader(r.Header.Get("X-Agent-Role")),
         HarnessState: harnessStateFromReq(r),
         TierHint:     tierHintFromReq(r),
     }
@@ -1795,6 +1832,16 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
             return
         }
         provider = p
+        if decision.Adapter != "" {
+            chatReq.Adapters = decision.Adapter
+        }
+        if decision.CanaryGroup != "" {
+            ctx = canaryDecisionContext(ctx, decision)
+        } else if decision.Adapter != "" {
+            if variant, ok := strings.CutPrefix(decision.Reason, "canary_"); ok {
+                ctx = adapter.WithCanarySelection(ctx, decision.Adapter, variant)
+            }
+        }
     default:
         provider = s.resolveCloudProvider(decision, &chatReq, w)
         if provider == nil {

@@ -145,6 +145,7 @@ type AnthropicResponse struct {
     StopReason   string                  `json:"stop_reason"`
     StopSequence *string                 `json:"stop_sequence,omitempty"`
     Usage        AnthropicUsage          `json:"usage"`
+    UpstreamMessageStop bool             `json:"-"`
 }
 
 type AnthropicUsage struct {

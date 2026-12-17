@@ -6,6 +6,18 @@ import (
     "testing"
 )
 
+func Test843_InjectFusionHeadersStableControlCarriesRevisionWithoutMountingAdapter(t *testing.T) {
+    ctx := WithCanarySelection(context.Background(), "lora-nightly", "stable")
+    req, _ := http.NewRequest("POST", "http://localhost:11434/v1/chat/completions", nil)
+    InjectFusionHeaders(ctx, req)
+    if got := req.Header.Get("X-Fusion-Adapter-Id"); got != "lora-nightly" {
+        t.Fatalf("stable control lost canary revision attribution: %q", got)
+    }
+    if got := req.Header.Get("X-Fusion-Canary-Group"); got != "stable" {
+        t.Fatalf("stable control group = %q", got)
+    }
+}
+
 func TestInjectFusionHeadersCanarySelection(t *testing.T) {
     ctx := WithCanarySelection(context.Background(), "qwen-lora-nightly-7", "sampled")
     req, _ := http.NewRequest("POST", "http://localhost:11434/v1/chat/completions", nil)

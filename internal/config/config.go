@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -390,6 +392,73 @@ type RoutingConfig struct {
 	AdmissionV2                    AdmissionV2Config         `mapstructure:"admission_v2"`
 	PrefixAffinity                 PrefixAffinityConfig      `mapstructure:"prefix_affinity"`
 	Canary                         CanaryConfig              `mapstructure:"canary"`
+	CanaryRollback                 CanaryRollbackConfig      `mapstructure:"canary_rollback"`
+}
+
+type CanaryRollbackConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	DryRun bool `mapstructure:"dry_run"`
+	ErrorRateThreshold float64 `mapstructure:"error_rate_threshold"`
+	TimeoutRateThreshold float64 `mapstructure:"timeout_rate_threshold"`
+	WindowSeconds int `mapstructure:"window_seconds"`
+	CooldownSeconds int `mapstructure:"cooldown_seconds"`
+	WarmupSeconds int `mapstructure:"warmup_seconds"`
+	MinimumSamples int `mapstructure:"minimum_samples"`
+	StableMinimumSamples int `mapstructure:"stable_minimum_samples"`
+	Roles []string `mapstructure:"roles"`
+}
+
+var canaryRollbackRolePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+func ValidateCanaryRollback(cfg *Config) error {
+	rollback := &cfg.Routing.CanaryRollback
+	if !rollback.Enabled {
+		return nil
+	}
+	if rollback.ErrorRateThreshold == 0 {
+		rollback.ErrorRateThreshold = 0.10
+	}
+	if rollback.TimeoutRateThreshold == 0 {
+		rollback.TimeoutRateThreshold = 0.05
+	}
+	if math.IsNaN(rollback.ErrorRateThreshold) || math.IsInf(rollback.ErrorRateThreshold, 0) || rollback.ErrorRateThreshold <= 0 || rollback.ErrorRateThreshold > 1 {
+		return fmt.Errorf("routing.canary_rollback.error_rate_threshold must be finite and in (0, 1]")
+	}
+	if math.IsNaN(rollback.TimeoutRateThreshold) || math.IsInf(rollback.TimeoutRateThreshold, 0) || rollback.TimeoutRateThreshold <= 0 || rollback.TimeoutRateThreshold > 1 {
+		return fmt.Errorf("routing.canary_rollback.timeout_rate_threshold must be finite and in (0, 1]")
+	}
+	if rollback.WindowSeconds < 0 || rollback.CooldownSeconds < 0 || rollback.WarmupSeconds < 0 {
+		return fmt.Errorf("routing.canary_rollback durations cannot be negative")
+	}
+	if rollback.MinimumSamples < 0 || rollback.StableMinimumSamples < 0 {
+		return fmt.Errorf("routing.canary_rollback sample minimums cannot be negative")
+	}
+	if rollback.WindowSeconds == 0 {
+		rollback.WindowSeconds = 60
+	}
+	if rollback.CooldownSeconds == 0 {
+		rollback.CooldownSeconds = 300
+	}
+	if rollback.WarmupSeconds == 0 {
+		rollback.WarmupSeconds = 30
+	}
+	if rollback.MinimumSamples == 0 {
+		rollback.MinimumSamples = 20
+	}
+	if rollback.StableMinimumSamples == 0 {
+		rollback.StableMinimumSamples = 20
+	}
+	if len(rollback.Roles) == 0 {
+		return fmt.Errorf("routing.canary_rollback.enabled=true requires at least one role")
+	}
+	for i, role := range rollback.Roles {
+		role = strings.ToLower(strings.TrimSpace(role))
+		if len(role) == 0 || len(role) > 64 || !canaryRollbackRolePattern.MatchString(role) {
+			return fmt.Errorf("routing.canary_rollback.roles contains an invalid bounded role label")
+		}
+		rollback.Roles[i] = role
+	}
+	return nil
 }
 
 // CanaryConfig is the routing.canary namespace (gateway#836): sticky canary
@@ -3113,6 +3182,10 @@ func validate(cfg *Config) error {
 		return err
 	}
 
+	if err := ValidateCanaryRollback(cfg); err != nil {
+		return err
+	}
+
 	// G9: file_log.* namespace.
 	if err := validateFileLog(cfg); err != nil {
 		return err
@@ -4064,6 +4137,18 @@ func DefaultConfig() Config {
 			},
 			Canary: CanaryConfig{
 				Enabled: false,
+			},
+			CanaryRollback: CanaryRollbackConfig{
+				Enabled: false,
+				DryRun: true,
+				ErrorRateThreshold: 0.10,
+				TimeoutRateThreshold: 0.05,
+				WindowSeconds: 60,
+				CooldownSeconds: 300,
+				WarmupSeconds: 30,
+				MinimumSamples: 20,
+				StableMinimumSamples: 20,
+				Roles: []string{},
 			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,
