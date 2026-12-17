@@ -1515,6 +1515,13 @@ type Config struct {
 	// (event.publish, reserved gateway.* kinds). Default off — zero
 	// behavior change, no socket dialed.
 	RoutingEvents RoutingEventsConfig `mapstructure:"routing_events"`
+	// Accounting is the accounting.* namespace (#844): durable local
+	// attempt journal for exact usage settlement. Records are fsynced to a
+	// JSONL file before publication, so a crash between stream end and the
+	// in-memory publication cannot lose or double-count final usage.
+	// Default off — zero behavior change until
+	// accounting.attempt_journal.enabled=true.
+	Accounting AccountingConfig `mapstructure:"accounting"`
 }
 
 // RoutingEventsConfig points the #832 routing-decision emitter at the
@@ -1529,6 +1536,32 @@ type RoutingEventsConfig struct {
 	// MaxQueue bounds the in-flight event buffer (default 512). Overflow
 	// drops are counted, never blocking.
 	MaxQueue int `mapstructure:"max_queue"`
+}
+
+// AccountingConfig is the accounting.* namespace (#844): durable exact-usage
+// attempt journaling. Streams can terminate without a final usage frame
+// (client disconnect, upstream close before [DONE]); the journal records
+// each settled attempt on local disk (fsync) BEFORE publication, marks it
+// published after, and reconciles incomplete records from an authoritative
+// upstream usage request — so a restart never loses or double-counts final
+// usage.
+type AccountingConfig struct {
+    // AttemptJournal configures the local attempt journal. Default off —
+    // no journal file is opened and settlement behaves exactly as before.
+    AttemptJournal AttemptJournalConfig `mapstructure:"attempt_journal"`
+}
+
+// AttemptJournalConfig tunes the durable attempt journal.
+type AttemptJournalConfig struct {
+    // Enabled gates the journal (fail-closed OFF: no file, no extra
+    // fsync on the hot path).
+    Enabled bool `mapstructure:"enabled"`
+    // Path is the JSONL journal file. Empty resolves to
+    // <store.data_dir>/attempt-journal.jsonl.
+    Path string `mapstructure:"path"`
+    // MaxBytes caps the journal file; compaction rewrites it keeping only
+    // pending/incomplete records. Default 8 MiB.
+    MaxBytes int64 `mapstructure:"max_bytes"`
 }
 
 // RoutingReasonTaxonomy (#832): the frozen routing_reason taxonomy — the

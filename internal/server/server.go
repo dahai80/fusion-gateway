@@ -24,6 +24,7 @@ import (
 
 	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/admin"
+	"github.com/fusion-gateway/fusion-gateway/internal/attemptjournal"
 	adminui "github.com/fusion-gateway/fusion-gateway/internal/admin/ui"
 	"github.com/fusion-gateway/fusion-gateway/internal/billing"
 	"github.com/fusion-gateway/fusion-gateway/internal/browser"
@@ -104,6 +105,10 @@ type Server struct {
 	// sink for fusion-trainer RL datasets. nil when the plane is disabled —
 	// every touchpoint is nil-safe.
 	rolloutTap *rollout.Tap
+	// attemptJournal (#844): durable idempotent settlement journal for
+	// per-attempt token usage. nil when accounting.attempt_journal.enabled
+	// is false — every touchpoint is nil-safe and behavior is unchanged.
+	attemptJournal *attemptjournal.Journal
 	cache      *cache.Cache
 	// R2: coalesces concurrent same-key non-stream chat fetches to prevent
 	// cold-key cache stampede (N misses → N upstream calls). nil-safe: the
@@ -487,6 +492,31 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 	if s.costTracker == nil {
 		return
 	}
+	// #844: fsync the exact usage to the durable journal BEFORE publication
+	// so a crash between the two is recoverable without loss or
+	// double-counting. An incomplete attempt (upstream closed without a
+	// terminal chunk) already has a zero-billable partial on disk — never
+	// settle over it.
+	journalKey := ""
+	if s.attemptJournal != nil && !attemptJournalIncomplete(ctx) {
+		if entry := middleware.GetRequestLog(ctx); entry != nil && entry.ID != "" {
+			journalKey = attemptjournal.Key(entry.ID, backend)
+			if err := s.attemptJournal.CommitSettled(attemptjournal.Record{
+				ClientRequestID:   entry.ID,
+				UpstreamAttemptID: backend,
+				State:             attemptjournal.StatePending,
+				Backend:           backend,
+				Model:             model,
+				Usage: attemptjournal.Usage{
+					PromptTokens:     int64(promptTokens),
+					CompletionTokens: int64(completionTokens),
+				},
+			}); err != nil {
+				slog.Warn("attempt journal: settlement commit failed; publishing without durable record", "error", err, "backend", backend, "model", model)
+				journalKey = ""
+			}
+		}
+	}
 	// #172: propagate the config file's cost_markup into the tracker on the
 	// request path so the admin knob actually affects billing. Reads the live
 	// ConfigSnapshot from ctx, so hot-reloaded config takes effect on the next
@@ -515,6 +545,13 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 	}
 	tc := taskContextForSink(ctx, keyName, isMaster, trustedKeys)
 	billed := s.costTracker.RecordWithTask(keyName, backend, model, promptTokens, completionTokens, trafficFeaturesFromLog(ctx), tc.toCostTask(), tc.IdempotencyKey)
+	// #844: the publication succeeded — mark the durable record published so
+	// a restart never replays it (idempotency: no double-count).
+	if journalKey != "" {
+		if err := s.attemptJournal.MarkPublished(journalKey); err != nil {
+			slog.Warn("attempt journal: publish marker failed; record stays pending for restart replay", "error", err, "backend", backend, "model", model)
+		}
+	}
 	s.chargeQuota(keyName, teamID, billed)
 	// #822: accumulate the accounted call into the per-task budget ledger
 	// (trusted work-item attribution only; no-op when the feature is off or
@@ -1072,6 +1109,18 @@ func New(
 			MaxQueue:    cfg.Config.RolloutTap.MaxQueue,
 		})
 		slog.Info("rollout tap plane wired (#608)", "sink_path", cfg.Config.RolloutTap.SinkPath, "content_mode", cfg.Config.RolloutTap.ContentMode, "tenants", len(cfg.Config.RolloutTap.Tenants))
+	}
+	// #844: durable attempt journal. nil when disabled — no file is opened
+	// and settlement behaves exactly as before (fail-closed off).
+	if cfg.Config.Accounting.AttemptJournal.Enabled {
+		if j, jerr := openAttemptJournal(cfg.Config.Store.DataDir, cfg.Config.Accounting.AttemptJournal.Path, cfg.Config.Accounting.AttemptJournal.MaxBytes); jerr != nil {
+			slog.Error("attempt journal open failed; settlement journaling disabled this run", "error", jerr)
+		} else {
+			srv.attemptJournal = j
+			if rerr := srv.recoverAttemptJournal(); rerr != nil {
+				slog.Error("attempt journal recovery incomplete; pending records kept for next restart", "error", rerr)
+			}
+		}
 	}
 	// #157: build the fusion-identity gRPC control-plane client. NewClient
 	// returns nil on empty endpoint (caller convention: nil = disabled,
@@ -1721,6 +1770,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.shellPoller.Stop()
 	}
 	s.rateLimiter.Close()
+	// #844: close the attempt journal last-ish so any settlement written
+	// during the drain is fsynced before exit.
+	if s.attemptJournal != nil {
+		if jerr := s.attemptJournal.Close(); jerr != nil {
+			slog.Warn("attempt journal close error", "error", jerr)
+		}
+	}
 	s.cache.Close()
 	s.semanticCache.Close()
 	// #157: tear down the identity gRPC control-plane channel. Best-effort —
