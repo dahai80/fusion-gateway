@@ -106,9 +106,18 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     wantUsage := isBridge || streamCfg.TerminatorUsageEnabled() || (req.StreamOptions != nil && req.StreamOptions.IncludeUsage)
     ch, err := streamChatWithUsage(liveCtx, provider, req, wantUsage, decision.Backend == router.LocalBackend)
     if err != nil {
+        emitError := func() {
+            abort := ctx.Err() != nil
+            errorClass := "upstream_error"
+            if abort {
+                errorClass = "client_canceled"
+            }
+            s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, abort, errorClass)
+        }
         if ctx.Err() != nil {
             s.recordCanaryTerminal(decision, req, false, ctx.Err(), "incomplete")
             s.streamBuffers.Release(sid)
+            emitError()
             return
         }
         // RR4 slot-full diversion mirrors the plain path.
@@ -126,9 +135,9 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
                 return
             }
             slog.Error("RR4 resumable cloud diversion failed: no cloud provider", "model", req.Model)
-            s.streamBuffers.Release(sid)
             s.stampRouteInfo(ctx, req, decision, provider.Name())
             writeChatFailedError(ctx, w, "Stream chat failed", err)
+            emitError()
             return
         }
         s.recordCanaryTerminal(decision, req, true, err, "upstream_error")
@@ -138,6 +147,7 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         s.recordOutcome(decision.Backend, decision.NodeID, false)
         s.stampRouteInfo(ctx, req, decision, provider.Name())
         writeChatFailedError(ctx, w, "Stream chat failed", err)
+        emitError()
         return
     }
 
@@ -394,10 +404,19 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     if s.latencyTracker != nil {
         s.latencyTracker.Record(provider.Name(), time.Duration(duration*float64(time.Second)))
     }
+    if endReason != "done" {
+        if endReason == "ch_closed_no_done" {
+            endReason = "incomplete"
+        }
+        errorClass := endReason
+        s.emitHarnessPost(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, false, errorClass)
+        s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+        return
+    }
     // Cost tracking (#159: record + charge quota in one sink)
     observeFairOutput(ctx, outputTokens)
     settleFairOutput(ctx, streamUsageComplete(sawFinishReason, endReason))
-    s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+    s.recordLLMAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
     // Buffer is retained for the TTL reconnect window — NOT released here.
     // reapExpiredStreamBuffers evicts past-TTL entries.
 }

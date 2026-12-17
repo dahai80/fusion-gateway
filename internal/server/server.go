@@ -38,6 +38,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/exchange"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
+	"github.com/fusion-gateway/fusion-gateway/internal/harness"
 	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 	"github.com/fusion-gateway/fusion-gateway/internal/identity"
 	pb "github.com/fusion-gateway/fusion-gateway/internal/identity/pb"
@@ -211,6 +212,7 @@ type Server struct {
 	// first Add) so hot-reload can enable the feature without a restart.
 	// nil-safe: gates and the record sink skip when nil.
 	taskLedger *TaskBudgetLedger
+	harness    *harness.Manager
 	// feedbackStore is the fusion_ops.feedback ingest (fusion-site#215),
 	// wired by main.go when the ops DSN is present; nil keeps the endpoint
 	// answering 503.
@@ -488,6 +490,11 @@ func (s *Server) chargeQuota(keyName, teamID string, costUSD float64) {
 // the per-key + per-tenant quota counters. Replaces the prior
 // costTracker.Record-only call sites so a request actually decrements the
 // budget it consumed. ctx carries the Principal (key name + bound team).
+func (s *Server) recordLLMAndCharge(ctx context.Context, backend, model string, promptTokens, completionTokens int) {
+	s.emitHarnessPost(ctx, backend, model, promptTokens, completionTokens, false, "")
+	s.recordAndCharge(ctx, backend, model, promptTokens, completionTokens)
+}
+
 func (s *Server) recordAndCharge(ctx context.Context, backend, model string, promptTokens, completionTokens int) {
 	if s.costTracker == nil {
 		return
@@ -1068,10 +1075,14 @@ func New(
 		mcpHandler:        initMCPHandler(cfg),
 		taskRegistry:      NewTaskRegistry(),
 		taskLedger:        newTaskBudgetLedgerFromConfig(cfg),
+		harness:           harness.NewManager(),
 		activeReqs:        newActiveRequests(),
 		shutdownCtx:       shutdownCtx,
 		shutdownCancel:    shutdownCancel,
 		browserHandler:    browserHandler,
+	}
+	if err := srv.harness.Configure(cfg.Config.Routing.Harness); err != nil {
+		slog.Error("harness hooks remain unavailable after initialization failure", "error", err)
 	}
 	// Governance dashboard: cooldown arm/clear land in fg_gateway_events
 	// via the persistence sink (no-op log-only when persistence is off).
@@ -1801,6 +1812,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// #633: flush prepaid balances so a graceful restart never loses
 	// deductions from the last second.
 	s.billingLedger.Flush()
+	if s.harness != nil {
+		s.harness.Close()
+	}
 	return err
 }
 
@@ -2306,6 +2320,11 @@ func (s *Server) buildMiddlewareChain() {
 
 // RebuildMiddlewareChain rebuilds the middleware chain on config reload
 func (s *Server) RebuildMiddlewareChain(newCfg *config.ConfigSnapshot) {
+	if s.harness != nil {
+		if err := s.harness.Configure(newCfg.Config.Routing.Harness); err != nil {
+			slog.Error("harness hooks reload failed", "error", err, "config_version", newCfg.Version)
+		}
+	}
 	// Issue #541: a reload that disables overflow (or zeroes the cooldown)
 	// must drop the stale in-memory cooldown window — the gate already
 	// checks Enabled, but arming is self-perpetuating while local fails, so

@@ -403,6 +403,7 @@ type RoutingConfig struct {
 	Canary                         CanaryConfig              `mapstructure:"canary"`
 	Telemetry                      RouteTelemetryConfig       `mapstructure:"telemetry"`
 	CanaryRollback                 CanaryRollbackConfig      `mapstructure:"canary_rollback"`
+	Harness                        HarnessConfig             `mapstructure:"harness"`
 }
 
 type CanaryRollbackConfig struct {
@@ -3250,6 +3251,11 @@ func validate(cfg *Config) error {
 	}
 
 	if err := ValidateCanaryRollback(cfg); err != nil {
+		return err
+	}
+
+	// #863: fusion-harness pre/post interception and durable spool bounds.
+	if err := ValidateHarness(cfg); err != nil {
 		return err
 	}
 
