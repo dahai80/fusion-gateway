@@ -146,11 +146,6 @@ type RouteRequest struct {
     PrefixHash string
 }
 
-type masterDelegatingClusterSelector interface {
-    // MasterDelegated is true when the Master is the sole chat node selector.
-    MasterDelegated() bool
-}
-
 type ClusterSelector interface {
     HealthyNodes() int
     SelectNode(strategy string) (nodeID string, err error)
@@ -2071,11 +2066,6 @@ func (e *Engine) tryClusterLocked(cfg *config.ConfigSnapshot, model string, snap
     if snap.cluster.HealthyNodes() == 0 {
         slog.Debug("no healthy cluster nodes available")
         return nil
-    }
-
-    if selector, ok := snap.cluster.(masterDelegatingClusterSelector); ok && selector.MasterDelegated() {
-        slog.Info("delegating chat node selection to cluster Master", "model", model)
-        return &RouteDecision{Backend: ClusterBackend, Reason: "cluster_master_delegated"}
     }
 
     strategy := cfg.Config.Cluster.LoadBalancer
