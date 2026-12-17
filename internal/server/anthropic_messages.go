@@ -1039,7 +1039,11 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     // summaries report client_canceled. Only the default value is upgraded:
     // write_failed (issue #79: cancel is a downstream consequence of a dead
     // pipe) and watchdog_tripped (child-ctx cancel only) keep their labels.
-    if ctx.Err() != nil && endReason == "upstream_error" {
+    // #863 renamed the default label from "upstream_error" to
+    // "ch_closed_no_stop"; match both so the reclassification stays live
+    // (a dead condition left client-canceled streams settling canary
+    // evidence as a real upstream failure — the #843 flake).
+    if ctx.Err() != nil && (endReason == "upstream_error" || endReason == "ch_closed_no_stop") {
         endReason = "client_canceled"
     }
     // Client cancelled mid-stream (context canceled): the upstream goroutine
