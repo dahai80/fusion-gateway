@@ -16,7 +16,7 @@
 
 - No GPU use, model loading, model downloads, or live inference while performance testing is active.
 - Only CPU-only Go tests, HTTP fixtures, compile checks, vet, and race tests are permitted.
-- Do not modify `fusion-multi-nodes`; upstream contract gaps remain tracked in #179 and #180.
+- The user authorized `fusion-multi-nodes` changes on 2026-12-18. Keep that work in its isolated worktree with CPU-only tests; upstream gaps #179 and #180 remain open until independently fixed and verified.
 - Default delegation applies only to `cluster.mode=master` with `ignore_strategy=false`.
 - One generation attempt per request: no Master-pool failover and no `RetryChat` for `ClusterBackend`.
 - Unsupported request fields fail before any HTTP dispatch; no silent field dropping.

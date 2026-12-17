@@ -685,15 +685,13 @@ cluster:
     master:
         address: "http://127.0.0.1:9753"  # fusion-multi-node Master address
         shared_token: ""                   # authentication token
-        ignore_strategy: false             # #119 opt-out: true keeps the LOCAL
-                                           # load_balancer strategy authoritative for
-                                           # inference node selection even in master
-                                           # mode. Default false — the gateway honors
-                                           # the strategy the master owns
-                                           # (master.RoutingSummary.Strategy), so a
-                                           # strategy set in fusion-studio is the
-                                           # single source of truth. Fallback to
-                                           # load_balancer on fetch failure or opt-out.
+        ignore_strategy: false             # #119/#868: false delegates cluster chat
+                                           # directly to Master, which selects one
+                                           # worker node without gateway preselection.
+                                           # true keeps direct gateway node selection
+                                           # and the local load_balancer strategy.
+                                           # Master RoutingSummary.Strategy is used for
+                                           # direct-node fallback strategy sync.
     load_balancer: "least-connections"   # least-connections | hardware-aware | round-robin
                                            # In master mode this is the FALLBACK when
                                            # ignore_strategy=true or the master strategy

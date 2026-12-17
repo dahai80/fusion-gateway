@@ -1163,6 +1163,32 @@ Two discovery modes:
 | `standalone` | Static node list from config + local health checks |
 | `master` | Sync nodes from fusion-multi-node Master (`:9753`) — gateway calls `/api/nodes` periodically |
 
+#### Master chat delegation
+
+With `mode: master` and `master.ignore_strategy: false`, cluster chat requests go
+to Master `POST /v1/chat/completions`. Master alone selects the worker node; the
+gateway does not select a node first. An empty local node cache does not block a
+configured Master. Set `master.ignore_strategy: true` to retain direct gateway
+node selection using the local load-balancing strategy.
+
+The delegated request contract supports `model`, `messages`, `temperature`,
+`max_tokens`, `stream`, and `extra.top_p`. Omitted numeric fields stay omitted.
+Populated `tools`, `tool_choice`, `stop`, `response_format`, `grammar`,
+`grammar_backend`, `adapters`, and unsupported `stream_options` fail before any
+request is sent instead of being silently discarded. Upstream Agent also accepts
+`top_k`, `repeat_penalty`, and `seed` in `extra`, but this gateway contract
+forwards only `top_p` until typed contract tests add other fields.
+
+Generation is non-idempotent: one request selects one Master and is not replayed
+to another Master or by gateway retry after connection, HTTP, decoding, or stream
+errors. SSE retains OpenAI-compatible content, usage, cancellation, and `[DONE]`
+handling.
+
+Embeddings, rerank, legacy completions, and direct-node chat remain on their
+existing paths. Model inventory/model-aware selection and broader OpenAI fields
+remain limited by fusion-multi-nodes #179; per-tenant quota enforcement remains
+limited by #180. This feature does not claim those capabilities.
+
 ### Cluster Admission & Shared Circuit Breaker (#163)
 
 In a multi-node MLX cluster under concurrent client processes (e.g. several

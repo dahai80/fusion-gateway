@@ -43,7 +43,7 @@ Use the existing OpenAI SSE parser so `Raw`, usage, `[DONE]`, backpressure, canc
 
 ## Upstream blockers
 
-Track model inventory/model-aware selection, full OpenAI chat fields, streaming options, and per-tenant quota identity in fusion-multi-nodes. Do not modify that repository from this change.
+Track model inventory/model-aware selection, full OpenAI chat fields, streaming options, and per-tenant quota identity in fusion-multi-nodes #179 and #180. The user authorized separate fusion-multi-nodes work on 2026-12-18; that work uses an isolated worktree and CPU-only contract tests. Gateway behavior changes require their own contract tests and must not assume upstream support before it is verified.
 
 ## Verification
 
