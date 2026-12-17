@@ -3,8 +3,10 @@ package cluster
 import (
     "context"
     "encoding/json"
+    "net"
     "net/http"
     "net/http/httptest"
+    "strconv"
     "strings"
     "sync/atomic"
     "testing"
@@ -767,7 +769,7 @@ func TestDiscovery_Start_MasterMode(t *testing.T) {
             Total:  1,
             Online: 1,
             Nodes: []MasterNodeInfo{
-                {NodeID: "worker-1", Address: "http://10.0.0.1:8100", GPU: "M2", MemoryGB: 32, Status: "online"},
+                {NodeID: "worker-1", Hostname: "mac-1", IPAddress: "10.0.0.1", Port: 8100, Status: "online"},
             },
         }
         _ = json.NewEncoder(w).Encode(resp)
@@ -1454,15 +1456,27 @@ func TestDiscovery_MasterMode_ModelAwareRouting(t *testing.T) {
     t.Log("AH3: master mode populates per-node model registry so model-aware routing works")
     // One server serves both the master /api/nodes list and the worker's
     // /v1/models registry (the node's Address points back at this server).
+    // #868: /api/nodes carries ip_address+port (producer shape), so the
+    // handler needs the listener's host:port up front. Pre-bind a listener,
+    // build the server on it, and derive the coordinates from it.
+    lis, err := net.Listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.Fatalf("bind listener: %v", err)
+    }
+    host, portStr, _ := net.SplitHostPort(lis.Addr().String())
+    port, _ := strconv.Atoi(portStr)
     var srv *httptest.Server
-    srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
         switch r.URL.Path {
         case "/api/nodes":
             resp := MasterNodesResponse{
                 Total:  1,
                 Online: 1,
                 Nodes: []MasterNodeInfo{
-                    {NodeID: "worker-1", Address: srv.URL, GPU: "M2", MemoryGB: 32, Status: "online"},
+                    // #868: producer shape — the master reports ip_address+port,
+                    // not a ready-made URL. The node's /v1/models probe target
+                    // below must therefore serve on the derived URL.
+                    {NodeID: "worker-1", IPAddress: host, Port: port, Status: "online"},
                 },
             }
             _ = json.NewEncoder(w).Encode(resp)
@@ -1473,6 +1487,8 @@ func TestDiscovery_MasterMode_ModelAwareRouting(t *testing.T) {
             http.NotFound(w, r)
         }
     }))
+    srv.Listener = lis
+    srv.Start()
     defer srv.Close()
 
     cfg := config.ClusterConfig{
@@ -1512,7 +1528,7 @@ func TestDiscovery_MasterMode_ModelAwareRouting(t *testing.T) {
 func TestDiscovery_MasterMode_NoHealthyNodes_ModelSyncNoOp(t *testing.T) {
     srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
         resp := MasterNodesResponse{Total: 1, Online: 0, Nodes: []MasterNodeInfo{
-            {NodeID: "worker-1", Address: "http://10.0.0.1:8100", Status: "offline"},
+            {NodeID: "worker-1", IPAddress: "10.0.0.1", Port: 8100, Status: "offline"},
         }}
         _ = json.NewEncoder(w).Encode(resp)
     }))
@@ -1651,3 +1667,38 @@ func TestR8_MarkNodeBreakerOpen_UnknownNodeNoOp(t *testing.T) {
     }
 }
 
+
+// #868: the master reports status=online while a node drains, but a draining
+// node is leaving rotation — routing to it extends the drain instead of
+// converging. syncFromMaster must only mark online AND not-draining nodes
+// healthy.
+func TestSyncFromMaster_DrainingNodeNotHealthy(t *testing.T) {
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        resp := MasterNodesResponse{Total: 2, Online: 2, Nodes: []MasterNodeInfo{
+            {NodeID: "live-node", IPAddress: "10.0.0.1", Port: 8100, Status: "online", Draining: false},
+            {NodeID: "draining-node", IPAddress: "10.0.0.2", Port: 8100, Status: "online", Draining: true},
+        }}
+        _ = json.NewEncoder(w).Encode(resp)
+    }))
+    defer srv.Close()
+
+    cfg := config.ClusterConfig{
+        Enabled: true,
+        Mode:    config.ClusterModeMaster,
+        Master:  config.ClusterMasterConfig{Address: srv.URL},
+    }
+    d := NewDiscovery(cfg)
+    d.syncFromMaster()
+
+    live := d.nodes["live-node"]
+    if live == nil || live.State() != NodeStateHealthy {
+        t.Fatalf("live-node state = %v, want healthy", live)
+    }
+    draining := d.nodes["draining-node"]
+    if draining == nil {
+        t.Fatal("draining-node missing from discovered set")
+    }
+    if draining.State() != NodeStateUnhealthy {
+        t.Fatalf("draining-node state = %v, want unhealthy (online+draining must not be selectable)", draining.State())
+    }
+}

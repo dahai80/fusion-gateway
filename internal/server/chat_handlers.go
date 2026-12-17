@@ -8,6 +8,7 @@ import (
     "io"
     "log/slog"
     "net/http"
+    "sort"
     "strings"
     "time"
 
@@ -36,6 +37,47 @@ func (s *Server) clampMaxTokens(v *int, path string) {
     }
     slog.Info("clamping max_tokens to configured ceiling", "path", path, "requested", *v, "ceiling", ceiling)
     *v = ceiling
+}
+
+// masterChatAllowedFields (#868): top-level fields the cluster master chat
+// contract accepts (ChatCompletionsProxyRequest + agent ALLOWED_EXTRA_KEYS
+// sampling keys). Anything else the master would 422 — reject it here, never
+// silently drop it.
+var masterChatAllowedFields = map[string]bool{
+    "model":            true,
+    "messages":         true,
+    "temperature":      true,
+    "max_tokens":       true,
+    "stream":           true,
+    "stream_options":   true,
+    "stop":             true,
+    "top_p":            true,
+    "top_k":            true,
+    "repeat_penalty":   true,
+    "seed":             true,
+    "tools":            true,
+    "tool_choice":      true,
+    "response_format":  true,
+    "grammar":          true,
+    "grammar_backend":  true,
+    "adapters":         true,
+}
+
+// unsupportedChatFields returns the top-level request-body keys that the
+// cluster master chat contract does not accept, in sorted order.
+func unsupportedChatFields(body []byte) []string {
+    var keys map[string]json.RawMessage
+    if err := json.Unmarshal(body, &keys); err != nil {
+        return nil
+    }
+    var unknown []string
+    for k := range keys {
+        if !masterChatAllowedFields[k] {
+            unknown = append(unknown, k)
+        }
+    }
+    sort.Strings(unknown)
+    return unknown
 }
 
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -384,6 +426,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         }
 
     case router.ClusterBackend:
+        // #868: master chat delegation — with default cluster.mode=master the
+        // master's /v1/chat/completions owns model-aware node selection and
+        // per-tenant quota; the gateway must not pre-select a node (double
+        // scheduling) and must not silently drop fields the master contract
+        // rejects (extra="forbid" → 422 upstream). Reject them here instead.
+        if s.cfg.Config.Cluster.MasterChatDelegation() {
+            if unknown := unsupportedChatFields(body); len(unknown) > 0 {
+                slog.Warn("rejecting chat fields unsupported by the master contract",
+                    "model", req.Model, "fields", strings.Join(unknown, ","))
+                writeTypedGatewayError(w, http.StatusBadRequest, "unsupported_chat_fields",
+                    "chat request fields not supported by cluster master contract: "+strings.Join(unknown, ", "))
+                return
+            }
+            slog.Info("forwarding chat to cluster master (master owns node selection)",
+                "model", req.Model, "reason", decision.Reason)
+            provider = adapter.NewMasterChatProvider(s.cfg.Config.Cluster.MasterChatAddress(), s.cfg.Config.Cluster.Master.SharedToken)
+            break
+        }
         if s.clusterDiscovery == nil || decision.NodeID == "" {
             slog.Warn("cluster backend selected but no discovery or nodeID, falling back to cloud",
                 "node_id", decision.NodeID,
@@ -1514,7 +1574,11 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // A4 cloud fallback below, and genuine upstream faults surface to the
     // client immediately. Cloud keeps the retry wrapper (headers arrive
     // before the first token; a cloud header timeout IS a transient fault).
-    if decision.Backend != router.LocalBackend && len(structuredSchema) == 0 {
+    // #868: master-delegated cluster chat is non-idempotent generation with a
+    // single upstream attempt — no RetryChat replay and no master-pool
+    // failover may re-send the prompt.
+    masterDelegated := decision.Backend == router.ClusterBackend && s.cfg.Config.Cluster.MasterChatDelegation()
+    if decision.Backend != router.LocalBackend && !masterDelegated && len(structuredSchema) == 0 {
         chatFn = middleware.RetryChat(s.cfg.Config.Routing.Retry, chatFn)
     }
     if len(structuredSchema) > 0 {

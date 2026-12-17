@@ -263,7 +263,7 @@ func (e *Engine) enforcePrivacy(cfg *config.ConfigSnapshot, req *RouteRequest, p
     })
 
     if set.LAN {
-        if d := e.tryClusterLocked(cfg, req.Model, e.snapshotWiring()); d != nil {
+        if d := e.tryClusterLocked(cfg, req.Model, e.snapshotWiring(), reqIsChat(req)); d != nil {
             *receipt = append(*receipt, ReceiptEntry{
                 Candidate: "cluster:" + d.NodeID,
                 Verdict:   "picked",

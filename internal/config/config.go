@@ -1181,6 +1181,27 @@ type ClusterConfig struct {
 	HARouting HARoutingConfig `mapstructure:"ha_routing"`
 }
 
+// MasterChatDelegation (#868): chat requests delegate to the fusion-multi-node
+// master's /v1/chat/completions when cluster mode is master and the operator
+// has not opted out via ignore_strategy. One predicate shared by the router
+// engine and the server handlers so the two layers cannot disagree about who
+// schedules. Embeddings/rerank and standalone mode keep gateway-owned
+// node selection.
+func (c ClusterConfig) MasterChatDelegation() bool {
+	return c.Enabled && c.Mode == ClusterModeMaster && !c.Master.IgnoreMasterStrategy
+}
+
+// MasterChatAddress returns the single master URL chat delegation calls
+// (#868). Generation is non-idempotent: one attempt against one master —
+// no pool failover replay. Addresses wins when configured (backward-compat
+// single Address otherwise); empty means delegation cannot dispatch.
+func (c ClusterConfig) MasterChatAddress() string {
+	if len(c.Master.Addresses) > 0 {
+		return c.Master.Addresses[0]
+	}
+	return c.Master.Address
+}
+
 // HARoutingConfig configures multi-instance local-class HA routing (#150 Gap2).
 type HARoutingConfig struct {
 	Enabled        bool   `mapstructure:"enabled"`
@@ -3664,6 +3685,14 @@ func validate(cfg *Config) error {
 	// with a dedicated listener, Host/Port must be set (the listener must bind
 	// somewhere). When MCP is enabled at all, an MCP credential must exist —
 	// either mcp.token or auth.master_key — so the MCP auth gate can enforce
+	// #868: cluster.enabled with no explicit mode defaults to master. The
+	// fusion-multi-node master is the single source of node membership and
+	// strategy; an implicit standalone node list drifts from it. Operators who
+	// want gateway-owned node lists set cluster.mode=standalone explicitly.
+	if cfg.Cluster.Enabled && cfg.Cluster.Mode == "" {
+		cfg.Cluster.Mode = ClusterModeMaster
+		slog.Info("cluster.mode defaulted to master (cluster.enabled without explicit mode)", "hint", "set cluster.mode=standalone to keep gateway-owned node lists")
+	}
 	// #119: cluster master mode makes the fusion-multi-node master the single
 	// source of inference node membership + strategy. A master-mode config with
 	// no master address would silently fall back to an empty node set (every
