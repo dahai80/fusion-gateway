@@ -1,0 +1,54 @@
+# Multi-Node Master chat delegation design
+
+Date: 2026-12-17
+
+## Intent
+
+Make `cluster.mode=master` with `ignore_strategy=false` use fusion-multi-nodes Master as the sole chat node selector. Preserve standalone cluster behavior and the explicit local-strategy opt-out.
+
+## Evidence and problem
+
+- Master implements `POST /v1/chat/completions` and calls `select_nodes(ParallelMode.DATA, count=1)`.
+- Gateway currently selects a concrete node before constructing `ClusterNodeProvider`.
+- Gateway node and routing-summary DTOs do not match Master responses.
+- Real strategies (`balanced`, `vram_first`, `locality_first`, `low_latency`) fall through to least-connections.
+- Master and Agent expose a limited chat request contract, not the full Gateway `ChatRequest` surface.
+- Local generation is non-idempotent, but Master pool failover and Gateway `RetryChat` can replay a request.
+
+## Approaches
+
+1. Correct the DTOs and emulate Master scoring in Gateway. Rejected: creates a second, non-equivalent scheduler and still bypasses the Master chat proxy.
+2. Replace only the selected node URL with a Master URL. Rejected: performs two selections and attributes admission and breakers to the wrong node.
+3. Delegate chat routing to Master in default Master mode. Selected: one scheduling boundary, standalone mode unchanged, explicit opt-out retained.
+
+## Design
+
+- Add a Master-specific provider for `POST /v1/chat/completions`.
+- In default Master mode, the router returns a cluster decision without selecting a concrete node. The server constructs the Master provider directly.
+- The Master pool selects one Master for each generation. It never retries another Master after a connection, HTTP, decode, or stream error. Its in-flight count covers the complete stream body lifetime.
+- Exclude `ClusterBackend` from `RetryChat`, matching the existing local non-idempotency rule.
+- Parse the real node fields (`ip_address`, `port`, `total_memory_gb`, `available_memory_gb`, `active_tasks`, `draining`) and routing-summary fields (`node_count`, `avg_score`, and related load metrics). Draining nodes are not healthy.
+- Keep direct node chat, embeddings, rerank, and legacy completions outside this delegation path. No Master support is claimed for those APIs.
+- Preserve authenticated tenant and trace headers, but do not claim per-tenant Master quota enforcement until the upstream contract supports it.
+
+## Request contract
+
+Map `model`, `messages`, `temperature`, `max_tokens`, `stream`, and `extra.top_p`. Preserve omitted numeric fields as omitted rather than sending zero. Do not silently drop unsupported fields.
+
+Reject `tools`, `tool_choice`, `stop`, `response_format`, `grammar`, `grammar_backend`, `adapters`, and unsupported `stream_options` before dispatch with an explicit unsupported-capability error. `extra` accepts only sampling keys supported by Agent; no unsupported key is forwarded.
+
+## Streaming and errors
+
+Use the existing OpenAI SSE parser so `Raw`, usage, `[DONE]`, backpressure, cancellation, and body-close semantics match other OpenAI-compatible providers. Non-stream responses retain the native message payload. HTTP errors remain errors and never trigger a second generation.
+
+## Upstream blockers
+
+Track model inventory/model-aware selection, full OpenAI chat fields, streaming options, and per-tenant quota identity in fusion-multi-nodes. Do not modify that repository from this change.
+
+## Verification
+
+- Producer-shaped JSON fixtures prove DTO and draining behavior.
+- HTTP fixtures prove request mapping, bearer auth, omitted defaults, rejection before dispatch, non-stream responses, SSE, cancellation, and error propagation.
+- Two-Master fixtures prove one generation attempt and stream-lifetime in-flight accounting.
+- Router/server tests prove no concrete-node selection and no `RetryChat` replay in default Master mode.
+- Run focused, full, and race Go suites. A real model integration run is required before production claims; PR/test success alone is not production completion.
