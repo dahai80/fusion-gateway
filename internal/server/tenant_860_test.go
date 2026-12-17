@@ -13,6 +13,61 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/shell"
 )
 
+func Test860_Middleware_SeedsTraceMetadataBeforeAuthentication(t *testing.T) {
+    s := newTestServer()
+    s.buildMiddlewareChain()
+    handler := s.withMiddleware(func(w http.ResponseWriter, r *http.Request) {
+        trace := adapter.FusionHeadersFromContext(r.Context())["X-Fusion-Trace"]
+        if trace == "" || trace != r.Header.Get("X-Fusion-Trace") {
+            t.Fatalf("downstream trace metadata = %q, header = %q", trace, r.Header.Get("X-Fusion-Trace"))
+        }
+        w.WriteHeader(http.StatusNoContent)
+    })
+    req := httptest.NewRequest(http.MethodGet, "/svc/fusion-office/api/v1/decks", nil)
+
+    handler(httptest.NewRecorder(), req)
+}
+
+func Test860_AuthenticatedModelsEndpoint_PropagatesVerifiedTenantAndTrace(t *testing.T) {
+    headersSeen := make(chan http.Header, 2)
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        headersSeen <- r.Header.Clone()
+        if r.URL.Path == "/health" {
+            _, _ = w.Write([]byte(`{"status":"ok","ready":true,"model_loaded":false,"loaded_models":[]}`))
+            return
+        }
+        _, _ = w.Write([]byte(`{"data":[{"id":"model-a","object":"model"}]}`))
+    }))
+    defer upstream.Close()
+    s := newTestServer()
+    s.cfg.Config.Auth.Enabled = true
+    s.cfg.Config.Auth.Passthrough = false
+    s.cfg.Config.Auth.APIKeys = []config.AuthKeyConfig{{Key: "models-key", Name: "models-key", TeamID: "tenant-models"}}
+    backend := config.BackendConfig{Type: "fusion-mlx", BaseURL: upstream.URL, Enabled: true}
+    s.pool.Register("fusion-mlx", adapter.NewFusionMLXProvider(backend, config.RoutingConfig{}), backend)
+    s.buildMiddlewareChain()
+    req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+    req.Header.Set("Authorization", "Bearer models-key")
+    req.Header.Set("X-Tenant-Id", "tenant-forged")
+    req.Header.Set("X-Fusion-Trace", "trace-models-entry")
+    rec := httptest.NewRecorder()
+
+    s.withMiddleware(s.handleModels)(rec, req)
+
+    if rec.Code != http.StatusOK {
+        t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+    }
+    for range 2 {
+        headers := <-headersSeen
+        if got := headers.Get("X-Tenant-Id"); got != "tenant-models" {
+            t.Errorf("X-Tenant-Id = %q, want tenant-models", got)
+        }
+        if got := headers.Get("X-Fusion-Trace"); got != "trace-models-entry" {
+            t.Errorf("X-Fusion-Trace = %q, want trace-models-entry", got)
+        }
+    }
+}
+
 func Test860_ServiceProxy_VerifiedTenantOverridesForgedHeaders(t *testing.T) {
     var captured http.Header
     upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +150,7 @@ func Test860_ShellModuleProxy_VerifiedTenantAndServiceKeyUnknown(t *testing.T) {
     } {
         req := httptest.NewRequest(http.MethodPost, "/shell/fusion-mlx/api/runs", nil)
         req.Header.Set("Authorization", "Bearer "+test.credential)
+        req.Header.Set("X-Fusion-Trace", "trace-shell")
         for _, header := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
             req.Header.Set(header, "tenant-forged")
         }
@@ -108,6 +164,9 @@ func Test860_ShellModuleProxy_VerifiedTenantAndServiceKeyUnknown(t *testing.T) {
             if got := headers.Get(header); got != test.wantTenant {
                 t.Errorf("call %d %s = %q, want %q", i+1, header, got, test.wantTenant)
             }
+        }
+        if got := headers.Get("X-Fusion-Trace"); got != "trace-shell" {
+            t.Errorf("call %d trace = %q, want trace-shell", i+1, got)
         }
     }
 }

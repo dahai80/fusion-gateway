@@ -137,6 +137,113 @@ func requireTenant860(t *testing.T, header http.Header, want string) {
     }
 }
 
+func Test860_InjectFusionHeaders_AuditUsesSanitizedOutboundTraceFallback(t *testing.T) {
+    var logs bytes.Buffer
+    previous := slog.Default()
+    slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+    t.Cleanup(func() { slog.SetDefault(previous) })
+    req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:11432/svc/fusion-office/api/v1/decks", nil)
+    req.Header.Set("X-Fusion-Trace", "trace-outbound")
+    ctx := WithTenant(req.Context(), "tenant-office")
+
+    InjectFusionHeaders(ctx, req)
+
+    output := logs.String()
+    if !strings.Contains(output, `"trace_id":"trace-outbound"`) {
+        t.Fatalf("audit log lost sanitized outbound trace: %s", output)
+    }
+}
+
+func Test860_FusionMLXListModels_PropagatesVerifiedTenantAndTrace(t *testing.T) {
+    var captured http.Header
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        captured = r.Header.Clone()
+        _, _ = w.Write([]byte(`{"data":[]}`))
+    }))
+    defer upstream.Close()
+    provider := NewFusionMLXProvider(config.BackendConfig{BaseURL: upstream.URL}, config.RoutingConfig{})
+    inbound := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+    inbound.Header.Set("X-Fusion-Trace", "trace-models")
+    ctx := WithTenant(WithFusionHeaders(inbound.Context(), inbound), "tenant-models")
+
+    if _, err := provider.ListModels(ctx); err != nil {
+        t.Fatal(err)
+    }
+
+    requireTenant860(t, captured, "tenant-models")
+    if got := captured.Get("X-Fusion-Trace"); got != "trace-models" {
+        t.Errorf("trace = %q, want trace-models", got)
+    }
+}
+
+func Test860_FusionMLXListModels_BackgroundDoesNotInventTenant(t *testing.T) {
+    var captured http.Header
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        captured = r.Header.Clone()
+        _, _ = w.Write([]byte(`{"data":[]}`))
+    }))
+    defer upstream.Close()
+    provider := NewFusionMLXProvider(config.BackendConfig{BaseURL: upstream.URL}, config.RoutingConfig{})
+
+    if _, err := provider.ListModels(context.Background()); err != nil {
+        t.Fatal(err)
+    }
+
+    requireTenant860(t, captured, "")
+}
+
+func Test860_FusionMLXHealthDetail_PropagatesVerifiedTenant(t *testing.T) {
+    var captured http.Header
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        captured = r.Header.Clone()
+        _, _ = w.Write([]byte(`{"status":"ok","ready":true,"model_loaded":true,"loaded_models":[]}`))
+    }))
+    defer upstream.Close()
+    provider := NewFusionMLXProvider(config.BackendConfig{BaseURL: upstream.URL}, config.RoutingConfig{})
+    ctx := WithTenant(context.Background(), "tenant-health")
+
+    detail := provider.HealthDetail(ctx)
+
+    if detail.FetchError != nil {
+        t.Fatal(detail.FetchError)
+    }
+    requireTenant860(t, captured, "tenant-health")
+}
+
+func Test860_OpenAICompatibleListModels_PropagatesVerifiedTenant(t *testing.T) {
+    var captured http.Header
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        captured = r.Header.Clone()
+        _, _ = w.Write([]byte(`{"data":[]}`))
+    }))
+    defer upstream.Close()
+    provider := NewOpenAICompatibleProvider("openai", config.BackendConfig{BaseURL: upstream.URL})
+    ctx := WithTenant(context.Background(), "tenant-openai-models")
+
+    if _, err := provider.ListModels(ctx); err != nil {
+        t.Fatal(err)
+    }
+
+    requireTenant860(t, captured, "tenant-openai-models")
+}
+
+func Test860_FusionKBListModels_PropagatesVerifiedTenant(t *testing.T) {
+    var captured http.Header
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        captured = r.Header.Clone()
+        _, _ = w.Write([]byte(`{"data":[]}`))
+    }))
+    defer upstream.Close()
+    provider := NewFusionKBProvider("fusion-kb", config.BackendConfig{BaseURL: upstream.URL})
+    ctx := WithTenant(context.Background(), "tenant-kb-models")
+
+    if _, err := provider.ListModels(ctx); err != nil {
+        t.Fatal(err)
+    }
+
+    requireTenant860(t, captured, "tenant-kb-models")
+}
+
 func Test860_OpenAICompatibleProvider_AllInferenceFamilies(t *testing.T) {
     var captured []http.Header
     upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

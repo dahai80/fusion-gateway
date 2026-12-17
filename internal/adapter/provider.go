@@ -112,7 +112,7 @@ func InjectFusionHeaders(ctx context.Context, req *http.Request) {
     }
     slog.Info("authenticated downstream call",
         "tenant_id", tenant,
-        "trace_id", headers["X-Fusion-Trace"],
+        "trace_id", req.Header.Get("X-Fusion-Trace"),
         "target", target,
         "path", path,
         "method", req.Method)

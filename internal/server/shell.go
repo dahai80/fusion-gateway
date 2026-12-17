@@ -674,7 +674,8 @@ func (s *Server) withShellSession(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		adapter.StripTenantHeaders(r.Header)
-		ctx := adapter.WithTenant(withShellClaims(r.Context(), claims), claims.TenantID)
+		ctx := adapter.WithFusionHeaders(r.Context(), r)
+		ctx = adapter.WithTenant(withShellClaims(ctx, claims), claims.TenantID)
 		next(w, r.WithContext(withShellToken(ctx, token)))
 	}
 }

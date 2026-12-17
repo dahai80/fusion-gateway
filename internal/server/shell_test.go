@@ -35,8 +35,8 @@ func newShellTestServer(t *testing.T, withBootstrap bool) *Server {
         }
     } else {
         cfg.Config.Shell.Session.Users = []config.ShellUser{
-            {Username: "admin", Password: "s3cret", Roles: []string{"admin"}},
-            {Username: "alice", Password: "alicepw", Roles: []string{"user"}, Modules: []string{"fusion-mlx"}},
+            {Username: "admin", PasswordBcrypt: "$2a$10$8Lyq17GSvnQWe7UMod5./OhtrbmYLEBXQH/9xF4It7HEBipXH0Qa.", Roles: []string{"admin"}},
+            {Username: "alice", PasswordBcrypt: "$2a$10$jM.cIMBYUTFlTltuk68F..lFV07RLsnA7hpFACThnLoxe4Aa2FbA.", Roles: []string{"user"}, Modules: []string{"fusion-mlx"}},
         }
         s.setupShell()
         if s.shellBootstrap != nil {

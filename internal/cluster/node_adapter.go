@@ -304,6 +304,7 @@ func (p *ClusterNodeProvider) ListModels(ctx context.Context) ([]adapter.ModelIn
     if p.apiKey != "" {
         req.Header.Set("Authorization", "Bearer "+p.apiKey)
     }
+    adapter.InjectFusionHeaders(ctx, req)
 
     resp, err := p.httpClient.Do(req)
     if err != nil {

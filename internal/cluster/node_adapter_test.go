@@ -110,6 +110,25 @@ func TestClusterNodeProvider_HealthCheck_BadURL(t *testing.T) {
     }
 }
 
+func Test860_ClusterNodeProvider_ListModelsPropagatesVerifiedTenant(t *testing.T) {
+    var captured http.Header
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        captured = r.Header.Clone()
+        _, _ = w.Write([]byte(`{"data":[]}`))
+    }))
+    defer srv.Close()
+    provider := NewClusterNodeProvider(makeTestNode("n1", srv.URL), defaultRoutingCfg(), "test-api-key")
+    ctx := adapter.WithTenant(context.Background(), "tenant-cluster-models")
+
+    if _, err := provider.ListModels(ctx); err != nil {
+        t.Fatal(err)
+    }
+
+    if got := captured.Get("X-Tenant-Id"); got != "tenant-cluster-models" {
+        t.Errorf("X-Tenant-Id = %q, want tenant-cluster-models", got)
+    }
+}
+
 func Test860_ClusterNodeProvider_PropagatesTenantAcrossInferenceFamilies(t *testing.T) {
     headersSeen := make(chan http.Header, 4)
     srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

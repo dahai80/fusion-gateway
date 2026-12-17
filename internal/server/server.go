@@ -1897,6 +1897,7 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		slot := s.activeReqs.Begin(r.Method, r.URL.Path, entry.TraceID)
 		defer s.activeReqs.End(slot)
 		r = middleware.WithRequestLogContext(r, entry)
+		r = r.WithContext(adapter.WithFusionHeaders(r.Context(), r))
 		// #790: parse the task-context headers once (trust is decided later,
 		// at each sink, from the authenticated principal).
 		r = withTaskContext(r, parseTaskContext(r))

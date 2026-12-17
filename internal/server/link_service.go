@@ -248,7 +248,8 @@ func (s *Server) tryLinkTicket(w http.ResponseWriter, r *http.Request, token str
             r.Method, r.URL.Path, shell.AuditOutcomeOk, 0)
     }
     adapter.StripTenantHeaders(r.Header)
-    ctx := adapter.WithTenant(withShellClaims(r.Context(), session), session.TenantID)
+    ctx := adapter.WithFusionHeaders(r.Context(), r)
+    ctx = adapter.WithTenant(withShellClaims(ctx, session), session.TenantID)
     next(w, r.WithContext(withShellToken(ctx, token)))
     return true
 }

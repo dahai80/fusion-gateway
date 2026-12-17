@@ -292,6 +292,34 @@ func TestSanitizeNodeID(t *testing.T) {
 	}
 }
 
+func Test860_MCPHandlerPropagatesInboundTrace(t *testing.T) {
+	var captured http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured = r.Header.Clone()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	parsed, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := NewMCPClusterGateway(GatewayConfig{LocalPort: port})
+	gw.RegisterTool(&MCPTool{Name: "trace-check", Parameters: map[string]interface{}{}})
+	h := NewHandler(gw)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/v1/call", strings.NewReader(`{"tool_name":"trace-check"}`))
+	req.Header.Set("X-Fusion-Trace", "trace-mcp-entry")
+
+	h.handleToolCall(httptest.NewRecorder(), req)
+
+	if got := captured.Get("X-Fusion-Trace"); got != "trace-mcp-entry" {
+		t.Errorf("trace = %q, want trace-mcp-entry", got)
+	}
+}
+
 func Test860_MCPForwardToNode_PropagatesVerifiedTenant(t *testing.T) {
 	var captured http.Header
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
