@@ -119,7 +119,8 @@ func RBACAuth(cfg *config.RBACConfig, teamCfg *config.TeamConfig) func(http.Hand
 
             p.Role = role
 
-            if teamCfg != nil && teamCfg.Enabled {
+            credentialBoundTeam := p.Team != nil && adapter.TenantFromContext(ctx) == p.Team.ID
+            if teamCfg != nil && teamCfg.Enabled && !credentialBoundTeam && (claims != nil || p.KeyConfig != nil) && !p.IsMaster {
                 teamID := teamCfg.DefaultTeam
                 if claims != nil {
                     if tid, ok := claims["team"].(string); ok && tid != "" {

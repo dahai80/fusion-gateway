@@ -5,9 +5,17 @@ import (
     "fmt"
     "net/http"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/google/uuid"
 )
+
+func StripUntrustedTenantHeaders(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        adapter.StripTenantHeaders(r.Header)
+        next.ServeHTTP(w, r)
+    })
+}
 
 func RequestID(next http.Handler) http.Handler {
     return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

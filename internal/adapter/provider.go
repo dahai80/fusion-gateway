@@ -84,24 +84,43 @@ func WithFusionHeaders(ctx context.Context, r *http.Request) context.Context {
     return context.WithValue(ctx, fusionHeadersKey{}, headers)
 }
 
+func StripTenantHeaders(header http.Header) {
+    for _, name := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+        header.Del(name)
+    }
+}
+
 func InjectFusionHeaders(ctx context.Context, req *http.Request) {
+    StripTenantHeaders(req.Header)
     headers, _ := ctx.Value(fusionHeadersKey{}).(map[string]string)
     for k, v := range headers {
         req.Header.Set(k, v)
     }
-    // #150 Gap1: stamp the gateway-authoritative tenant onto every outbound
-    // upstream request. Derived from the api_key's key->team binding at auth
-    // time (middleware/auth.go -> adapter.WithTenant), NOT from any client-
-    // supplied header, so a tenant-A key cannot reach tenant-B's backend data
-    // by spoofing X-Space-Id. X-Fusion-Tenant is intentionally NOT in
-    // fusionPassthroughHeaders (no client passthrough) — this is the only
-    // place it is set. Empty tenant (master key, legacy keys) omits the
-    // header, preserving the single-tenant default.
-    if tenant, _ := ctx.Value(tenantCtxKey{}).(string); tenant != "" {
+    // #150 Gap1/#860: tenant identity comes only from authenticated request
+    // context. Client-supplied tenant headers were removed above; all three
+    // spellings carry the same verified value for downstream compatibility.
+    // Unknown identity (anonymous, master, or legacy key) leaves them absent.
+    tenant := TenantFromContext(ctx)
+    if tenant != "" {
+        req.Header.Set("X-Tenant-Id", tenant)
+        req.Header.Set("X-Fusion-Tenant-ID", tenant)
         req.Header.Set("X-Fusion-Tenant", tenant)
-        slog.Debug("injected gateway-authoritative tenant onto upstream",
-            "tenant", tenant, "path", req.URL.Path)
     }
+    target := ""
+    path := ""
+    if req.URL != nil {
+        target = req.URL.Host
+        path = req.URL.Path
+        if target == "" {
+            target = req.URL.Opaque
+        }
+    }
+    slog.Info("authenticated downstream call",
+        "tenant_id", tenant,
+        "trace_id", req.Header.Get("X-Fusion-Trace"),
+        "target", target,
+        "path", path,
+        "method", req.Method)
     // #262 K2: propagate the gateway-authenticated caller identity downstream
     // as X-Fusion-Principal (the resolved API-key name) so upstream modules
     // can attribute requests without re-authenticating them. Gateway-set

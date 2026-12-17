@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 )
 
 func TestNewMCPClusterGateway(t *testing.T) {
@@ -285,6 +289,70 @@ func TestSanitizeNodeID(t *testing.T) {
 		if result != tt.expected {
 			t.Errorf("sanitizeNodeID(%q) = %q, want %q", tt.input, result, tt.expected)
 		}
+	}
+}
+
+func Test860_MCPHandlerPropagatesInboundTrace(t *testing.T) {
+	var captured http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured = r.Header.Clone()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	parsed, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := NewMCPClusterGateway(GatewayConfig{LocalPort: port})
+	gw.RegisterTool(&MCPTool{Name: "trace-check", Parameters: map[string]interface{}{}})
+	h := NewHandler(gw)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/v1/call", strings.NewReader(`{"tool_name":"trace-check"}`))
+	req.Header.Set("X-Fusion-Trace", "trace-mcp-entry")
+
+	h.handleToolCall(httptest.NewRecorder(), req)
+
+	if got := captured.Get("X-Fusion-Trace"); got != "trace-mcp-entry" {
+		t.Errorf("trace = %q, want trace-mcp-entry", got)
+	}
+}
+
+func Test860_MCPForwardToNode_PropagatesVerifiedTenant(t *testing.T) {
+	var captured http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	parsed, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := NewMCPClusterGateway(GatewayConfig{LocalPort: port})
+	inbound := httptest.NewRequest(http.MethodPost, "/mcp/v1/call", nil)
+	inbound.Header.Set("X-Fusion-Trace", "trace-mcp")
+	ctx := adapter.WithTenant(adapter.WithFusionHeaders(inbound.Context(), inbound), "tenant-mcp")
+	req := &MCPRequest{RequestID: "mcp-860", AssignedNode: "localhost"}
+
+	if _, err := gw.forwardToNode(ctx, req, &MCPTool{Name: "tenant-check"}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"X-Tenant-Id", "X-Fusion-Tenant-ID", "X-Fusion-Tenant"} {
+		if got := captured.Get(name); got != "tenant-mcp" {
+			t.Errorf("%s = %q, want tenant-mcp", name, got)
+		}
+	}
+	if got := captured.Get("X-Fusion-Trace"); got != "trace-mcp" {
+		t.Errorf("trace = %q, want trace-mcp", got)
 	}
 }
 

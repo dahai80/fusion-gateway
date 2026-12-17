@@ -1958,6 +1958,7 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		slot := s.activeReqs.Begin(r.Method, r.URL.Path, entry.TraceID)
 		defer s.activeReqs.End(slot)
 		r = middleware.WithRequestLogContext(r, entry)
+		r = r.WithContext(adapter.WithFusionHeaders(r.Context(), r))
 		// #790: parse the task-context headers once (trust is decided later,
 		// at each sink, from the authenticated principal).
 		r = withTaskContext(r, parseTaskContext(r))
@@ -2239,6 +2240,7 @@ func (s *Server) releaseIdentityLease(ctx context.Context, entry *store.RequestL
 // buildMiddlewareChain constructs the static middleware chain (everything except ConfigSnapshot)
 func (s *Server) buildMiddlewareChain() {
 	chain := []func(http.Handler) http.Handler{
+		middleware.StripUntrustedTenantHeaders,
 		middleware.RequestID,
 		observability.HTTPMiddleware,
 		middleware.CORS(&s.cfg.Config.CORS),

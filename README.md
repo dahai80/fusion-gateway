@@ -209,7 +209,7 @@ See `config.example.yaml` for full reference. Key settings:
 | `rbac.default_role` | viewer | Default role when no OIDC claims: admin, editor, viewer |
 | `rbac.trust_oidc_claims` | false | Opt-in: map OIDC role/groups claims onto the RBAC role. Off by default so claim pollution cannot grant admin |
 | `team.enabled` | false | Enable team/org management |
-| `team.default_team` | default | Default team for unassigned keys |
+| `team.default_team` | default | Default team for verified API-key or OIDC identities without a credential-bound team; anonymous, master-key, legacy-key, and service-key-only identities remain tenantless |
 | `semantic_cache.enabled` | false | Enable semantic cache (similarity-based hit) |
 | `semantic_cache.similarity_threshold` | 0.92 | Cosine similarity threshold for cache hit |
 | `semantic_cache.max_entries` | 5000 | Max entries in semantic cache |
@@ -1949,11 +1949,13 @@ The gateway is the **authoritative source of tenant identity** for every proxied
 
 ### Gateway → backend contract
 
-On **every** outbound upstream request the gateway injects two headers:
+On every **authenticated** outbound upstream request the gateway derives tenant identity from the authenticated request context, strips all client-supplied tenant headers, and injects these headers. Request-scoped model discovery follows the same contract. Background health and discovery work without an authenticated context remains tenantless; the gateway never invents tenant identity for it.
 
 | Header | Value | Meaning |
 |--------|-------|---------|
-| `X-Fusion-Tenant` | `<team_id>` | **Authoritative tenant** for this request, derived solely from the credential. NOT in the client passthrough set — a client cannot set or override it. Omitted only for master/legacy keys with no team binding (single-tenant default). |
+| `X-Tenant-Id` | `<team_id>` | Canonical tenant header for downstream services. Omitted for anonymous callers and master/legacy keys with no verified team binding. |
+| `X-Fusion-Tenant-ID` | `<team_id>` | Fusion canonical alias carrying the same verified tenant value. |
+| `X-Fusion-Tenant` | `<team_id>` | Legacy compatibility alias carrying the same verified tenant value; downstream services should migrate to `X-Tenant-Id`. |
 | `X-Fusion-Route` | `gateway-decision` | **Origin signal** — the request passed through the gateway's auth + tenant derivation. A request reaching a backend without this header did NOT originate from the gateway. |
 
 Backends (fusion-mlx, fusion-memory, fusion-model-hub, ...) consume these as follows:
@@ -1966,6 +1968,8 @@ Backends (fusion-mlx, fusion-memory, fusion-model-hub, ...) consume these as fol
 The CLI and local clients can reach backend services on their **direct local ports** (fusion-mlx :11434, fusion-memory :11435, ...) without going through the gateway. The gateway cannot close this on its own — each backend must enforce the origin gate. This is tracked as upstream issues:
 
 - fusion-mlx#756 — direct-port rejection + `X-Fusion-Tenant` scoping
+- fusion-mlx#2000 — tenant-namespaced KV cache and fail-closed tenant validation
+- fusion-office#143 — `DeckRecord` tenant/owner binding and per-call ownership verification
 - fusion-memory#16 — direct-port rejection + tenant-scoped memory/KG stores
 - fusion-model-hub#53 — **implemented** (gateway-origin + `X-Fusion-Tenant` enforcement shipped)
 - fusion-rag#61 — **implemented** (fusion-kb renamed fusion-rag; gateway-origin + tenant scoping shipped)

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 )
 
 type Handler struct {
@@ -211,7 +213,8 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result := h.gateway.HandleToolCall(r.Context(), req.ToolName, req.Arguments, req.Source)
+	ctx := adapter.WithFusionHeaders(r.Context(), r)
+	result := h.gateway.HandleToolCall(ctx, req.ToolName, req.Arguments, req.Source)
 
 	// check if result contains error
 	if errVal, ok := result["error"]; ok {

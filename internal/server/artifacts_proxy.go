@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/shell"
 )
 
@@ -165,6 +166,7 @@ func (s *Server) forwardArtifactsRequest(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	upstream.Header.Set("Content-Type", "application/json")
+	adapter.InjectFusionHeaders(ctx, upstream)
 	if apiKey != "" {
 		upstream.Header.Set("X-API-Key", apiKey)
 	}
