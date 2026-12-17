@@ -25,6 +25,35 @@ on tag push; this file is the maintained, human-curated counterpart.
 
 ## [0.9.251] - 2026-12-17
 
+## [0.9.252] - 2026-12-18
+
+### Added
+
+- **Master chat delegation (`#868`)**: with `cluster.mode=master` (now the
+  default when `cluster.enabled` is set without an explicit mode) and
+  `ignore_strategy=false`, chat generation is delegated to the cluster
+  Master's `/v1/chat/completions` proxy. The Master owns model-aware node
+  selection (fusion-multi-nodes#179) and per-tenant quota identity
+  (fusion-multi-nodes#180); the gateway no longer pre-selects a node (no
+  double scheduling) and performs exactly one generation attempt (no
+  `RetryChat` replay, no Master-pool failover). Cluster Master DTOs
+  (`/api/nodes`, `/api/routing/summary`) now decode the real producer
+  shapes; a node is healthy only when `status=online` and not draining.
+  Unsupported top-level OpenAI fields are rejected with
+  `400 unsupported_chat_fields` before dispatch (the Master contract is
+  `extra="forbid"`); `top_p`/`top_k`/`repeat_penalty`/`seed` travel inside
+  `extra`. Standalone cluster mode, `ignore_master_strategy`, embeddings
+  and rerank keep gateway-owned node selection.
+
+### Fixed
+
+- **Client-cancel stream evidence (`#863` follow-up)**: #863 renamed the
+  default Anthropic stream `endReason` to `ch_closed_no_stop` but left the
+  post-loop client-cancel reclassification matching the old
+  `upstream_error` label, leaving the condition dead. A client-canceled
+  stream could settle canary evidence as a real upstream failure
+  (flaky `Test843_…/stream_client_cancellation`).
+
 ## [Unreleased]
 
 ### Added
