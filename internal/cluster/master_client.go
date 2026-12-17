@@ -66,15 +66,55 @@ func (c *MasterClient) doRequest(ctx context.Context, method, path string) (*htt
     return c.client.Do(req)
 }
 
+// MasterNodeInfo mirrors fusion_multi_node.master.cluster_master.NodeInfo as
+// serialized by master_server._node_to_resp (#868). The prior shape carried
+// gateway-invented fields (address/gpu/memory_gb/memory_used_ratio/
+// queue_depth) that /api/nodes never emits, so every sync silently decoded
+// zero values. Field-for-field producer shape; derived views (node URL,
+// memory-used ratio, queue depth) are computed in discovery.
 type MasterNodeInfo struct {
-    NodeID        string  `json:"node_id"`
-    Address       string  `json:"address"`
-    GPU           string  `json:"gpu"`
-    MemoryGB      int     `json:"memory_gb"`
-    Status        string  `json:"status"`
-    MemoryUsed    float64 `json:"memory_used_ratio"`
-    QueueDepth    int     `json:"queue_depth"`
-    LastHeartbeat float64 `json:"last_heartbeat"`
+    NodeID             string  `json:"node_id"`
+    Hostname           string  `json:"hostname"`
+    IPAddress          string  `json:"ip_address"`
+    Port               int     `json:"port"`
+    Status             string  `json:"status"`
+    Role               string  `json:"role"`
+    TotalMemoryGB      float64 `json:"total_memory_gb"`
+    AvailableMemoryGB  float64 `json:"available_memory_gb"`
+    CPUCores           int     `json:"cpu_cores"`
+    GPUCores           int     `json:"gpu_cores"`
+    DeviceModel        string  `json:"device_model"`
+    ActiveTasks        int     `json:"active_tasks"`
+    MaxTasks           int     `json:"max_tasks"`
+    Score              float64 `json:"score"`
+    LastHeartbeat      float64 `json:"last_heartbeat"`
+    Draining           bool    `json:"draining"`
+    SupervisorAvailable bool   `json:"supervisor_available"`
+    Resident           bool    `json:"resident"`
+}
+
+// URL builds the node's inference base URL from the producer fields. The
+// cluster node agent serves plain HTTP on its reported ip_address:port.
+func (n *MasterNodeInfo) URL() string {
+    host := n.IPAddress
+    if host == "" {
+        host = n.Hostname
+    }
+    return fmt.Sprintf("http://%s:%d", host, n.Port)
+}
+
+// MemoryUsedRatio derives the unified-memory pressure signal the gateway's
+// hardware-aware selection consumes, from the available/total pair the master
+// actually reports (0 when total is unknown).
+func (n *MasterNodeInfo) MemoryUsedRatio() float64 {
+    if n.TotalMemoryGB <= 0 {
+        return 0
+    }
+    ratio := 1 - n.AvailableMemoryGB/n.TotalMemoryGB
+    if ratio < 0 {
+        return 0
+    }
+    return ratio
 }
 
 type MasterNodesResponse struct {
@@ -190,11 +230,19 @@ func (c *MasterClient) SubmitTask(ctx context.Context, req *TaskSubmitRequest) (
     return &result, nil
 }
 
+// MasterRoutingSummary mirrors load_metrics.get_cluster_load_summary (#868).
+// The prior shape expected total_nodes/avg_load/total_tasks — fields the
+// master never emits — so logs always showed zeros next to real traffic.
 type MasterRoutingSummary struct {
     Strategy   string  `json:"strategy"`
-    TotalNodes int     `json:"total_nodes"`
-    AvgLoad    float64 `json:"avg_load"`
-    TotalTasks int     `json:"total_tasks"`
+    NodeCount  int     `json:"node_count"`
+    AvgScore   float64 `json:"avg_score"`
+    MinScore   float64 `json:"min_score"`
+    MaxScore   float64 `json:"max_score"`
+    AvgUMAUsed float64 `json:"avg_uma_used"`
+    AvgCPU     float64 `json:"avg_cpu_percent"`
+    AvgQueue   float64 `json:"avg_queue_len"`
+    AvgRTTMs   float64 `json:"avg_net_rtt_ms"`
 }
 
 func (c *MasterClient) RoutingSummary(ctx context.Context) (*MasterRoutingSummary, error) {

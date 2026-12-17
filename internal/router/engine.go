@@ -32,6 +32,13 @@ const (
     RequestTypeRerank    RequestType = "rerank"
 )
 
+// reqIsChat (#868): the server layer leaves RouteRequest.Type empty for chat
+// traffic (zero value); only embeddings/rerank set an explicit type. Treat
+// both "" and "chat" as chat for master chat delegation.
+func reqIsChat(req *RouteRequest) bool {
+    return req.Type == "" || req.Type == RequestTypeChat
+}
+
 // defaultRatioMinInputTokens is the floor below which the output/input ratio
 // check is skipped when config does not set output_input_ratio_min_input_tokens.
 // Tiny prompts produce statistically meaningless ratios (issue #48).
@@ -1276,7 +1283,7 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
                     RejectRetryAfter: e.breakers["local"].RetryAfterSeconds(),
                 }
             }
-            if d := e.tryClusterLocked(cfg, req.Model, snap); d != nil {
+            if d := e.tryClusterLocked(cfg, req.Model, snap, reqIsChat(req)); d != nil {
                 return d
             }
             // #750: cloud cannot rescue an embedding/rerank request when no
@@ -1530,7 +1537,7 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
         slog.Info("routing mode: local, forcing all requests to local backend")
         return &RouteDecision{Backend: LocalBackend, Reason: "mode_local"}
     case "cloud":
-        if decision := e.tryClusterLocked(cfg, req.Model, snap); decision != nil {
+        if decision := e.tryClusterLocked(cfg, req.Model, snap, reqIsChat(req)); decision != nil {
             return decision
         }
         slog.Info("routing mode: cloud, forcing all requests to cloud backend")
@@ -1588,7 +1595,7 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
                 RejectRetryAfter: e.breakers["local"].RetryAfterSeconds(),
             }
         }
-        if decision := e.tryClusterLocked(cfg, req.Model, snap); decision != nil {
+        if decision := e.tryClusterLocked(cfg, req.Model, snap, reqIsChat(req)); decision != nil {
             return decision
         }
         return &RouteDecision{Backend: CloudBackend, Reason: "circuit_breaker_open"}
@@ -1616,7 +1623,7 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
         // start / refresh failure must not 404 every allowlist-miss call).
         if req.Model != "" {
             if localModels := snap.localModels(); len(localModels) > 0 && !localModels[req.Model] {
-                if decision := e.tryClusterLocked(cfg, req.Model, snap); decision != nil {
+                if decision := e.tryClusterLocked(cfg, req.Model, snap, reqIsChat(req)); decision != nil {
                     slog.Info("cloud_models allowlist miss, model unloaded locally, diverting to cluster peer",
                         "model", req.Model,
                         "config_version", cfg.Version,
@@ -1881,7 +1888,7 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
     if maxConcurrent > 0 && inFlightNow >= int64(maxConcurrent) {
         slog.Debug("advisory concurrent limit reached, diverting from local",
             "in_flight", inFlightNow, "max_concurrent", maxConcurrent, "model", req.Model)
-        if decision := e.tryClusterLocked(cfg, req.Model, snap); decision != nil {
+        if decision := e.tryClusterLocked(cfg, req.Model, snap, reqIsChat(req)); decision != nil {
             return decision
         }
         return &RouteDecision{Backend: CloudBackend, Reason: "concurrent_limit"}
@@ -1900,7 +1907,7 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
                     return &RouteDecision{Backend: LocalBackend, Reason: "context_window_fallback:" + fallback}
                 }
             }
-            if decision := e.tryClusterLocked(cfg, req.Model, snap); decision != nil {
+            if decision := e.tryClusterLocked(cfg, req.Model, snap, reqIsChat(req)); decision != nil {
                 return decision
             }
             // #343: the misroute "model loaded locally but request went to
@@ -1927,7 +1934,7 @@ func (e *Engine) decideEmbeddingLocked(ctx context.Context, cfg *config.ConfigSn
         slog.Info("routing mode: local, forcing embedding to local backend")
         return &RouteDecision{Backend: LocalBackend, Reason: "mode_local:embedding"}
     case "cloud":
-        if decision := e.tryClusterLocked(cfg, model, snap); decision != nil {
+        if decision := e.tryClusterLocked(cfg, model, snap, false); decision != nil {
             return decision
         }
         slog.Info("routing mode: cloud, forcing embedding to cloud backend")
@@ -1938,7 +1945,7 @@ func (e *Engine) decideEmbeddingLocked(ctx context.Context, cfg *config.ConfigSn
 
     // Embedding: local-first if breaker closed + local ready
     if e.breakers["local"].State() == StateOpen || !snap.localReady {
-        if decision := e.tryClusterLocked(cfg, model, snap); decision != nil {
+        if decision := e.tryClusterLocked(cfg, model, snap, false); decision != nil {
             return decision
         }
         // #750: no cluster peer and the local plane is down. When no cloud
@@ -1973,7 +1980,7 @@ func (e *Engine) decideRerankLocked(ctx context.Context, cfg *config.ConfigSnaps
         slog.Info("routing mode: local, forcing rerank to local backend")
         return &RouteDecision{Backend: LocalBackend, Reason: "mode_local:rerank"}
     case "cloud":
-        if decision := e.tryClusterLocked(cfg, model, snap); decision != nil {
+        if decision := e.tryClusterLocked(cfg, model, snap, false); decision != nil {
             return decision
         }
         slog.Info("routing mode: cloud, forcing rerank to cloud backend")
@@ -2008,7 +2015,7 @@ func (e *Engine) decideRerankLocked(ctx context.Context, cfg *config.ConfigSnaps
         return &RouteDecision{Backend: LocalBackend, Reason: "cloud_models_allowlist_miss:rerank"}
     }
 
-    if decision := e.tryClusterLocked(cfg, model, snap); decision != nil {
+    if decision := e.tryClusterLocked(cfg, model, snap, false); decision != nil {
         return decision
     }
     return &RouteDecision{Backend: CloudBackend, Reason: "rerank_cloud_default"}
@@ -2023,14 +2030,31 @@ func isRerankModel(model string) bool {
     return false
 }
 
-func (e *Engine) tryClusterLocked(cfg *config.ConfigSnapshot, model string, snap routeSnapshot) *RouteDecision {
-    if snap.cluster == nil || !cfg.Config.Cluster.Enabled {
+// tryClusterLocked builds a cluster decision. delegateChat (#868) marks the
+// chat surface: under cluster master delegation (mode=master,
+// ignore_strategy=false) the master owns node selection, so the engine
+// returns a node-less cluster decision and the server forwards chat to the
+// master's /v1/chat/completions. Pre-selecting a concrete node here would
+// double-schedule and could divert to cloud on a stale gateway-side model
+// registry even when the master holds a healthy node. Non-chat surfaces
+// (embeddings, rerank) and standalone mode keep gateway-owned selection.
+func (e *Engine) tryClusterLocked(cfg *config.ConfigSnapshot, model string, snap routeSnapshot, delegateChat bool) *RouteDecision {    if snap.cluster == nil || !cfg.Config.Cluster.Enabled {
         return nil
     }
 
     if !e.breakers["cluster"].Admit() {
         slog.Debug("cluster breaker open or half-open probe busy, skipping cluster fallback")
         return nil
+    }
+
+    if cfg.Config.Cluster.MasterChatDelegation() && delegateChat {
+        if snap.cluster.HealthyNodes() == 0 {
+            slog.Debug("master delegation: no healthy cluster nodes reported")
+            return nil
+        }
+        slog.Info("routing chat via master delegation (master owns node selection)",
+            "model", model)
+        return &RouteDecision{Backend: ClusterBackend, Reason: "cluster_master_delegate"}
     }
 
     if snap.cluster.HealthyNodes() == 0 {
@@ -2106,7 +2130,7 @@ func (e *Engine) cloudOrLocalLocked(req *RouteRequest, snap routeSnapshot, cloud
 // the cloud-vs-local decision. Local-health rules degrade local specifically, so a
 // peer cluster node is a valid intermediate escape — unlike request-size rules.
 func (e *Engine) cloudOrFallbackLocked(cfg *config.ConfigSnapshot, req *RouteRequest, snap routeSnapshot, cloudDecision *RouteDecision) *RouteDecision {
-    if decision := e.tryClusterLocked(cfg, req.Model, snap); decision != nil {
+    if decision := e.tryClusterLocked(cfg, req.Model, snap, reqIsChat(req)); decision != nil {
         return decision
     }
     return e.cloudOrLocalLocked(req, snap, cloudDecision)

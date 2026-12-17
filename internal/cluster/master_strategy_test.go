@@ -15,8 +15,11 @@ package cluster
 import (
     "context"
     "encoding/json"
+    "net"
     "net/http"
     "net/http/httptest"
+    "net/url"
+    "strconv"
     "testing"
     "time"
 
@@ -32,22 +35,27 @@ func masterStrategyServer(t *testing.T, strategy string) *httptest.Server {
     t.Helper()
     var srv *httptest.Server
     srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        // #868: /api/nodes carries ip_address:port (producer shape); the
+        // node probes below hit this same server, so derive its coordinates.
+        u, _ := url.Parse(srv.URL)
+        nodeHost, nodePortStr, _ := net.SplitHostPort(u.Host)
+        nodePort, _ := strconv.Atoi(nodePortStr)
         switch r.URL.Path {
         case "/api/nodes":
             resp := MasterNodesResponse{
                 Total:  2,
                 Online: 2,
                 Nodes: []MasterNodeInfo{
-                    {NodeID: "hw-node", Address: srv.URL, GPU: "M2Ultra", MemoryGB: 64, Status: "online"},
-                    {NodeID: "lc-node", Address: srv.URL, GPU: "M2", MemoryGB: 8, Status: "online"},
+                    {NodeID: "hw-node", IPAddress: nodeHost, Port: nodePort, DeviceModel: "M2Ultra", TotalMemoryGB: 64, Status: "online"},
+                    {NodeID: "lc-node", IPAddress: nodeHost, Port: nodePort, DeviceModel: "M2", TotalMemoryGB: 8, Status: "online"},
                 },
             }
             _ = json.NewEncoder(w).Encode(resp)
         case "/api/routing/summary":
             _ = json.NewEncoder(w).Encode(MasterRoutingSummary{
-                Strategy:   strategy,
-                TotalNodes: 2,
-                AvgLoad:    0.1,
+                Strategy:  strategy,
+                NodeCount: 2,
+                AvgScore:  0.1,
             })
         case "/v1/models":
             _ = json.NewEncoder(w).Encode([]map[string]string{{"id": "served-model"}})
@@ -126,13 +134,18 @@ func TestMasterStrategy_HonoredOverLocal(t *testing.T) {
 func TestMasterStrategy_FetchFail_FallsBackToLocal(t *testing.T) {
     var srv *httptest.Server
     srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        // #868: producer shape — the node probes must land on this server,
+        // so derive ip:port from the live listener inside the handler.
+        u, _ := url.Parse(srv.URL)
+        nodeHost, nodePortStr, _ := net.SplitHostPort(u.Host)
+        nodePort, _ := strconv.Atoi(nodePortStr)
         switch r.URL.Path {
         case "/api/nodes":
             resp := MasterNodesResponse{
                 Total: 2, Online: 2,
                 Nodes: []MasterNodeInfo{
-                    {NodeID: "hw-node", Address: srv.URL, MemoryGB: 64, Status: "online"},
-                    {NodeID: "lc-node", Address: srv.URL, MemoryGB: 8, Status: "online"},
+                    {NodeID: "hw-node", IPAddress: nodeHost, Port: nodePort, TotalMemoryGB: 64, Status: "online"},
+                    {NodeID: "lc-node", IPAddress: nodeHost, Port: nodePort, TotalMemoryGB: 8, Status: "online"},
                 },
             }
             _ = json.NewEncoder(w).Encode(resp)
