@@ -26,7 +26,9 @@ cd "$(dirname "$0")/.."
 # Match a line whose first non-space token is `go` followed by `func(` or a
 # call. Skip test files, the allowlisted files, and lines that are
 # already safego.Go(...) calls (defensive — those are the correct form).
-ALLOW='internal/safego/safego.go|cmd/gateway/main.go|internal/cluster/discovery.go|internal/lifecycle/worker.go'
+# cmd/fair-replay is a standalone measurement CLI (not a gateway worker); its
+# per-request launch goroutines join a WaitGroup and cannot outlive the process.
+ALLOW='internal/safego/safego.go|cmd/gateway/main.go|internal/cluster/discovery.go|internal/lifecycle/worker.go|cmd/fair-replay/main.go'
 
 offenders=$(grep -rEn '^[[:space:]]*go (func\(|[a-zA-Z_])' --include='*.go' internal/ cmd/ \
     | grep -v '_test\.go' \
