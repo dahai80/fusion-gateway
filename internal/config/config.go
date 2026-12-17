@@ -1502,6 +1502,8 @@ type Config struct {
 	// aliases, cross-supply toggle. Optional — zero value keeps the
 	// historical routing chain untouched.
 	Models        ModelsConfig        `mapstructure:"models"`
+	Roles         map[string]RoleConfig `mapstructure:"-"`
+	ModelCapabilities map[string]ModelCapabilityConfig `mapstructure:"-"`
 	Validation    ValidationConfig    `mapstructure:"validation"`
 	Hardware      HardwareConfig      `mapstructure:"hardware"`
 	Tokenizer     TokenizerConfig     `mapstructure:"tokenizer"`
@@ -2719,6 +2721,7 @@ func Load(path string) (*ConfigSnapshot, error) {
 		return nil, fmt.Errorf("read config for models.*: %w", err)
 	}
 	loadModelsNamespace(&cfg, rawCfg)
+	loadRolesNamespace(&cfg, rawCfg)
 
 	// Dotted backend names: viper re-nests them (kimi-k2.7-code → ghost
 	// "kimi-k2"), so re-derive Backends from the raw file bytes.
@@ -2846,6 +2849,7 @@ func Reload(path string) (*ConfigSnapshot, error) {
 		return nil, fmt.Errorf("read config for models.*: %w", err)
 	}
 	loadModelsNamespace(&cfg, rawCfg)
+	loadRolesNamespace(&cfg, rawCfg)
 
 	// Dotted backend names: viper re-nests them (kimi-k2.7-code → ghost
 	// "kimi-k2"), so re-derive Backends from the raw file bytes.
@@ -3213,6 +3217,9 @@ func validate(cfg *Config) error {
 
 	// §13.3 models.* namespace (alias/supply sanity, WARN-first).
 	if err := validateModels(cfg); err != nil {
+		return err
+	}
+	if err := validateRoles(cfg); err != nil {
 		return err
 	}
 

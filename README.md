@@ -585,6 +585,33 @@ Half-open recovery is not starved by long probes (#763): the half-open single-pr
 
 `models.supply`/`models.aliases` are loaded from the raw YAML with a plain yaml parse, not through viper: model-name keys contain dots and viper's flattened settings tree re-nests dotted keys, which broke reload. As a related hardening, every admin config write (PUT handlers, optimization-finding apply) is dry-run validated against the full load pipeline (`config.ProbeValidate`) before it touches `config.yaml` — a mutation that cannot load is rejected with the file left unchanged instead of leaving broken YAML on disk.
 
+### Role aliases and structured output (#858/#859)
+
+`role:*` aliases resolve before normal model routing. `primary` and `fallback` use qualified model IDs; `mlx-community/...` binds to the configured local `fusion-mlx` provider without changing direct-model resolution. Authenticated tenant overrides are selected only from server-side `overrides`; client headers cannot choose them. Provider health, recent route failures, TTFT p99, key allowlists, shell tenant policy, and privacy routing filter candidates. Responses carry `X-Gateway-Model` with the final qualified model, and request logs persist role, primary, final model, fallback use, and latency. Direct model names remain accepted but emit a deprecation warning.
+
+```yaml
+roles:
+    role:editor_json:
+        primary: mlx-community/Qwen3-32B-4bit
+        fallback: dashscope/qwen3-32b-instruct
+        constraints:
+            requires_json_schema: true
+            max_tokens: 4096
+        overrides:
+            tenant-a: dashscope/qwen3-32b-instruct
+model_capabilities:
+    fusion-mlx/mlx-community/Qwen3-32B-4bit:
+        supports_json_schema: true
+        supports_json_object: true
+        supports_grammar: true
+        structured_output_backend: xgrammar
+    dashscope/qwen3-32b-instruct:
+        supports_json_object: true
+        structured_output_backend: prompt_only
+```
+
+`GET /v1/models/{model}/capabilities` is authenticated and read-only. Configure grammar-backed claims only after backend verification; `supports_json_schema: false` downgrades unproven XGrammar/Outlines advertisements to `prompt_only`. JSON Schema requests use Draft 2020-12 validation. Native-capable providers receive the original `response_format`; JSON-object-only providers receive `json_object` plus a schema system prompt; prompt-only providers may configure `repair_model` for one centralized helper repair. Invalid output gets at most two provider attempts in total across retry, repair, and role failover, with retry temperature zero. Final failure is HTTP 422 with `error: schema_validation_failed` and `raw`. Structured streaming is rejected with HTTP 400 before upstream dispatch; invalid streamed JSON is never returned as success. Structured requests bypass response caches and generic cloud fallback.
+
 ### Minimal backend entries
 
 `backends.<name>.api_key_env` names the environment variable holding the key (resolved at load/reload; plaintext `api_key` still works but logs a deprecation WARN). When `base_url`/`timeout` are omitted, a built-in vendor table fills them per `type` (deepseek, dashscope, baichuan, moonshot, minimax, hunyuan, qianfan, glm, anthropic, openai, siliconflow, openrouter, lingyiwanwu, zhipu). Resource-specific providers (bedrock, foundry) still require an explicit `base_url`.
@@ -638,6 +665,8 @@ save), timeout, and optional model list. Keys live in this gateway's
 default model. Changes are written atomically and the live config is reloaded
 immediately. Deleting the last enabled provider is refused so the gateway
 cannot be left with no upstream.
+
+Real structured-output acceptance is available through `go test ./internal/server/ -run TestLiveStructuredOutputGoldenCorpus -v` with `FUSION_GATEWAY_LIVE_BASE_URL`, `FUSION_GATEWAY_LIVE_MODEL`, `FUSION_GATEWAY_LIVE_CORPUS` (a non-empty JSON array of `{prompt,schema}`), and optional `FUSION_GATEWAY_LIVE_API_KEY`/`FUSION_GATEWAY_LIVE_RUNS`. The default is 1000 runs; the test fails when measured acceptance is below 99% or the gateway health endpoint reports no loaded model. It never simulates a loaded model or an acceptance result.
 
 ## API Endpoints
 

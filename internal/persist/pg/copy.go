@@ -215,6 +215,14 @@ ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS prefix_overlap real;
 -- construction; nullable like the other late columns.
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS route_receipt text;
 
+-- #858: role selection and failover audit evidence. Latency remains in the
+-- existing duration_ms and ttft_ms columns; these fields identify the role,
+-- primary attempt, final concrete model, and whether fallback was used.
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS role text;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS role_primary text;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS final_model text;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS fallback_used boolean NOT NULL DEFAULT false;
+
 -- #752 R3: speculative-decode telemetry scraped from the fusion-mlx
 -- /metrics series (dspark_serve_* / inkling2_serve_*). jsonb map of
 -- metric-name -> summed value; NULL when spec decoding is inactive.
@@ -298,6 +306,54 @@ func (g *txGuard) rollback() {
     }
 }
 
+func requestLogCopyColumns() []string {
+    return []string{
+        "id", "ts", "request_id", "api_key_name", "trace_id", "correlation_id",
+        "project_id", "space_id", "chat_id", "scenario",
+        "endpoint", "request_type", "is_stream",
+        "model", "model_mapped", "backend", "backend_type", "route_reason",
+        "status_code", "is_success", "error_message",
+        "input_tokens", "output_tokens", "total_tokens", "cached_tokens",
+        "cost", "cost_usd", "local_savings",
+        "duration_ms", "ttft_ms", "tpot_ms", "tpot_p95_ms",
+        "chunk_count", "tokens_per_sec",
+        "client_ip", "user_agent", "contains_pii",
+        "prompt_sha256", "prompt_len_bucket", "max_tokens",
+        "temperature", "tools_count", "session_id", "prefix_overlap",
+        "route_receipt", "role", "role_primary", "final_model", "fallback_used",
+    }
+}
+
+func requestLogCopyRow(e *persist.Entry, ts time.Time, id uuid.UUID) []any {
+    if ts.IsZero() {
+        ts = time.Now().UTC()
+    }
+    backendType := e.BackendType
+    if backendType == "" {
+        backendType = e.Log.ChannelType
+    }
+    return []any{
+        id, ts, e.Log.RequestID, e.Log.APIKeyName,
+        e.Log.TraceID, e.Log.CorrelationID,
+        e.Log.ProjectID, e.Log.SpaceID, e.Log.ChatID, e.Log.Scenario,
+        e.Endpoint, e.Log.RequestType, e.Log.IsStream,
+        e.Log.Model, e.Log.ModelMapped,
+        e.Log.ChannelName, backendType, e.Log.RouteReason,
+        e.Log.StatusCode, e.Log.IsSuccess, e.Log.ErrorMessage,
+        e.Log.InputTokens, e.Log.OutputTokens, e.Log.TotalTokens,
+        e.Log.CachedTokens,
+        e.Log.Cost, e.Log.CostUSD, e.Log.LocalSavings,
+        e.Log.Latency * 1000, e.Log.TTFT, e.Log.TPotMS, e.Log.TPotP95,
+        e.Log.ChunkCount, e.Log.TokensPerSec,
+        e.ClientIP, e.UserAgent, e.Log.ContainsPII,
+        e.Log.PromptSHA256, e.Log.PromptLenBucket,
+        e.Log.MaxTokens, e.Log.Temperature, e.Log.ToolsCount,
+        e.Log.SessionID, e.Log.PrefixOverlap,
+        e.Log.RouteReceipt,
+        e.Log.Role, e.Log.RolePrimary, e.Log.FinalModel, e.Log.FallbackUsed,
+    }
+}
+
 // WriteBatch COPYs both tables in one transaction: logs rows always, payload
 // rows only when a body was captured. CopyFrom is the plan §4.2 choice —
 // row-by-row INSERT would be ~10× slower at batch scale.
@@ -322,33 +378,7 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
         if ts.IsZero() {
             ts = now
         }
-        backend := e.Log.ChannelName
-        backendType := e.BackendType
-        if backendType == "" {
-            backendType = e.Log.ChannelType
-        }
-        logRows = append(logRows, []any{
-            id, ts, e.Log.RequestID, e.Log.APIKeyName,
-            e.Log.TraceID, e.Log.CorrelationID,
-            e.Log.ProjectID, e.Log.SpaceID, e.Log.ChatID, e.Log.Scenario,
-            e.Endpoint, e.Log.RequestType, e.Log.IsStream,
-            e.Log.Model, e.Log.ModelMapped,
-            backend, backendType, e.Log.RouteReason,
-            e.Log.StatusCode, e.Log.IsSuccess, e.Log.ErrorMessage,
-            e.Log.InputTokens, e.Log.OutputTokens, e.Log.TotalTokens,
-            e.Log.CachedTokens,
-            e.Log.Cost, e.Log.CostUSD, e.Log.LocalSavings,
-            // RequestLog.Latency stores seconds despite its latency_ms JSON
-            // tag — convert at this boundary, the column is duration_ms.
-            e.Log.Latency * 1000, e.Log.TTFT, e.Log.TPotMS, e.Log.TPotP95,
-            e.Log.ChunkCount, e.Log.TokensPerSec,
-            e.ClientIP, e.UserAgent, e.Log.ContainsPII,
-            // #752 traffic-shape features.
-            e.Log.PromptSHA256, e.Log.PromptLenBucket,
-            e.Log.MaxTokens, e.Log.Temperature, e.Log.ToolsCount,
-            e.Log.SessionID, e.Log.PrefixOverlap,
-            e.Log.RouteReceipt,
-        })
+        logRows = append(logRows, requestLogCopyRow(e, ts, id))
         if len(e.ReqBody) > 0 || len(e.RespBody) > 0 {
             reqJSON, reqRaw := splitBody(e.ReqBody)
             respJSON, respRaw := splitBody(e.RespBody)
@@ -414,21 +444,7 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
     }
     if _, err := g.tx.CopyFrom(ctx,
         pgx.Identifier{"fg_request_logs"},
-        []string{
-            "id", "ts", "request_id", "api_key_name", "trace_id", "correlation_id",
-            "project_id", "space_id", "chat_id", "scenario",
-            "endpoint", "request_type", "is_stream",
-            "model", "model_mapped", "backend", "backend_type", "route_reason",
-            "status_code", "is_success", "error_message",
-            "input_tokens", "output_tokens", "total_tokens", "cached_tokens",
-            "cost", "cost_usd", "local_savings",
-            "duration_ms", "ttft_ms", "tpot_ms", "tpot_p95_ms",
-            "chunk_count", "tokens_per_sec",
-            "client_ip", "user_agent", "contains_pii",
-            "prompt_sha256", "prompt_len_bucket", "max_tokens",
-            "temperature", "tools_count", "session_id", "prefix_overlap",
-            "route_receipt",
-        },
+        requestLogCopyColumns(),
         pgx.CopyFromRows(logRows)); err != nil {
         return fmt.Errorf("copy fg_request_logs: %w", err)
     }

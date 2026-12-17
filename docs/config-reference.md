@@ -8,7 +8,7 @@ title: { zh: "fusion-gateway 配置参考", en: "fusion-gateway configuration re
 audience: engineer
 status: draft
 version: 0.9.20
-updated: 2026-11-07
+updated: 2026-12-16
 owner: "@dahai"
 source_of_truth:
   - config.example.yaml
@@ -66,6 +66,15 @@ Bounded, work-conserving **weighted token-fair ordering for admitted local work*
 - **Known limitation**: an active lease whose client process crashes without releasing holds its Redis slot until gateway restart; active-lease heartbeating is deferred.
 
 Surfaces gated: `/v1/chat/completions`, legacy `/v1/completions`, `/v1/messages` (native + bridged). Cloud-fallback output is never charged to the original local lease; cache hits settle with zero output charge.
+
+## Role aliases and model capabilities (#858/#859)
+
+`roles` and `model_capabilities` are raw-YAML namespaces loaded and validated at startup and on hot reload. Role candidates use qualified model IDs; `mlx-community/...` role/helper candidates bind deterministically to the lexicographically first configured `fusion-mlx` backend. `roles.<role>.overrides` is keyed by authenticated tenant ID, never client-supplied identity headers. Constraints include `requires_json_schema`, `supports_image_input`, `max_tokens`, `context_window`, and `web_grounding`.
+
+`model_capabilities` declares per-model `supports_json_schema`, `supports_json_object`, `supports_grammar`, `structured_output_backend` (`openai`, `xgrammar`, `outlines`, `gbnf`, or `prompt_only`), `repair_model`, and role-constraint metadata. Advertise grammar backends only after backend verification. An optional source-model `repair_model` selects the centralized helper used after invalid prompt-only output; it must resolve to another configured model without cycles. Role selection and helper repair preserve API-key allowlists, backend access, shell tenant policy, privacy, PII, and token-budget enforcement. Invalid or unknown roles/backends fail validation visibly.
+
+Structured output uses at most two provider attempts across retry, helper repair, and role failover. Structured streaming is rejected before dispatch. See README “Role aliases and structured output” for example configuration and response contracts.
+>>>>>>> feat/858-859-role-structured
 
 ## 环境变量覆盖
 

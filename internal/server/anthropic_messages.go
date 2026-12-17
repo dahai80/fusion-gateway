@@ -138,8 +138,24 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     // §13.2/§13.4: alias/qualified-id resolution BEFORE the allowlist so
     // the key is authorized on the bare id that will actually run (an
     // alias cannot smuggle a disallowed model past CheckModelAllowlist).
-    modelIdent := s.resolveModelIdentity(antReq.Model)
-    if modelIdent.Bare != antReq.Model {
+    roleAlias := antReq.Model
+    isRole := strings.HasPrefix(roleAlias, "role:")
+    modelIdent, roleErr := s.resolveRole(ctx, antReq.Model)
+    if roleErr != nil {
+        writeRoleResolutionError(w, roleErr)
+        return
+    }
+    if isRole {
+        definition := s.snapshot().Config.Roles[roleAlias]
+        w.Header().Set("X-Gateway-Model", modelIdent.Qualified())
+        if entry := middleware.GetRequestLog(ctx); entry != nil {
+            entry.Role = roleAlias
+            entry.RolePrimary = definition.Primary
+            entry.FinalModel = modelIdent.Qualified()
+            entry.FallbackUsed = modelIdent.Qualified() != definition.Primary
+        }
+    }
+    if modelIdent.Bare != antReq.Model || isRole {
         antReq.Model = modelIdent.Bare
         stampModelIdentity(r, modelIdent)
     }
@@ -215,7 +231,11 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         logEntry.ChannelType = string(decision.Backend)
     }
 
-    if !s.checkBackendAccess(w, r, string(decision.Backend)) {
+    backendForAccess := string(decision.Backend)
+    if isRole {
+        backendForAccess = modelIdent.Backend
+    }
+    if !s.checkBackendAccess(w, r, backendForAccess) {
         return
     }
 
@@ -240,6 +260,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     if provider == nil {
         http.Error(w, `{"error":{"message":"No provider available","type":"server_error"}}`, http.StatusServiceUnavailable)
         return
+    }
+    if isRole {
+        provider = newRoleProvider(s, roleAlias, modelIdent, provider, decision, w)
     }
     // #log-tokens: record the resolved provider so both stream and non-stream
     // exits carry the channel in the request log.
