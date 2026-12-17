@@ -22,8 +22,10 @@ import (
     "sync/atomic"
     "time"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/httpx"
+    "github.com/fusion-gateway/fusion-gateway/internal/safego"
 )
 
 // masterCoolDuration is the base cooldown applied to a master after a failed
@@ -104,6 +106,9 @@ func NewMasterPool(cfg config.ClusterMasterConfig) *masterPool {
 // (fail-open: a cooled master is preferable to no master at all). Caller must
 // call done(e) when the call completes (success or failure).
 func (p *masterPool) pick() *masterEntry {
+    if len(p.entries) == 0 {
+        return nil
+    }
     now := time.Now().UnixNano()
     var best *masterEntry
     var bestInFlight int64 = -1
@@ -202,7 +207,91 @@ func (p *masterPool) inFlightTotal() int64 {
     return sum
 }
 
-// ListNodes routes to the best master with failover.
+func (p *masterPool) ChatProvider() (adapter.Provider, func(), error) {
+    e := p.pick()
+    if e == nil {
+        return nil, nil, errors.New("master pool: no eligible master configured")
+    }
+    e.inFlight.Add(1)
+    provider := &masterLeasedProvider{MasterChatProvider: NewMasterChatProvider("cluster-master-"+e.address, e.address, "", 0), entry: e, pool: p}
+    if client, ok := e.client.(*MasterClient); ok {
+        provider.sharedToken = client.sharedToken
+    }
+    return provider, provider.release, nil
+}
+
+type masterLeasedProvider struct {
+    *MasterChatProvider
+    entry   *masterEntry
+    pool    *masterPool
+    once    sync.Once
+    mu      sync.Mutex
+    cancels map[uint64]context.CancelFunc
+    nextID  uint64
+}
+
+func (p *masterLeasedProvider) release() {
+    p.once.Do(func() {
+        p.mu.Lock()
+        for _, cancel := range p.cancels {
+            cancel()
+        }
+        p.mu.Unlock()
+        p.entry.inFlight.Add(-1)
+    })
+}
+
+func (p *masterLeasedProvider) Chat(ctx context.Context, req *adapter.ChatRequest) (*adapter.ChatResponse, error) {
+    resp, err := p.MasterChatProvider.Chat(ctx, req)
+    p.finish(err)
+    return resp, err
+}
+
+func (p *masterLeasedProvider) StreamChat(ctx context.Context, req *adapter.ChatRequest) (<-chan adapter.StreamChunk, error) {
+    streamCtx, cancel := context.WithCancel(ctx)
+    chunks, err := p.MasterChatProvider.StreamChat(streamCtx, req)
+    if err != nil {
+        cancel()
+        p.finish(err)
+        return nil, err
+    }
+    p.mu.Lock()
+    if p.cancels == nil {
+        p.cancels = make(map[uint64]context.CancelFunc)
+    }
+    p.nextID++
+    id := p.nextID
+    p.cancels[id] = cancel
+    p.mu.Unlock()
+    out := make(chan adapter.StreamChunk, 64)
+    safego.Go("master_chat_lease_forward", func() {
+        defer close(out)
+        defer func() {
+            p.mu.Lock()
+            delete(p.cancels, id)
+            p.mu.Unlock()
+            p.pool.markHealthy(p.entry)
+            p.release()
+        }()
+        for chunk := range chunks {
+            select {
+            case out <- chunk:
+            case <-streamCtx.Done():
+                return
+            }
+        }
+    })
+    return out, nil
+}
+
+func (p *masterLeasedProvider) finish(err error) {
+    if err != nil {
+        p.pool.markFailed(p.entry)
+    } else {
+        p.pool.markHealthy(p.entry)
+    }
+    p.release()
+}
 func (p *masterPool) ListNodes(ctx context.Context) (*MasterNodesResponse, error) {
     var result *MasterNodesResponse
     err := p.run(ctx, func(mc MasterAPI) error {

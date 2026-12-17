@@ -3,11 +3,17 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 )
 
@@ -205,11 +211,253 @@ func TestNewMasterPool_SingleBackwardCompat(t *testing.T) {
 }
 
 // TestNewMasterPool_Multi: Addresses -> multi-entry pool.
-func TestNewMasterPool_Multi(t *testing.T) {
-	p := NewMasterPool(config.ClusterMasterConfig{Addresses: []string{
-		"http://localhost:11452", "http://localhost:11453",
-	}})
-	if p == nil || len(p.entries) != 2 {
-		t.Fatalf("expected 2-entry pool, got %v", p)
+func TestMasterPoolSingleAttemptGenerationErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		stream bool
+		serve  func(http.ResponseWriter, *http.Request)
+	}{
+		{
+			name: "connection",
+			serve: func(w http.ResponseWriter, r *http.Request) {
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer cannot hijack connection")
+					return
+				}
+				conn, _, err := hijacker.Hijack()
+				if err == nil {
+					conn.Close()
+				}
+			},
+		},
+		{name: "http 429", serve: func(w http.ResponseWriter, r *http.Request) { http.Error(w, "busy", http.StatusTooManyRequests) }},
+		{name: "http 502", serve: func(w http.ResponseWriter, r *http.Request) { http.Error(w, "bad node", http.StatusBadGateway) }},
+		{name: "decode", serve: func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{"id":`) }},
+		{
+			name:   "stream establishment",
+			stream: true,
+			serve:  func(w http.ResponseWriter, r *http.Request) { http.Error(w, "busy", http.StatusTooManyRequests) },
+		},
+		{
+			name:   "mid stream",
+			stream: true,
+			serve: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "data: {\"id\":\"partial\",\"choices\":[]}\n\n")
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var selectedCalls atomic.Int64
+			selected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				selectedCalls.Add(1)
+				tt.serve(w, r)
+			}))
+			defer selected.Close()
+			var peerCalls atomic.Int64
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				peerCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"must-not-run","choices":[]}`)
+			}))
+			defer peer.Close()
+			pool := NewMasterPool(config.ClusterMasterConfig{
+				Addresses:   []string{selected.URL, peer.URL},
+				SharedToken: "shared-token",
+			})
+			provider, release, err := pool.ChatProvider()
+			if err != nil {
+				t.Fatalf("ChatProvider failed: %v", err)
+			}
+			defer release()
+			req := &adapter.ChatRequest{Model: "qwen3", Stream: tt.stream}
+			if tt.stream {
+				chunks, err := provider.StreamChat(context.Background(), req)
+				if err == nil {
+					for range chunks {
+					}
+				}
+			} else if _, err := provider.Chat(context.Background(), req); err == nil {
+				t.Fatal("expected generation error")
+			}
+			if got := selectedCalls.Load(); got != 1 {
+				t.Fatalf("selected Master received %d requests, want 1", got)
+			}
+			if got := peerCalls.Load(); got != 0 {
+				t.Fatalf("generation replayed to peer Master %d times", got)
+			}
+		})
+	}
+}
+
+func TestMasterPoolStreamLeaseHeldUntilCompletion(t *testing.T) {
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"first\",\"choices\":[]}\n\n")
+		flusher.Flush()
+		close(started)
+		<-finish
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+	provider, release, err := pool.ChatProvider()
+	if err != nil {
+		t.Fatalf("ChatProvider failed: %v", err)
+	}
+	defer release()
+	chunks, err := provider.StreamChat(context.Background(), &adapter.ChatRequest{Model: "qwen3", Stream: true})
+	if err != nil {
+		t.Fatalf("StreamChat failed: %v", err)
+	}
+	<-started
+	close(finish)
+	for range chunks {
+	}
+	release()
+	release()
+	if got := pool.inFlightTotal(); got != 0 {
+		t.Fatalf("completed stream did not release lease: %d", got)
+	}
+	if got := pool.entries[0].inFlight.Load(); got < 0 {
+		t.Fatalf("double release made in-flight negative: %d", got)
+	}
+}
+
+func TestMasterPoolStreamLeaseReleasedOnCancel(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"first\",\"choices\":[]}\n\n")
+		flusher.Flush()
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+	provider, release, err := pool.ChatProvider()
+	if err != nil {
+		t.Fatalf("ChatProvider failed: %v", err)
+	}
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	chunks, err := provider.StreamChat(ctx, &adapter.ChatRequest{Model: "qwen3", Stream: true})
+	if err != nil {
+		t.Fatalf("StreamChat failed: %v", err)
+	}
+	<-started
+	cancel()
+	drained := make(chan struct{})
+	go func() {
+		for range chunks {
+		}
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled stream did not close consumer channel")
+	}
+	if got := pool.inFlightTotal(); got != 0 {
+		t.Fatalf("canceled stream did not release lease: %d", got)
+	}
+	release()
+	if got := pool.entries[0].inFlight.Load(); got != 0 {
+		t.Fatalf("double release changed in-flight count: %d", got)
+	}
+}
+
+func TestMasterPoolStreamLeaseAbortClosesBody(t *testing.T) {
+	started := make(chan struct{})
+	bodyClosed := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"first\",\"choices\":[]}\n\n")
+		flusher.Flush()
+		close(started)
+		<-r.Context().Done()
+		close(bodyClosed)
+	}))
+	defer srv.Close()
+	pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+	provider, release, err := pool.ChatProvider()
+	if err != nil {
+		t.Fatalf("ChatProvider failed: %v", err)
+	}
+	chunks, err := provider.StreamChat(context.Background(), &adapter.ChatRequest{Model: "qwen3", Stream: true})
+	if err != nil {
+		t.Fatalf("StreamChat failed: %v", err)
+	}
+	<-started
+	release()
+	select {
+	case <-bodyClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("release did not close abandoned stream body")
+	}
+	for range chunks {
+	}
+	release()
+	if got := pool.inFlightTotal(); got != 0 {
+		t.Fatalf("aborted stream lease not released: %d", got)
+	}
+}
+
+func TestMasterPoolChatLeaseReleaseIsIdempotent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"id":"chat","choices":[]}`)
+	}))
+	defer srv.Close()
+	pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+	provider, release, err := pool.ChatProvider()
+	if err != nil {
+		t.Fatalf("ChatProvider failed: %v", err)
+	}
+	if _, err := provider.Chat(context.Background(), &adapter.ChatRequest{Model: "qwen3"}); err != nil {
+		t.Fatalf("Chat failed: %v", err)
+	}
+	release()
+	release()
+	if got := pool.inFlightTotal(); got != 0 {
+		t.Fatalf("double release made lease invalid: %d", got)
+	}
+}
+
+func TestMasterPoolChatProviderNoMaster(t *testing.T) {
+	pool := &masterPool{}
+	if _, _, err := pool.ChatProvider(); err == nil {
+		t.Fatal("expected no-master error")
+	}
+}
+
+func TestMasterPoolSingleAttemptConnectionFailure(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	address := fmt.Sprintf("http://%s", listener.Addr().String())
+	listener.Close()
+	peerCalls := atomic.Int64{}
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerCalls.Add(1)
+		_, _ = io.WriteString(w, `{"id":"must-not-run","choices":[]}`)
+	}))
+	defer peer.Close()
+	pool := NewMasterPool(config.ClusterMasterConfig{Addresses: []string{address, peer.URL}})
+	provider, release, err := pool.ChatProvider()
+	if err != nil {
+		t.Fatalf("ChatProvider failed: %v", err)
+	}
+	defer release()
+	if _, err := provider.Chat(context.Background(), &adapter.ChatRequest{Model: "qwen3"}); err == nil {
+		t.Fatal("expected connection error")
+	}
+	if peerCalls.Load() != 0 {
+		t.Fatal("connection error replayed generation to peer Master")
 	}
 }

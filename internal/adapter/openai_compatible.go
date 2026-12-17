@@ -324,6 +324,10 @@ func (p *OpenAICompatibleProvider) Images(ctx context.Context, req *ImageRequest
     return &imgResp, nil
 }
 
+func ParseSSEStream(ctx context.Context, body io.Reader, ch chan<- StreamChunk) {
+	parseSSEStream(ctx, body, ch)
+}
+
 func parseSSEStream(ctx context.Context, body io.Reader, ch chan<- StreamChunk) {
     // F1 fix: proper SSE line-by-line parsing — json.Decoder.Decode() fails on "data: " prefix
     buf := make([]byte, 4096)
