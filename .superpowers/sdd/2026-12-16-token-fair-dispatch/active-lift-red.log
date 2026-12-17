@@ -1,0 +1,13 @@
+=== RUN   TestFairQueueProductionIdleWorkerLiftsAndExpiresZeroDebt
+2026/12/16 20:12:45 INFO session affinity initialized ttl=30m0s
+2026/12/16 20:12:45 INFO shared fair dispatch ledger constructed key=test:847:worker max_tenants=4096
+2026/12/16 20:12:45 INFO fair dispatch queue constructed mode=enforced max_concurrent=1 max_queue=1024 max_per_tenant=64 queue_timeout=30s
+2026/12/16 20:12:45 INFO lifecycle worker started worker=fair-dispatch-maintenance
+    fair_lifecycle_847_test.go:74: production idle worker left dormant debt = 10, want 0
+2026/12/16 20:12:47 INFO session affinity stopped
+2026/12/16 20:12:47 INFO lifecycle worker stopped worker=fair-dispatch-maintenance
+2026/12/16 20:12:47 INFO router engine shutdown complete
+--- FAIL: TestFairQueueProductionIdleWorkerLiftsAndExpiresZeroDebt (2.03s)
+FAIL
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/router	4.950s
+FAIL

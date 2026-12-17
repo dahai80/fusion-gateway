@@ -1,0 +1,4 @@
+=== RUN   TestFairQueueIsTheOnlyLocalWaitLayerWhenEnabled
+--- PASS: TestFairQueueIsTheOnlyLocalWaitLayerWhenEnabled (0.02s)
+PASS
+ok  	github.com/fusion-gateway/fusion-gateway/internal/server	4.269s

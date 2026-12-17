@@ -305,6 +305,23 @@ routing:
         # per request there). Registry persists to <store.data_dir>/canary.json.
         enabled: false                        # off = registry inert, traffic unchanged
 
+    canary_rollback:
+        # gateway#843: role-scoped automatic fallback for sampled local canaries.
+        # X-Agent-Role must match one allowlisted role. Only completed upstream
+        # requests count; cache hits and client cancellations are not health
+        # evidence. State, sticky decisions, and audited history persist under
+        # <store.data_dir>/canary_rollback.json.
+        enabled: false
+        dry_run: true                         # log would_rollback without changing traffic
+        error_rate_threshold: 0.10            # rollback above 10% settled canary errors
+        timeout_rate_threshold: 0.05          # rollback above 5% settled canary timeouts
+        window_seconds: 60
+        cooldown_seconds: 300
+        warmup_seconds: 30
+        minimum_samples: 20
+        stable_minimum_samples: 20
+        roles: []                             # e.g. ["coder", "reviewer"]
+
     intent_classifier:
         enabled: false                       # D4 semantic intent layer (issue #22)
         type: "router_light"                 # #191: "router_light" (1B LoRA, 30-50ms) or "laya" (sub-15ms via /v1/laya/decide)

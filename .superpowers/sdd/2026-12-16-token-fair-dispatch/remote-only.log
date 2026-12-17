@@ -1,0 +1,15 @@
+=== RUN   TestFairReplicasShareRemoteCandidatesAndCapacity
+2026/12/16 19:19:07 INFO shared fair dispatch ledger constructed key=test:847:remote-candidates max_tenants=16
+2026/12/16 19:19:07 INFO fair dispatch queue constructed mode=enforced max_concurrent=2 max_queue=8 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:19:07 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:19:07 INFO shared fair dispatch ledger constructed key=test:847:remote-candidates max_tenants=16
+2026/12/16 19:19:07 INFO fair dispatch queue constructed mode=enforced max_concurrent=2 max_queue=8 max_per_tenant=64 queue_timeout=5s
+2026/12/16 19:19:07 INFO lifecycle worker started worker=fair-dispatch-maintenance
+2026/12/16 19:19:07 INFO fair dispatch lease settled tenant=tenant:first-occupying prompt_tokens=0 output_tokens=0 usage_complete=false
+    fair_queue_wiring_test.go:227: first shared-capacity dispatch = replica 1 lease &{lease:0x18202a9313e0} err <nil>, want replica 2 tenant:b with lower shared debt
+2026/12/16 19:19:07 INFO fair dispatch lease settled tenant=tenant:second-occupying prompt_tokens=0 output_tokens=0 usage_complete=false
+2026/12/16 19:19:07 ERROR shared fair cancellation failed error="fair queue shared accounting unavailable: redis: client is closed"
+--- FAIL: TestFairReplicasShareRemoteCandidatesAndCapacity (0.04s)
+FAIL
+FAIL	github.com/fusion-gateway/fusion-gateway/internal/router	2.316s
+FAIL

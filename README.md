@@ -468,6 +468,25 @@ fusion-trainer's NightlyFlywheel (fusion-trainer#181) registers each nightly-gat
 
 #834's `/admin/api/routing/{canary,promote}` proposal is superseded by this namespace (noted on that issue).
 
+### Role-scoped automatic canary rollback (gateway#843)
+
+`routing.canary_rollback` adds health-based stable fallback on top of deterministic canary sampling. An allowlisted `X-Agent-Role` is evaluated independently for each `(model, role, adapter revision)`. Settled requests in the sliding window trigger rollback when canary error rate is above `error_rate_threshold` (default `0.10`) or timeout rate is above `timeout_rate_threshold` (default `0.05`), after warmup and both canary and stable-control minimum samples are met. Rollback changes only future dispatches for that role; active streams and other roles are not moved, and no retry or reroute occurs after response bytes.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `routing.canary_rollback.enabled` | `false` | Enable role-scoped outcome evaluation and stable fallback |
+| `routing.canary_rollback.dry_run` | `true` | Record `would_rollback` history without changing dispatch |
+| `routing.canary_rollback.window_seconds` | `60` | Sliding evidence window |
+| `routing.canary_rollback.cooldown_seconds` | `300` | Stable fallback duration before warmup restarts |
+| `routing.canary_rollback.warmup_seconds` | `30` | Initial canary period excluded from settled evidence |
+| `routing.canary_rollback.minimum_samples` | `20` | Minimum settled canary samples |
+| `routing.canary_rollback.stable_minimum_samples` | `20` | Minimum stable-control samples |
+| `routing.canary_rollback.roles` | `[]` | Lowercase role labels accepted from `X-Agent-Role`; required when enabled |
+
+Only actual upstream terminal outcomes count as generation evidence. Exact/semantic cache hits and coalesced waiters record no independent outcome; client cancellation or downstream write failure remains incomplete and forces `HOLD` rather than healthy evidence. A local failure remains a failure even when cloud fallback later succeeds. State, sticky decisions, cooldowns, and history persist at `<store.data_dir>/canary_rollback.json`; corrupt or unwritable state fails closed to stable for controlled roles.
+
+Admin-only endpoints: `GET /admin/api/canary/rollback/state` (role metrics, state, generation, and cooldown), `GET /admin/api/canary/rollback/history` (rollback/dry-run/override audit records), and `POST /admin/api/canary/rollback/override` with `{model, role, reason}`. Override requires a verified admin identity, records the actor and reason, and pins only the selected role/revision to stable. Configuration changes hot-reload without discarding controller state.
+
 ### Shell factory dashboard stream proxy (gateway#837)
 
 The shell factory dashboard (MemoryLeaseMonitor / AdapterEvalCard / QuoteCalibrationCard) opens a shell-session-authenticated SSE at `GET /api/v1/factory/dashboard/stream`; the gateway proxies it to the fusion-supervisor admin face `GET /admin/api/stream/dashboard` (`catalog.supervisor_admin_url`, default `http://127.0.0.1:9100`). Framing and heartbeat comments pass through verbatim (`FlushInterval: -1`); client session credentials (Authorization / Cookie) are stripped before forwarding. Until supervisor implements the stream (supervisor#204) the upstream 404 passes through unchanged — the shell degrades honestly; an unreachable supervisor answers a 502 `supervisor_unreachable` envelope.

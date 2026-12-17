@@ -1,0 +1,47 @@
+ok  	github.com/fusion-gateway/fusion-gateway/cmd/gateway	36.355s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/adapter	13.476s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/admin	282.471s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/admin/ui	7.665s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/billing	12.739s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/browser	9.679s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/cache	108.552s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/catalog	11.715s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/cluster	34.765s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/config	7.858s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/connector	18.203s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/correlation	19.705s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/cost	18.189s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/crypto	8.554s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/exchange	20.542s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/filelog	14.748s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/fusevent	17.099s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/hardware	15.784s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/httpx	15.977s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/identity	17.425s
+?   	github.com/fusion-gateway/fusion-gateway/internal/identity/pb	[no test files]
+ok  	github.com/fusion-gateway/fusion-gateway/internal/insights	17.019s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/jitter	16.018s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/lifecycle	16.265s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/logthrottle	17.468s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/mcp	17.815s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/middleware	25.991s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/modelpolicy	16.448s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/observability	16.774s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/ops	17.731s
+?   	github.com/fusion-gateway/fusion-gateway/internal/persist	[no test files]
+ok  	github.com/fusion-gateway/fusion-gateway/internal/persist/pg	18.341s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/realtime	18.793s
+?   	github.com/fusion-gateway/fusion-gateway/internal/rollout	[no test files]
+ok  	github.com/fusion-gateway/fusion-gateway/internal/router	28.688s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/safego	18.653s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/server	1344.902s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/shell	16.641s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/store	13.969s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/store/memory	18.234s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/store/redis	20.793s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/tokenizer	17.599s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/traffic	17.398s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/trafficx	17.124s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/tryquota	21.346s
+ok  	github.com/fusion-gateway/fusion-gateway/internal/usagealerts	18.806s
+rc=0

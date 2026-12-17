@@ -1467,6 +1467,11 @@ func (s *Server) Start() error {
 		mux.HandleFunc("/admin/api/canary/promote", s.withMiddleware(s.handleCanaryPromote))
 		mux.HandleFunc("/admin/api/canary/", s.withMiddleware(s.handleCanaryDelete))
 		mux.HandleFunc("/admin/api/canary", s.withMiddleware(s.handleCanaryList))
+		// #843: role rollback state/history reads and audited stable overrides
+		// stay on the management plane; inference keys are never admin actors.
+		mux.HandleFunc("/admin/api/canary/rollback/state", s.withAdminOnly(s.handleCanaryRollbackState))
+		mux.HandleFunc("/admin/api/canary/rollback/history", s.withAdminOnly(s.handleCanaryRollbackHistory))
+		mux.HandleFunc("/admin/api/canary/rollback/override", s.withAdminOnly(s.handleCanaryRollbackOverride))
 		mux.Handle("/admin/", http.StripPrefix("/admin/", adminui.Handler()))
 	}
 

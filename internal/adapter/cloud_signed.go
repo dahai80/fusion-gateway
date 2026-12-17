@@ -392,6 +392,7 @@ func AggregateAnthropicStreamEvents(ctx context.Context, evCh <-chan AnthropicSt
 			}
 		case "message_stop":
 			resp.Content = blocks
+			resp.UpstreamMessageStop = true
 			return resp, nil
 		case "error":
 			var errBody struct {
