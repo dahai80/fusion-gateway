@@ -4,6 +4,7 @@ import (
     "context"
     "sync"
     "testing"
+    "time"
 
     "github.com/alicebob/miniredis/v2"
     "github.com/redis/go-redis/v9"
@@ -14,6 +15,125 @@ func newTestFairRedisClient(t *testing.T, server *miniredis.Miniredis) redis.Uni
     client := redis.NewClient(&redis.Options{Addr: server.Addr()})
     t.Cleanup(func() { _ = client.Close() })
     return client
+}
+
+func mustW(t *testing.T, l *fairRedisLedger) int {
+    n, err := l.waiters(context.Background())
+    if err != nil {
+        t.Fatal(err)
+    }
+    return n
+}
+
+func TestFairRedisEnforcedBacklogDoesNotStarveLowWeightTenant(t *testing.T) {
+    server := miniredis.RunT(t)
+    ledger := newFairRedisLedger(redis.NewClient(&redis.Options{Addr: server.Addr()}), "test:864:backlog", 64)
+    ctx := context.Background()
+    const (
+        backlogPerTenant = 24
+        promptTokens     = 200
+        outputTokens     = 400
+        serveTicks       = 10
+        maxConcurrent    = 2
+    )
+    options := fairQueueOptions{QueueTimeout: time.Minute, MaxQueue: 256, MaxPerTenant: 64, MaxConcurrent: maxConcurrent}
+    type flight struct {
+        tenant    string
+        weight    float64
+        remaining int
+    }
+    inFlight := make(map[string]*flight)
+    dispatchCount := map[string]int{"tenant:gold": 0, "tenant:standard": 0}
+    firstDispatchTick := map[string]int{}
+    tick := 0
+    markDispatch := func(tenant, id string, weight float64) {
+        dispatchCount[tenant]++
+        if firstDispatchTick[tenant] == 0 {
+            firstDispatchTick[tenant] = tick
+        }
+        inFlight[id] = &flight{tenant: tenant, weight: weight, remaining: serveTicks}
+    }
+    // Burst arrivals per tenant like the measured #847 replay (gold first);
+    // the first two acquisitions come back active (immediate slot).
+    goldQueue := make([]fairRedisWaiter, 0, backlogPerTenant)
+    stdQueue := make([]fairRedisWaiter, 0, backlogPerTenant)
+    for _, spec := range []struct {
+        name   string
+        weight float64
+        queue  *[]fairRedisWaiter
+    }{{"gold", 3, &goldQueue}, {"standard", 1, &stdQueue}} {
+        for i := 0; i < backlogPerTenant; i++ {
+            waiter, active, err := ledger.acquire(ctx, "tenant:"+spec.name, spec.weight, promptTokens, options)
+            if err != nil {
+                t.Fatalf("acquire %s: %v", spec.name, err)
+            }
+            if active {
+                markDispatch("tenant:"+spec.name, waiter.ID, spec.weight)
+                continue
+            }
+            *spec.queue = append(*spec.queue, waiter)
+        }
+    }
+    absorb := func(dispatched []fairRedisWaiter) {
+        for _, waiter := range dispatched {
+            weight := 1.0
+            if waiter.Tenant == "tenant:gold" {
+                weight = 3
+            }
+            markDispatch(waiter.Tenant, waiter.ID, weight)
+        }
+    }
+    pump := func() {
+        dispatched, err := ledger.release(ctx, "", maxConcurrent)
+        if err != nil {
+            t.Fatalf("promotion pump: %v", err)
+        }
+        absorb(dispatched)
+    }
+    pump()
+    for tick = 1; tick <= 600; tick++ {
+        server.FastForward(time.Second)
+        if err := ledger.expire(ctx, time.Hour); err != nil {
+            t.Fatalf("expire: %v", err)
+        }
+        for id, f := range inFlight {
+            f.remaining--
+            if f.remaining > 0 {
+                // Output tokens charge incrementally while streaming, before release.
+                if err := ledger.chargeFairTokens(ctx, f.tenant, outputTokens/serveTicks, f.weight); err != nil {
+                    t.Fatalf("output charge: %v", err)
+                }
+                continue
+            }
+            if err := ledger.chargeFairTokens(ctx, f.tenant, outputTokens/serveTicks, f.weight); err != nil {
+                t.Fatalf("final output charge: %v", err)
+            }
+            out, err := ledger.release(ctx, id, maxConcurrent)
+            if err != nil {
+                t.Fatalf("release: %v", err)
+            }
+            absorb(out)
+            delete(inFlight, id)
+        }
+        pump()
+        if tick%50 == 0 {
+            t.Logf("tick %d counts=%v debts gold=%d std=%d waiters=%d", tick, dispatchCount, ledger.tokens("gold"), ledger.tokens("standard"), mustW(t, ledger))
+        }
+        if len(goldQueue) == 0 && len(stdQueue) == 0 && len(inFlight) == 0 {
+            break
+        }
+    }
+    if firstDispatchTick["tenant:standard"] == 0 {
+        t.Fatalf("standard tenant never dispatched; counts=%v firstTick=%v", dispatchCount, firstDispatchTick)
+    }
+    if firstDispatchTick["tenant:standard"] > 30 {
+        t.Fatalf("standard tenant first dispatch at tick %d, want <= 30; counts=%v", firstDispatchTick["tenant:standard"], dispatchCount)
+    }
+    goldTotal := dispatchCount["tenant:gold"]
+    stdTotal := dispatchCount["tenant:standard"]
+    if stdTotal*6 < goldTotal {
+        t.Fatalf("starvation: gold dispatched %d vs standard %d, ratio beyond 6:1", goldTotal, stdTotal)
+    }
 }
 
 func TestFairRedisLedgersShareWeightNormalizedDebt(t *testing.T) {
@@ -215,5 +335,33 @@ func TestFairRedisIdleReturnLiftsDebtWithoutErasingActiveService(t *testing.T) {
     }
     if got := ledger.tokens("new"); got != 0 {
         t.Fatalf("active new debt = %d, want 0", got)
+    }
+}
+
+func TestFairRedisExpirePreservesCompetingTenantDebt(t *testing.T) {
+    server := miniredis.RunT(t)
+    ledger := newFairRedisLedger(redis.NewClient(&redis.Options{Addr: server.Addr()}), "test:864:competing", 16)
+    ctx := context.Background()
+    options := fairQueueOptions{QueueTimeout: time.Hour, MaxQueue: 16, MaxPerTenant: 8, MaxConcurrent: 1}
+    if _, active, err := ledger.acquire(ctx, "tenant:gold", 3, 0, options); err != nil || !active {
+        t.Fatalf("gold acquire active=%v err=%v", active, err)
+    }
+    if _, active, err := ledger.acquire(ctx, "tenant:standard", 1, 0, options); err != nil || active {
+        t.Fatalf("standard acquire queued expected, active=%v err=%v", active, err)
+    }
+    if err := ledger.chargeFairTokens(ctx, "gold", 300, 3); err != nil {
+        t.Fatal(err)
+    }
+    if err := ledger.chargeFairTokens(ctx, "standard", 50, 1); err != nil {
+        t.Fatal(err)
+    }
+    if err := ledger.expire(ctx, time.Hour); err != nil {
+        t.Fatal(err)
+    }
+    if got := ledger.tokens("gold"); got != 300 {
+        t.Fatalf("expire redistributed competing gold debt: %d, want 300 (deficit signal must survive maintenance ticks)", got)
+    }
+    if got := ledger.tokens("standard"); got != 50 {
+        t.Fatalf("expire redistributed competing standard debt: %d, want 50", got)
     }
 }
