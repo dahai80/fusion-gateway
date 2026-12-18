@@ -34,15 +34,26 @@ type contextKey string
 const RequestIDKey contextKey = "request_id"
 
 type keyState struct {
-    mu         sync.Mutex
-    sw         slidingWindow
-    lastAccess time.Time
+    mu                sync.Mutex
+    sw                slidingWindow
+    nextReservationID uint64
+    lastAccess        time.Time
 }
 
 type slidingWindow struct {
-    timestamps  []time.Time
-    tokens      []int
-    totalTokens int
+    timestamps     []time.Time
+    tokens         []int
+    reservationIDs []uint64
+    totalTokens    int
+}
+
+type AdmissionReservation = admissionReservation
+
+type admissionReservation struct {
+    rpmState *keyState
+    tpmState *keyState
+    rpmID    uint64
+    tpmID    uint64
 }
 
 func NewRateLimiter() *RateLimiter {
@@ -65,7 +76,75 @@ func (rl *RateLimiter) getOrCreate(key string) *keyState {
     }
     ks := &keyState{lastAccess: time.Now()}
     actual, _ := rl.counters.LoadOrStore(key, ks)
-    return actual.(*keyState)
+    winner := actual.(*keyState)
+    winner.mu.Lock()
+    winner.lastAccess = time.Now()
+    winner.mu.Unlock()
+    return winner
+}
+
+func NewAdmissionReservation() *AdmissionReservation {
+    return &AdmissionReservation{}
+}
+
+// ReserveRPM records the exact state and ID for a later rejection rollback.
+// Direct AllowRPM callers retain their existing signature and behavior.
+func (rl *RateLimiter) ReserveRPM(reservation *AdmissionReservation, key string, rpm int) bool {
+    return rl.reserveRPM(reservation, key, rpm)
+}
+
+func (rl *RateLimiter) reserveRPM(reservation *AdmissionReservation, key string, rpm int) bool {
+    if rpm <= 0 {
+        return true
+    }
+    ks := rl.getOrCreate(key + ":rpm")
+    ks.mu.Lock()
+    defer ks.mu.Unlock()
+    if !allowRPMLocked(ks, rpm) {
+        return false
+    }
+    reservation.rpmState = ks
+    reservation.rpmID = ks.sw.reservationIDs[len(ks.sw.reservationIDs)-1]
+    return true
+}
+
+func (rl *RateLimiter) ReserveTPM(reservation *AdmissionReservation, key string, tpm int, tokenCount int) bool {
+    return rl.reserveTPM(reservation, key, tpm, tokenCount)
+}
+
+func (rl *RateLimiter) reserveTPM(reservation *AdmissionReservation, key string, tpm int, tokenCount int) bool {
+    if tpm <= 0 || tokenCount <= 0 {
+        return true
+    }
+    ks := rl.getOrCreate(key + ":tpm")
+    ks.mu.Lock()
+    defer ks.mu.Unlock()
+    if !allowTPMLocked(ks, tpm, tokenCount) {
+        return false
+    }
+    reservation.tpmState = ks
+    reservation.tpmID = ks.sw.reservationIDs[len(ks.sw.reservationIDs)-1]
+    return true
+}
+
+func (rl *RateLimiter) RollbackReservation(reservation *AdmissionReservation) {
+    if reservation == nil {
+        return
+    }
+    rl.rollbackReservation(*reservation)
+}
+
+func (rl *RateLimiter) rollbackReservation(reservation admissionReservation) {
+    rollbackWindowReservation := func(ks *keyState, id uint64) {
+        if ks == nil || id == 0 {
+            return
+        }
+        ks.mu.Lock()
+        rollbackReservationLocked(ks, id)
+        ks.mu.Unlock()
+    }
+    rollbackWindowReservation(reservation.tpmState, reservation.tpmID)
+    rollbackWindowReservation(reservation.rpmState, reservation.rpmID)
 }
 
 // RollbackRPM returns the most recent RPM slot taken by AllowRPM (audit B12:
@@ -82,16 +161,13 @@ func (rl *RateLimiter) RollbackRPM(key string, rpm int) {
     }
     ks := v.(*keyState)
     ks.mu.Lock()
-    if n := len(ks.sw.timestamps); n > 0 {
-        ks.sw.timestamps = ks.sw.timestamps[:n-1]
-    }
+    rollbackLatestReservationLocked(ks)
     ks.mu.Unlock()
 }
 
-// RollbackTPM returns the most recent TPM reservation taken by AllowTPM
-// (#876: a request rejected by a later admission layer must not keep the
-// global TPM tokens it reserved). No-op when the key has no state or the
-// window is empty.
+// RollbackTPM preserves the legacy latest-entry/caller-token semantics for
+// existing direct callers. Request middleware uses exact reservation rollback
+// so concurrent admissions cannot corrupt another request's accounting.
 func (rl *RateLimiter) RollbackTPM(key string, tpm int, tokenCount int) {
     if tpm <= 0 {
         return
@@ -102,15 +178,24 @@ func (rl *RateLimiter) RollbackTPM(key string, tpm int, tokenCount int) {
     }
     ks := v.(*keyState)
     ks.mu.Lock()
-    if n := len(ks.sw.timestamps); n > 0 {
+    n := len(ks.sw.timestamps)
+    if n > 0 && len(ks.sw.tokens) == n && len(ks.sw.reservationIDs) == n {
         ks.sw.timestamps = ks.sw.timestamps[:n-1]
         ks.sw.tokens = ks.sw.tokens[:n-1]
+        ks.sw.reservationIDs = ks.sw.reservationIDs[:n-1]
         ks.sw.totalTokens -= tokenCount
         if ks.sw.totalTokens < 0 {
             ks.sw.totalTokens = 0
         }
     }
     ks.mu.Unlock()
+}
+
+func rollbackLatestReservationLocked(ks *keyState) {
+    if n := len(ks.sw.reservationIDs); n > 0 {
+        id := ks.sw.reservationIDs[n-1]
+        rollbackReservationLocked(ks, id)
+    }
 }
 
 func (rl *RateLimiter) AllowRPM(key string, rpm int) bool {
@@ -120,23 +205,32 @@ func (rl *RateLimiter) AllowRPM(key string, rpm int) bool {
     ks := rl.getOrCreate(key + ":rpm")
     ks.mu.Lock()
     defer ks.mu.Unlock()
+    return allowRPMLocked(ks, rpm)
+}
 
+func allowRPMLocked(ks *keyState, rpm int) bool {
     now := time.Now()
     windowStart := now.Add(-time.Minute)
 
-    filtered := ks.sw.timestamps[:0]
-    for _, t := range ks.sw.timestamps {
-        if t.After(windowStart) {
-            filtered = append(filtered, t)
+    timestamps := ks.sw.timestamps[:0]
+    reservationIDs := ks.sw.reservationIDs[:0]
+    for i, timestamp := range ks.sw.timestamps {
+        if timestamp.After(windowStart) {
+            timestamps = append(timestamps, timestamp)
+            reservationIDs = append(reservationIDs, ks.sw.reservationIDs[i])
         }
     }
-    ks.sw.timestamps = filtered
-
+    ks.sw.timestamps = timestamps
+    ks.sw.reservationIDs = reservationIDs
     if len(ks.sw.timestamps) >= rpm {
         return false
     }
-
     ks.sw.timestamps = append(ks.sw.timestamps, now)
+    ks.nextReservationID++
+    if ks.nextReservationID == 0 {
+        ks.nextReservationID++
+    }
+    ks.sw.reservationIDs = append(ks.sw.reservationIDs, ks.nextReservationID)
     return true
 }
 
@@ -147,32 +241,63 @@ func (rl *RateLimiter) AllowTPM(key string, tpm int, tokenCount int) bool {
     ks := rl.getOrCreate(key + ":tpm")
     ks.mu.Lock()
     defer ks.mu.Unlock()
+    return allowTPMLocked(ks, tpm, tokenCount)
+}
 
+func allowTPMLocked(ks *keyState, tpm int, tokenCount int) bool {
     now := time.Now()
     windowStart := now.Add(-time.Minute)
 
-    filteredTs := ks.sw.timestamps[:0]
-    filteredTok := ks.sw.tokens[:0]
+    timestamps := ks.sw.timestamps[:0]
+    tokens := ks.sw.tokens[:0]
+    reservationIDs := ks.sw.reservationIDs[:0]
     totalTokens := 0
-    for i, t := range ks.sw.timestamps {
-        if t.After(windowStart) {
-            filteredTs = append(filteredTs, t)
-            filteredTok = append(filteredTok, ks.sw.tokens[i])
+    for i, timestamp := range ks.sw.timestamps {
+        if timestamp.After(windowStart) {
+            timestamps = append(timestamps, timestamp)
+            tokens = append(tokens, ks.sw.tokens[i])
+            reservationIDs = append(reservationIDs, ks.sw.reservationIDs[i])
             totalTokens += ks.sw.tokens[i]
         }
     }
-    ks.sw.timestamps = filteredTs
-    ks.sw.tokens = filteredTok
+    ks.sw.timestamps = timestamps
+    ks.sw.tokens = tokens
+    ks.sw.reservationIDs = reservationIDs
     ks.sw.totalTokens = totalTokens
-
-    if ks.sw.totalTokens+tokenCount > tpm {
+    if totalTokens+tokenCount > tpm {
         return false
     }
-
     ks.sw.timestamps = append(ks.sw.timestamps, now)
     ks.sw.tokens = append(ks.sw.tokens, tokenCount)
+    ks.nextReservationID++
+    if ks.nextReservationID == 0 {
+        ks.nextReservationID++
+    }
+    ks.sw.reservationIDs = append(ks.sw.reservationIDs, ks.nextReservationID)
     ks.sw.totalTokens += tokenCount
     return true
+}
+
+func rollbackReservationLocked(ks *keyState, id uint64) {
+    if id == 0 {
+        return
+    }
+    index := -1
+    for i := len(ks.sw.reservationIDs) - 1; i >= 0; i-- {
+        if ks.sw.reservationIDs[i] == id {
+            index = i
+            break
+        }
+    }
+    if index < 0 {
+        return
+    }
+    if len(ks.sw.tokens) > 0 {
+        ks.sw.totalTokens -= ks.sw.tokens[index]
+        ks.sw.tokens = append(ks.sw.tokens[:index], ks.sw.tokens[index+1:]...)
+    }
+    ks.sw.timestamps = append(ks.sw.timestamps[:index], ks.sw.timestamps[index+1:]...)
+    ks.sw.reservationIDs = append(ks.sw.reservationIDs[:index], ks.sw.reservationIDs[index+1:]...)
 }
 
 func (rl *RateLimiter) RemainingRPM(key string, rpm int) int {
@@ -215,10 +340,12 @@ func (rl *RateLimiter) cleanupIdle(ctx context.Context) {
             ks := value.(*keyState)
             ks.mu.Lock()
             idle := now.Sub(ks.lastAccess) > 10*time.Minute
-            ks.mu.Unlock()
             if idle {
-                rl.counters.Delete(key)
+                if current, ok := rl.counters.Load(key); ok && current == ks {
+                    rl.counters.Delete(key)
+                }
             }
+            ks.mu.Unlock()
             return true
         })
     }
@@ -266,31 +393,21 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
             // #876: global admission first — one process-wide window shared by
             // every keyed and anonymous request. Master/bridged bypasses above
             // are unchanged; zero/negative values keep unlimited behavior.
-            globalRPMHeld := false
-            if cfg.GlobalRPM > 0 {
-                if !limiter.AllowRPM(globalRPMKey, cfg.GlobalRPM) {
-                    slog.Warn("rate limit: global RPM exceeded", "global_rpm", cfg.GlobalRPM, "path", r.URL.Path)
-                    w.Header().Set("Retry-After", "1")
-                    w.Header().Set("X-RateLimit-Remaining", "0")
-                    http.Error(w, `{"error":{"message":"Rate limit exceeded (global RPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
-                    return
-                }
-                globalRPMHeld = true
+            globalReservation := admissionReservation{}
+            if !limiter.reserveRPM(&globalReservation, globalRPMKey, cfg.GlobalRPM) {
+                slog.Warn("rate limit: global RPM exceeded", "global_rpm", cfg.GlobalRPM, "path", r.URL.Path)
+                w.Header().Set("Retry-After", "1")
+                w.Header().Set("X-RateLimit-Remaining", "0")
+                http.Error(w, `{"error":{"message":"Rate limit exceeded (global RPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+                return
             }
-            rollbackGlobalRPM := func() {
-                if globalRPMHeld {
-                    limiter.RollbackRPM(globalRPMKey, cfg.GlobalRPM)
-                    globalRPMHeld = false
-                }
-            }
-
             var keyCfg *config.AuthKeyConfig
             if p != nil {
                 keyCfg = p.KeyConfig
             }
             if keyCfg == nil {
                 if cfg.KeyEnforcement {
-                    rollbackGlobalRPM()
+                    limiter.rollbackReservation(globalReservation)
                     slog.Warn("rate limit: no key config in context, denying", "path", r.URL.Path)
                     http.Error(w, `{"error":{"message":"Rate limit: no API key","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
                     return
@@ -301,8 +418,9 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
                 // bypassed above. 0 keeps the unlimited back-compat behavior.
                 if cfg.AnonymousRPM > 0 {
                     ip := clientIP(r)
-                    if !limiter.AllowRPM("anon:"+ip, cfg.AnonymousRPM) {
-                        rollbackGlobalRPM()
+                    anonymousReservation := admissionReservation{}
+                    if !limiter.reserveRPM(&anonymousReservation, "anon:"+ip, cfg.AnonymousRPM) {
+                        limiter.rollbackReservation(globalReservation)
                         slog.Warn("rate limit: anonymous RPM exceeded", "ip", ip, "rpm", cfg.AnonymousRPM, "path", r.URL.Path)
                         w.Header().Set("Retry-After", "1")
                         w.Header().Set("X-RateLimit-Remaining", "0")
@@ -317,27 +435,31 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
                     // on its rejection the anonymous RPM slot rolls back too.
                     if cfg.GlobalTPM > 0 && tokFn != nil {
                         tokenCount := tokFn(r)
-                        if tokenCount > 0 && !limiter.AllowTPM(globalTPMKey, cfg.GlobalTPM, tokenCount) {
-                            limiter.RollbackRPM("anon:"+ip, cfg.AnonymousRPM)
-                            rollbackGlobalRPM()
-                            slog.Warn("rate limit: global TPM exceeded", "global_tpm", cfg.GlobalTPM, "tokens", tokenCount, "path", r.URL.Path)
-                            w.Header().Set("Retry-After", "1")
-                            w.Header().Set("X-RateLimit-Remaining", "0")
-                            http.Error(w, `{"error":{"message":"Rate limit exceeded (global TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
-                            return
+                        if tokenCount > 0 {
+                            if !limiter.reserveTPM(&globalReservation, globalTPMKey, cfg.GlobalTPM, tokenCount) {
+                                limiter.rollbackReservation(anonymousReservation)
+                                limiter.rollbackReservation(globalReservation)
+                                slog.Warn("rate limit: global TPM exceeded", "global_tpm", cfg.GlobalTPM, "tokens", tokenCount, "path", r.URL.Path)
+                                w.Header().Set("Retry-After", "1")
+                                w.Header().Set("X-RateLimit-Remaining", "0")
+                                http.Error(w, `{"error":{"message":"Rate limit exceeded (global TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+                                return
+                            }
                         }
                     }
                 } else if cfg.GlobalTPM > 0 && tokFn != nil {
                     // No anonymous RPM cap configured — only the global
                     // windows bind this request.
                     tokenCount := tokFn(r)
-                    if tokenCount > 0 && !limiter.AllowTPM(globalTPMKey, cfg.GlobalTPM, tokenCount) {
-                        rollbackGlobalRPM()
-                        slog.Warn("rate limit: global TPM exceeded", "global_tpm", cfg.GlobalTPM, "tokens", tokenCount, "path", r.URL.Path)
-                        w.Header().Set("Retry-After", "1")
-                        w.Header().Set("X-RateLimit-Remaining", "0")
-                        http.Error(w, `{"error":{"message":"Rate limit exceeded (global TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
-                        return
+                    if tokenCount > 0 {
+                        if !limiter.reserveTPM(&globalReservation, globalTPMKey, cfg.GlobalTPM, tokenCount) {
+                            limiter.rollbackReservation(globalReservation)
+                            slog.Warn("rate limit: global TPM exceeded", "global_tpm", cfg.GlobalTPM, "tokens", tokenCount, "path", r.URL.Path)
+                            w.Header().Set("Retry-After", "1")
+                            w.Header().Set("X-RateLimit-Remaining", "0")
+                            http.Error(w, `{"error":{"message":"Rate limit exceeded (global TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+                            return
+                        }
                     }
                 }
                 next.ServeHTTP(w, r)
@@ -353,8 +475,9 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
                 }
             }
 
-            if !limiter.AllowRPM(keyName, keyCfg.RPM) {
-                rollbackGlobalRPM()
+            keyReservation := admissionReservation{}
+            if !limiter.reserveRPM(&keyReservation, keyName, keyCfg.RPM) {
+                limiter.rollbackReservation(globalReservation)
                 slog.Warn("rate limit: RPM exceeded", "key", keyName, "rpm", keyCfg.RPM)
                 w.Header().Set("Retry-After", "1")
                 w.Header().Set("X-RateLimit-Remaining", "0")
@@ -366,33 +489,30 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
             if tokFn != nil && (keyCfg.TPM > 0 || cfg.GlobalTPM > 0) {
                 tokenCount = tokFn(r)
             }
-            globalTPMHeld := false
             if tokenCount > 0 && cfg.GlobalTPM > 0 {
-                if !limiter.AllowTPM(globalTPMKey, cfg.GlobalTPM, tokenCount) {
-                    rollbackGlobalRPM()
-                    limiter.RollbackRPM(keyName, keyCfg.RPM)
+                if !limiter.reserveTPM(&globalReservation, globalTPMKey, cfg.GlobalTPM, tokenCount) {
+                    limiter.rollbackReservation(keyReservation)
+                    limiter.rollbackReservation(globalReservation)
                     slog.Warn("rate limit: global TPM exceeded", "key", keyName, "global_tpm", cfg.GlobalTPM, "tokens", tokenCount)
                     w.Header().Set("Retry-After", "1")
                     w.Header().Set("X-RateLimit-Remaining", "0")
                     http.Error(w, `{"error":{"message":"Rate limit exceeded (global TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
                     return
                 }
-                globalTPMHeld = true
             }
-            if tokenCount > 0 && !limiter.AllowTPM(keyName, keyCfg.TPM, tokenCount) {
-                slog.Warn("rate limit: TPM exceeded", "key", keyName, "tpm", keyCfg.TPM, "tokens", tokenCount)
-                // B12 (audit): do not let a TPM rejection also consume an RPM
-                // slot — rollback the timestamp AllowRPM just appended. #876:
-                // the global RPM/TPM reservations taken above roll back too.
-                limiter.RollbackRPM(keyName, keyCfg.RPM)
-                if globalTPMHeld {
-                    limiter.RollbackTPM(globalTPMKey, cfg.GlobalTPM, tokenCount)
+            if tokenCount > 0 && keyCfg.TPM > 0 {
+                if !limiter.reserveTPM(&keyReservation, keyName, keyCfg.TPM, tokenCount) {
+                    // B12 (audit): do not let a TPM rejection also consume an RPM
+                    // slot — rollback the timestamp AllowRPM just appended. #880:
+                    // remove exactly this request's global and per-key reservations.
+                    limiter.rollbackReservation(keyReservation)
+                    limiter.rollbackReservation(globalReservation)
+                    slog.Warn("rate limit: TPM exceeded", "key", keyName, "tpm", keyCfg.TPM, "tokens", tokenCount)
+                    w.Header().Set("Retry-After", "1")
+                    w.Header().Set("X-RateLimit-Remaining", "0")
+                    http.Error(w, `{"error":{"message":"Rate limit exceeded (TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+                    return
                 }
-                rollbackGlobalRPM()
-                w.Header().Set("Retry-After", "1")
-                w.Header().Set("X-RateLimit-Remaining", "0")
-                http.Error(w, `{"error":{"message":"Rate limit exceeded (TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
-                return
             }
 
             remaining := limiter.RemainingRPM(keyName, keyCfg.RPM)
