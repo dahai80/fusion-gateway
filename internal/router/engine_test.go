@@ -2431,24 +2431,30 @@ func TestRecordNodeFailure_IsolatesNode(t *testing.T) {
 // TestRecordNodeSuccess_HalfOpenRecovery (RR5): a tripped node breaker recovers
 // via success records after the timeout window elapses, proving the per-node
 // breaker uses the same half_open->closed lifecycle as the per-backend one.
+// Age the recorded failure directly: a 10ms real sleep races scheduler delays
+// with the immediate open-state assertion and makes a healthy recovery look bad.
 func TestRecordNodeSuccess_HalfOpenRecovery(t *testing.T) {
     cfg := defaultTestSnapshot()
     cfg.Config.Routing.CircuitBreaker.FailureThreshold = 2
     cfg.Config.Routing.CircuitBreaker.Timeout = 10 * time.Millisecond
+    cfg.Config.Routing.CircuitBreaker.SuccessThreshold = 1
     hw := hardware.NewCollector(&cfg.Config.Hardware)
     e := NewEngine(cfg, hw)
 
     e.RecordNodeFailure("node-x")
     e.RecordNodeFailure("node-x")
-    if !e.NodeBreakerOpen("node-x") {
-        t.Fatalf("expected node-x open before timeout")
+    e.breakerMu.Lock()
+    breaker := e.nodeBreakers["node-x"]
+    breaker.mu.Lock()
+    breaker.lastFailureTime = time.Now().Add(-2 * breaker.cfg.Timeout)
+    breaker.mu.Unlock()
+    e.breakerMu.Unlock()
+    if got := e.NodeBreakerState("node-x"); got != StateHalfOpen {
+        t.Fatalf("expected node-x half_open after its timeout, got %s", got)
     }
-    time.Sleep(20 * time.Millisecond)
-    // After timeout, State() read flips to half_open; a success closes it.
-    _ = e.NodeBreakerState("node-x")
     e.RecordNodeSuccess("node-x")
-    if e.NodeBreakerOpen("node-x") {
-        t.Errorf("expected node-x closed after half_open success")
+    if got := e.NodeBreakerState("node-x"); got != StateClosed {
+        t.Errorf("expected node-x closed after half_open success, got %s", got)
     }
 }
 
@@ -2538,22 +2544,28 @@ func TestR8_RecordNodeSuccess_PushesBreakerClosed(t *testing.T) {
     sel := &mockClusterSelector{}
     e.SetClusterSelector(sel)
 
-    // Trip node-y open.
+    // Trip node-y open and age its last failure past the open timeout. Directly
+    // aging the timestamp avoids the same scheduler race as the RR5 recovery test.
     e.RecordNodeFailure("node-y")
     e.RecordNodeFailure("node-y")
-    if !e.NodeBreakerOpen("node-y") {
-        t.Fatalf("expected node-y open before recovery")
-    }
+    e.breakerMu.Lock()
+    breaker := e.nodeBreakers["node-y"]
+    breaker.mu.Lock()
+    breaker.lastFailureTime = time.Now().Add(-2 * breaker.cfg.Timeout)
+    breaker.mu.Unlock()
+    e.breakerMu.Unlock()
     if len(sel.breakerOpens) != 1 || sel.breakerOpens[0] != "node-y" {
         t.Fatalf("expected breaker-open push for node-y, got %v", sel.breakerOpens)
     }
 
-    // Wait out the timeout so State() flips to half_open, then a success closes it.
-    time.Sleep(20 * time.Millisecond)
-    _ = e.NodeBreakerState("node-y")
+    // A State() read now observes half_open; a success closes it and pushes the
+    // recovery into Discovery.
+    if got := e.NodeBreakerState("node-y"); got != StateHalfOpen {
+        t.Fatalf("expected node-y half_open after its timeout, got %s", got)
+    }
     e.RecordNodeSuccess("node-y")
-    if e.NodeBreakerOpen("node-y") {
-        t.Fatalf("expected node-y closed after half_open success")
+    if got := e.NodeBreakerState("node-y"); got != StateClosed {
+        t.Fatalf("expected node-y closed after half_open success, got %s", got)
     }
     if len(sel.breakerCloses) != 1 || sel.breakerCloses[0] != "node-y" {
         t.Errorf("expected one breaker-closed push for node-y on recovery, got %d: %v", len(sel.breakerCloses), sel.breakerCloses)

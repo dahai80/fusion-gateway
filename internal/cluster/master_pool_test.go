@@ -327,6 +327,103 @@ func TestMasterPoolStreamLeaseHeldUntilCompletion(t *testing.T) {
 	}
 }
 
+func TestMasterPoolChatReleaseDuringDispatchPreventsRequest(t *testing.T) {
+    for _, streaming := range []bool{false, true} {
+        t.Run(fmt.Sprintf("stream=%t", streaming), func(t *testing.T) {
+            var requests atomic.Int64
+            srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+                requests.Add(1)
+                _, _ = io.WriteString(w, `{"id":"chat","choices":[]}`)
+            }))
+            defer srv.Close()
+            pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+            provider, release, err := pool.ChatProvider()
+            if err != nil {
+                t.Fatalf("ChatProvider failed: %v", err)
+            }
+            leased := provider.(*masterLeasedProvider)
+            blocked := make(chan struct{})
+            unblock := make(chan struct{})
+            leased.beforeRoundTrip = func() {
+                close(blocked)
+                <-unblock
+            }
+            type result struct {
+                err error
+            }
+            finished := make(chan result, 1)
+            go func() {
+                var callErr error
+                if streaming {
+                    _, callErr = leased.StreamChat(context.Background(), &adapter.ChatRequest{Model: "qwen3", Stream: true})
+                } else {
+                    _, callErr = leased.Chat(context.Background(), &adapter.ChatRequest{Model: "qwen3"})
+                }
+                finished <- result{err: callErr}
+            }()
+            <-blocked
+            release()
+            close(unblock)
+            select {
+            case got := <-finished:
+                if !errors.Is(got.err, errMasterChatLeaseReleased) {
+                    t.Fatalf("released dispatch error = %v, want lease-released error", got.err)
+                }
+            case <-time.After(3 * time.Second):
+                t.Fatal("released dispatch did not finish")
+            }
+            if got := requests.Load(); got != 0 {
+                t.Fatalf("released dispatch sent %d requests, want 0", got)
+            }
+            if got := pool.inFlightTotal(); got != 0 {
+                t.Fatalf("released dispatch changed in-flight count: %d", got)
+            }
+        })
+    }
+}
+
+func TestMasterPoolStreamReleaseDuringRegistrationClosesBody(t *testing.T) {
+	started := make(chan struct{})
+	bodyClosed := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"first\",\"choices\":[]}\n\n")
+		flusher.Flush()
+		close(started)
+		<-r.Context().Done()
+		close(bodyClosed)
+	}))
+	defer srv.Close()
+	pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+	provider, release, err := pool.ChatProvider()
+	if err != nil {
+		t.Fatalf("ChatProvider failed: %v", err)
+	}
+	leased := provider.(*masterLeasedProvider)
+	leased.beforeStreamRegistration = func() {
+		<-started
+		release()
+	}
+	chunks, err := provider.StreamChat(context.Background(), &adapter.ChatRequest{Model: "qwen3", Stream: true})
+	if err != nil {
+		t.Fatalf("StreamChat failed: %v", err)
+	}
+	select {
+	case <-bodyClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("release racing stream registration left the body open")
+	}
+	for range chunks {
+	}
+	if got := pool.inFlightTotal(); got != 0 {
+		t.Fatalf("racing release changed in-flight count: %d", got)
+	}
+	if len(leased.cancels) != 0 {
+		t.Fatal("released stream left a registered cancellation")
+	}
+}
+
 func TestMasterPoolStreamLeaseReleasedOnCancel(t *testing.T) {
 	started := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -425,6 +522,140 @@ func TestMasterPoolChatLeaseReleaseIsIdempotent(t *testing.T) {
 	release()
 	if got := pool.inFlightTotal(); got != 0 {
 		t.Fatalf("double release made lease invalid: %d", got)
+	}
+}
+
+func TestMasterPoolStreamHealthReflectsTerminalOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		payload       string
+		wantFailCount int64
+	}{
+		{
+			name:          "clean done recovers master",
+			payload:       "data: {\"id\":\"partial\",\"choices\":[]}\n\ndata: [DONE]\n\n",
+			wantFailCount: 0,
+		},
+		{
+			name:          "abrupt close records failure",
+			payload:       "data: {\"id\":\"partial\",\"choices\":[]}\n\n",
+			wantFailCount: 2,
+		},
+		{
+			name:          "malformed data records failure despite done",
+			payload:       "data: {bad json}\n\ndata: {\"id\":\"after\",\"choices\":[]}\n\ndata: [DONE]\n\n",
+			wantFailCount: 2,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, tt.payload)
+			}))
+			defer srv.Close()
+			pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+			entry := pool.entries[0]
+			entry.failCount.Store(1)
+			entry.coolUntil.Store(time.Now().Add(time.Hour).UnixNano())
+			provider, release, err := pool.ChatProvider()
+			if err != nil {
+				t.Fatalf("ChatProvider failed: %v", err)
+			}
+			defer release()
+			chunks, err := provider.StreamChat(context.Background(), &adapter.ChatRequest{Model: "qwen3", Stream: true})
+			if err != nil {
+				t.Fatalf("StreamChat failed: %v", err)
+			}
+			for range chunks {
+			}
+			if got := entry.failCount.Load(); got != tt.wantFailCount {
+				t.Fatalf("terminal stream outcome produced fail count %d, want %d", got, tt.wantFailCount)
+			}
+			if tt.wantFailCount == 0 && entry.coolUntil.Load() != 0 {
+				t.Fatal("clean stream did not clear cooldown")
+			}
+			if tt.wantFailCount > 0 && entry.coolUntil.Load() <= time.Now().UnixNano() {
+				t.Fatal("failed stream did not retain or apply cooldown")
+			}
+			if got := pool.inFlightTotal(); got != 0 {
+				t.Fatalf("terminal stream did not release lease: %d", got)
+			}
+		})
+	}
+}
+
+func TestMasterPoolStreamClientCancelPreservesHealthEvidence(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"first\",\"choices\":[]}\n\n")
+		flusher.Flush()
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+	entry := pool.entries[0]
+	entry.failCount.Store(1)
+	coolUntil := time.Now().Add(time.Hour).UnixNano()
+	entry.coolUntil.Store(coolUntil)
+	provider, release, err := pool.ChatProvider()
+	if err != nil {
+		t.Fatalf("ChatProvider failed: %v", err)
+	}
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	chunks, err := provider.StreamChat(ctx, &adapter.ChatRequest{Model: "qwen3", Stream: true})
+	if err != nil {
+		t.Fatalf("StreamChat failed: %v", err)
+	}
+	<-started
+	cancel()
+	drained := make(chan struct{})
+	go func() {
+		for range chunks {
+		}
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled stream did not close consumer channel")
+	}
+	if got := entry.failCount.Load(); got != 1 {
+		t.Fatalf("client cancellation changed fail count to %d", got)
+	}
+	if got := entry.coolUntil.Load(); got != coolUntil {
+		t.Fatalf("client cancellation changed cooldown from %d to %d", coolUntil, got)
+	}
+	if got := pool.inFlightTotal(); got != 0 {
+		t.Fatalf("canceled stream did not release lease: %d", got)
+	}
+}
+
+func TestMasterPoolChatProviderRejectsGenerationAfterRelease(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, `{"id":"chat","choices":[]}`)
+	}))
+	defer srv.Close()
+	pool := NewMasterPool(config.ClusterMasterConfig{Address: srv.URL})
+	provider, release, err := pool.ChatProvider()
+	if err != nil {
+		t.Fatalf("ChatProvider failed: %v", err)
+	}
+	release()
+	if _, err := provider.Chat(context.Background(), &adapter.ChatRequest{Model: "qwen3"}); err == nil {
+		t.Fatal("released lease dispatched another generation")
+	}
+	release()
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("released lease dispatched %d requests, want 0", got)
+	}
+	if got := pool.inFlightTotal(); got != 0 {
+		t.Fatalf("released lease changed in-flight count: %d", got)
 	}
 }
 

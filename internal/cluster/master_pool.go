@@ -28,6 +28,8 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/safego"
 )
 
+var errMasterChatLeaseReleased = errors.New("master chat lease released")
+
 // masterCoolDuration is the base cooldown applied to a master after a failed
 // call. Repeated failures back off up to masterMaxCool.
 const (
@@ -214,6 +216,8 @@ func (p *masterPool) ChatProvider() (adapter.Provider, func(), error) {
     }
     e.inFlight.Add(1)
     provider := &masterLeasedProvider{MasterChatProvider: NewMasterChatProvider("cluster-master-"+e.address, e.address, "", 0), entry: e, pool: p}
+    provider.MasterChatProvider.httpClient = &http.Client{Timeout: provider.MasterChatProvider.httpClient.Timeout, Transport: masterLeaseRoundTripper{provider: provider, base: provider.MasterChatProvider.httpClient.Transport}}
+    provider.MasterChatProvider.streamHTTPClient = &http.Client{Transport: masterLeaseRoundTripper{provider: provider, base: provider.MasterChatProvider.streamHTTPClient.Transport}}
     if client, ok := e.client.(*MasterClient); ok {
         provider.sharedToken = client.sharedToken
     }
@@ -222,32 +226,70 @@ func (p *masterPool) ChatProvider() (adapter.Provider, func(), error) {
 
 type masterLeasedProvider struct {
     *MasterChatProvider
-    entry   *masterEntry
-    pool    *masterPool
-    once    sync.Once
-    mu      sync.Mutex
-    cancels map[uint64]context.CancelFunc
-    nextID  uint64
+    entry                   *masterEntry
+    pool                    *masterPool
+    once                    sync.Once
+    mu                      sync.Mutex
+    cancels                 map[uint64]context.CancelFunc
+    nextID                  uint64
+    released                bool
+    beforeStreamRegistration func()
+    beforeRoundTrip          func()
 }
 
 func (p *masterLeasedProvider) release() {
     p.once.Do(func() {
         p.mu.Lock()
-        for _, cancel := range p.cancels {
-            cancel()
+        p.released = true
+        cancels := make([]context.CancelFunc, 0, len(p.cancels))
+        for id, cancel := range p.cancels {
+            cancels = append(cancels, cancel)
+            delete(p.cancels, id)
         }
         p.mu.Unlock()
+        for _, cancel := range cancels {
+            cancel()
+        }
         p.entry.inFlight.Add(-1)
     })
 }
 
+func (p *masterLeasedProvider) isReleased() bool {
+    p.mu.Lock()
+    defer p.mu.Unlock()
+    return p.released
+}
+
+type masterLeaseRoundTripper struct {
+    provider *masterLeasedProvider
+    base     http.RoundTripper
+}
+
+func (t masterLeaseRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+    if t.provider.beforeRoundTrip != nil {
+        t.provider.beforeRoundTrip()
+    }
+    t.provider.mu.Lock()
+    defer t.provider.mu.Unlock()
+    if t.provider.released {
+        return nil, errMasterChatLeaseReleased
+    }
+    return t.base.RoundTrip(req)
+}
+
 func (p *masterLeasedProvider) Chat(ctx context.Context, req *adapter.ChatRequest) (*adapter.ChatResponse, error) {
+    if p.isReleased() {
+        return nil, errMasterChatLeaseReleased
+    }
     resp, err := p.MasterChatProvider.Chat(ctx, req)
     p.finish(err)
     return resp, err
 }
 
 func (p *masterLeasedProvider) StreamChat(ctx context.Context, req *adapter.ChatRequest) (<-chan adapter.StreamChunk, error) {
+    if p.isReleased() {
+        return nil, errMasterChatLeaseReleased
+    }
     streamCtx, cancel := context.WithCancel(ctx)
     chunks, err := p.MasterChatProvider.StreamChat(streamCtx, req)
     if err != nil {
@@ -255,7 +297,19 @@ func (p *masterLeasedProvider) StreamChat(ctx context.Context, req *adapter.Chat
         p.finish(err)
         return nil, err
     }
+    if p.beforeStreamRegistration != nil {
+        p.beforeStreamRegistration()
+    }
     p.mu.Lock()
+    if p.released {
+        p.mu.Unlock()
+        cancel()
+        for range chunks {
+        }
+        out := make(chan adapter.StreamChunk)
+        close(out)
+        return out, nil
+    }
     if p.cancels == nil {
         p.cancels = make(map[uint64]context.CancelFunc)
     }
@@ -270,16 +324,31 @@ func (p *masterLeasedProvider) StreamChat(ctx context.Context, req *adapter.Chat
             p.mu.Lock()
             delete(p.cancels, id)
             p.mu.Unlock()
-            p.pool.markHealthy(p.entry)
             p.release()
         }()
+        done := false
+        unreliable := false
         for chunk := range chunks {
+            if string(chunk.Raw) == "[DONE]" {
+                done = true
+            }
+            unreliable = unreliable || chunk.UsageUnreliable
             select {
             case out <- chunk:
             case <-streamCtx.Done():
                 return
             }
         }
+        if streamCtx.Err() != nil {
+            slog.Debug("master chat stream canceled without changing health evidence", "error", streamCtx.Err())
+            return
+        }
+        if !done || unreliable {
+            slog.Warn("master chat stream ended without a reliable terminal sentinel")
+            p.pool.markFailed(p.entry)
+            return
+        }
+        p.pool.markHealthy(p.entry)
     })
     return out, nil
 }

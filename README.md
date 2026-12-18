@@ -1180,9 +1180,12 @@ request is sent instead of being silently discarded. Upstream Agent also accepts
 forwards only `top_p` until typed contract tests add other fields.
 
 Generation is non-idempotent: one request selects one Master and is not replayed
-to another Master or by gateway retry after connection, HTTP, decoding, or stream
-errors. SSE retains OpenAI-compatible content, usage, cancellation, and `[DONE]`
-handling.
+to another Master, by gateway retry, or by cloud overflow after connection, HTTP,
+decoding, or stream errors. SSE retains OpenAI-compatible content, usage,
+cancellation, and `[DONE]` handling. Only a reliable terminal `[DONE]` recovers a
+cooled Master; truncation or malformed SSE records a failure, while client
+cancellation leaves existing health evidence unchanged. A released generation
+lease cannot dispatch another request.
 
 Embeddings, rerank, legacy completions, and direct-node chat remain on their
 existing paths. Model inventory/model-aware selection and broader OpenAI fields

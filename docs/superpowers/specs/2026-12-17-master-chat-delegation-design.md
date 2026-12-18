@@ -26,7 +26,7 @@ Make `cluster.mode=master` with `ignore_strategy=false` use fusion-multi-nodes M
 - Add a Master-specific provider for `POST /v1/chat/completions`.
 - In default Master mode, the router returns a cluster decision without selecting a concrete node. The server constructs the Master provider directly.
 - The Master pool selects one Master for each generation. It never retries another Master after a connection, HTTP, decode, or stream error. Its in-flight count covers the complete stream body lifetime.
-- Exclude `ClusterBackend` from `RetryChat`, matching the existing local non-idempotency rule.
+- Exclude `ClusterBackend` from `RetryChat` and cloud overflow, matching the existing local non-idempotency rule. Local overflow remains unchanged.
 - Parse the real node fields (`ip_address`, `port`, `total_memory_gb`, `available_memory_gb`, `active_tasks`, `draining`) and routing-summary fields (`node_count`, `avg_score`, and related load metrics). Draining nodes are not healthy.
 - Keep direct node chat, embeddings, rerank, and legacy completions outside this delegation path. No Master support is claimed for those APIs.
 - Preserve authenticated tenant and trace headers, but do not claim per-tenant Master quota enforcement until the upstream contract supports it.

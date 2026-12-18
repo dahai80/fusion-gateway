@@ -1720,7 +1720,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // surfaces, no cloud call); cost_ceiling caps the daily overflow spend
         // with an explicit error instead of a silent fallback to the broken
         // local backend; every overflow lands in fg_gateway_events.
-        if (decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend) && len(structuredSchema) == 0 {
+        if decision.Backend == router.LocalBackend && len(structuredSchema) == 0 {
             if !slotFull {
                 s.recordCanaryTerminal(decision, req, true, err, "")
             }
