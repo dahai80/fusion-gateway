@@ -25,6 +25,22 @@ on tag push; this file is the maintained, human-curated counterpart.
 
 ## [0.9.251] - 2026-12-17
 
+## [0.9.253] - 2026-12-18
+
+### Fixed
+
+- **Anthropic fair-dispatch slot parity (`#871`)**: `/v1/messages` acquired
+  an ordinary/tier local slot before the fair-dispatch lease, so with tier
+  waiting and fair dispatch configured a request held tier capacity while
+  queued at fair dispatch. The handler now skips the tier wait when
+  `LocalFairQueue()` is non-nil, matching `/v1/chat/completions` (#847).
+- **Shared fair queue cancel leak (`#871` follow-up)**: `ledger.claim`
+  wraps `context.Canceled` from a cancelled call context as
+  `ErrFairAccountingUnavailable`, so `acquireShared` returned without
+  running `ledger.cancel` and left the Redis queue entry behind until the
+  expiry sweep. Cancelled waiters now fall through to the `ctx.Done`
+  cleanup path.
+
 ## [0.9.252] - 2026-12-18
 
 ### Added
