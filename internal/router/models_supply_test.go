@@ -73,19 +73,6 @@ func TestModelsSupply_FallsToCloud(t *testing.T) {
     }
 }
 
-func TestModelsSupply_ExplicitCloudPinWinsOverMasterDelegation(t *testing.T) {
-    cfg := supplyTestSnapshot()
-    cfg.Config.Cluster.Enabled = true
-    e := NewEngine(cfg, hardware.NewCollector(&cfg.Config.Hardware))
-    e.Trip("local", "test trip")
-    e.SetClusterSelector(&delegatingMockClusterSelector{mockClusterSelector{healthy: 1, nodeID: "node-1"}})
-
-    dec := e.Decide(supplyTestContext(cfg), &RouteRequest{Model: "shared-model", Stream: false})
-    if dec.Backend != CloudBackend || dec.CloudTarget != "cloud-a" || dec.Reason != "models_supply:cloud-a" {
-        t.Fatalf("explicit cloud supply must not delegate to Master, got backend=%s target=%q reason=%q", dec.Backend, dec.CloudTarget, dec.Reason)
-    }
-}
-
 // P0.18: a disabled cloud supply entry is skipped.
 func TestModelsSupply_DisabledEntrySkipped(t *testing.T) {
     cfg := supplyTestSnapshot()

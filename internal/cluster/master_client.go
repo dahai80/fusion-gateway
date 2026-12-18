@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
@@ -98,10 +99,14 @@ type MasterNodeInfo struct {
 
 // URL builds the node's inference base URL from the producer fields. The
 // cluster node agent serves plain HTTP on its reported ip_address:port.
+// IPv6 addresses are wrapped in brackets per RFC 2732 so the URL stays parseable.
 func (n *MasterNodeInfo) URL() string {
     host := n.IPAddress
     if host == "" {
         host = n.Hostname
+    }
+    if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+        host = "[" + host + "]"
     }
     return fmt.Sprintf("http://%s:%d", host, n.Port)
 }

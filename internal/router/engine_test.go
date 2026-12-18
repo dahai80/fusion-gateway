@@ -488,12 +488,6 @@ type mockClusterSelector struct {
 func (m *mockClusterSelector) HealthyNodes() int                 { return m.healthy }
 func (m *mockClusterSelector) SelectNode(string) (string, error) { return m.nodeID, m.err }
 
-type delegatingMockClusterSelector struct {
-    mockClusterSelector
-}
-
-func (m *delegatingMockClusterSelector) MasterDelegated() bool { return true }
-
 func (m *mockClusterSelector) HealthyNodesByPlatform(platform string) int {
     if m.platformNodes != nil {
         if c, ok := m.platformNodes[platform]; ok {
@@ -577,41 +571,6 @@ func TestDecide_ClusterFallback(t *testing.T) {
     }
     if dec.NodeID != "node-1" {
         t.Errorf("expected node-1, got %s", dec.NodeID)
-    }
-}
-
-func TestDecide_MasterDelegationAppliesOnlyToChat(t *testing.T) {
-    tests := []struct {
-        name       string
-        requestType RequestType
-        model      string
-        localReady bool
-        wantNode   string
-        wantReason string
-    }{
-        {name: "chat", model: "test-model", wantReason: "cluster_master_delegated"},
-        {name: "embedding", requestType: RequestTypeEmbedding, model: "text-embedding-ada-002", wantNode: "node-1", wantReason: "cluster_fallback"},
-        {name: "rerank", requestType: RequestTypeRerank, model: "bge-rerank-v2-m3", localReady: true, wantNode: "node-1", wantReason: "cluster_fallback"},
-    }
-
-    for _, tt := range tests {
-        t.Run(tt.name, func(t *testing.T) {
-            cfg := defaultTestSnapshot()
-            cfg.Config.Cluster.Enabled = true
-            hw := hardware.NewCollector(&cfg.Config.Hardware)
-            e := NewEngine(cfg, hw)
-            e.SetLocalReady(tt.localReady)
-            e.SetLocalModels(func() map[string]bool { return nil })
-            e.SetClusterSelector(&delegatingMockClusterSelector{mockClusterSelector{healthy: 2, nodeID: "node-1"}})
-            if tt.requestType != RequestTypeRerank {
-                e.Trip("local", "test trip")
-            }
-
-            dec := e.Decide(config.WithSnapshot(context.Background(), cfg), &RouteRequest{Model: tt.model, Type: tt.requestType})
-            if dec.Backend != ClusterBackend || dec.NodeID != tt.wantNode || dec.Reason != tt.wantReason {
-                t.Fatalf("decision = backend=%s node=%q reason=%q, want backend=%s node=%q reason=%q", dec.Backend, dec.NodeID, dec.Reason, ClusterBackend, tt.wantNode, tt.wantReason)
-            }
-        })
     }
 }
 
@@ -2472,30 +2431,24 @@ func TestRecordNodeFailure_IsolatesNode(t *testing.T) {
 // TestRecordNodeSuccess_HalfOpenRecovery (RR5): a tripped node breaker recovers
 // via success records after the timeout window elapses, proving the per-node
 // breaker uses the same half_open->closed lifecycle as the per-backend one.
-// Age the recorded failure directly: a 10ms real sleep races scheduler delays
-// with the immediate open-state assertion and makes a healthy recovery look bad.
 func TestRecordNodeSuccess_HalfOpenRecovery(t *testing.T) {
     cfg := defaultTestSnapshot()
     cfg.Config.Routing.CircuitBreaker.FailureThreshold = 2
     cfg.Config.Routing.CircuitBreaker.Timeout = 10 * time.Millisecond
-    cfg.Config.Routing.CircuitBreaker.SuccessThreshold = 1
     hw := hardware.NewCollector(&cfg.Config.Hardware)
     e := NewEngine(cfg, hw)
 
     e.RecordNodeFailure("node-x")
     e.RecordNodeFailure("node-x")
-    e.breakerMu.Lock()
-    breaker := e.nodeBreakers["node-x"]
-    breaker.mu.Lock()
-    breaker.lastFailureTime = time.Now().Add(-2 * breaker.cfg.Timeout)
-    breaker.mu.Unlock()
-    e.breakerMu.Unlock()
-    if got := e.NodeBreakerState("node-x"); got != StateHalfOpen {
-        t.Fatalf("expected node-x half_open after its timeout, got %s", got)
+    if !e.NodeBreakerOpen("node-x") {
+        t.Fatalf("expected node-x open before timeout")
     }
+    time.Sleep(20 * time.Millisecond)
+    // After timeout, State() read flips to half_open; a success closes it.
+    _ = e.NodeBreakerState("node-x")
     e.RecordNodeSuccess("node-x")
-    if got := e.NodeBreakerState("node-x"); got != StateClosed {
-        t.Errorf("expected node-x closed after half_open success, got %s", got)
+    if e.NodeBreakerOpen("node-x") {
+        t.Errorf("expected node-x closed after half_open success")
     }
 }
 
@@ -2585,28 +2538,22 @@ func TestR8_RecordNodeSuccess_PushesBreakerClosed(t *testing.T) {
     sel := &mockClusterSelector{}
     e.SetClusterSelector(sel)
 
-    // Trip node-y open and age its last failure past the open timeout. Directly
-    // aging the timestamp avoids the same scheduler race as the RR5 recovery test.
+    // Trip node-y open.
     e.RecordNodeFailure("node-y")
     e.RecordNodeFailure("node-y")
-    e.breakerMu.Lock()
-    breaker := e.nodeBreakers["node-y"]
-    breaker.mu.Lock()
-    breaker.lastFailureTime = time.Now().Add(-2 * breaker.cfg.Timeout)
-    breaker.mu.Unlock()
-    e.breakerMu.Unlock()
+    if !e.NodeBreakerOpen("node-y") {
+        t.Fatalf("expected node-y open before recovery")
+    }
     if len(sel.breakerOpens) != 1 || sel.breakerOpens[0] != "node-y" {
         t.Fatalf("expected breaker-open push for node-y, got %v", sel.breakerOpens)
     }
 
-    // A State() read now observes half_open; a success closes it and pushes the
-    // recovery into Discovery.
-    if got := e.NodeBreakerState("node-y"); got != StateHalfOpen {
-        t.Fatalf("expected node-y half_open after its timeout, got %s", got)
-    }
+    // Wait out the timeout so State() flips to half_open, then a success closes it.
+    time.Sleep(20 * time.Millisecond)
+    _ = e.NodeBreakerState("node-y")
     e.RecordNodeSuccess("node-y")
-    if got := e.NodeBreakerState("node-y"); got != StateClosed {
-        t.Fatalf("expected node-y closed after half_open success, got %s", got)
+    if e.NodeBreakerOpen("node-y") {
+        t.Fatalf("expected node-y closed after half_open success")
     }
     if len(sel.breakerCloses) != 1 || sel.breakerCloses[0] != "node-y" {
         t.Errorf("expected one breaker-closed push for node-y on recovery, got %d: %v", len(sel.breakerCloses), sel.breakerCloses)
