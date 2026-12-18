@@ -658,6 +658,12 @@ func (e *Engine) LocalFairQueue() *fairQueue {
     return e.fairQueue
 }
 
+func (e *Engine) LocalFairDispatchEnforced() bool {
+    e.inFlightMu.RLock()
+    defer e.inFlightMu.RUnlock()
+    return e.fairQueue != nil && e.fairQueue.mode == "enforced"
+}
+
 // Shutdown releases engine-owned background goroutines. B9: the session
 // affinity evict loop is a long-lived worker launched in NewSessionAffinity;
 // without an explicit Stop it survives process exit as a dangling goroutine

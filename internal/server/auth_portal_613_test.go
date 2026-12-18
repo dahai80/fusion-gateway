@@ -99,6 +99,10 @@ func portalServer613(t *testing.T, up *portalUpstream613) (*Server, http.Handler
     mux := http.NewServeMux()
     s.registerShellRoutes(mux)
     s.registerAuthPortalRoutes(mux)
+    if s.authPortalWorker == nil {
+        t.Fatal("auth portal janitor not registered")
+    }
+    t.Cleanup(s.authPortalWorker.Stop)
     return s, mux
 }
 

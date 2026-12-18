@@ -27,21 +27,20 @@ func newShellTestServer(t *testing.T, withBootstrap bool) *Server {
     cfg.Config.Shell.Modules = map[string]config.ShellModuleConfig{
         "fusion-mlx": {Upstream: "http://127.0.0.1:11434"},
     }
+    if !withBootstrap {
+        cfg.Config.Shell.Session.Users = []config.ShellUser{
+            {Username: "admin", PasswordBcrypt: "$2y$04$iAkZ8tFDryWiUMYb.RJucuhoSeMBGbWSzsrVh7IXb.mCcBsiQU94y", Roles: []string{"admin"}},
+            {Username: "alice", PasswordBcrypt: "$2y$04$WehHI0Ieajmheunwp3u/ju9qlzY88UBBN7mxk2UATv15GlIH0Pdju", Roles: []string{"user"}, Modules: []string{"fusion-mlx"}},
+        }
+    }
     s := &Server{cfg: cfg}
     s.setupShell()
     if withBootstrap {
         if s.shellBootstrap == nil {
             t.Fatal("bootstrap admin expected when no users configured")
         }
-    } else {
-        cfg.Config.Shell.Session.Users = []config.ShellUser{
-            {Username: "admin", PasswordBcrypt: "$2a$10$8Lyq17GSvnQWe7UMod5./OhtrbmYLEBXQH/9xF4It7HEBipXH0Qa.", Roles: []string{"admin"}},
-            {Username: "alice", PasswordBcrypt: "$2a$10$jM.cIMBYUTFlTltuk68F..lFV07RLsnA7hpFACThnLoxe4Aa2FbA.", Roles: []string{"user"}, Modules: []string{"fusion-mlx"}},
-        }
-        s.setupShell()
-        if s.shellBootstrap != nil {
-            t.Fatal("bootstrap admin must not exist when users configured")
-        }
+    } else if s.shellBootstrap != nil {
+        t.Fatal("bootstrap admin must not exist when users configured")
     }
     return s
 }

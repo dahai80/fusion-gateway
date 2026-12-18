@@ -9,6 +9,9 @@ import (
     "strconv"
     "strings"
     "testing"
+    "time"
+
+    "github.com/fusion-gateway/fusion-gateway/internal/logthrottle"
 
     "github.com/fusion-gateway/fusion-gateway/internal/observability"
     "github.com/fusion-gateway/fusion-gateway/internal/shell"
@@ -23,6 +26,10 @@ func TestShellHeartbeatDenial_LogThrottledMetricNot(t *testing.T) {
     s := newShellTestServer(t, false)
     s.cfg.Config.Auth.MasterKey = "mk"
     s.cfg.Config.Shell.AdminKey = "ak"
+
+    prevDenyLog := heartbeatDenyLog
+    heartbeatDenyLog = logthrottle.New(5 * time.Minute)
+    t.Cleanup(func() { heartbeatDenyLog = prevDenyLog })
 
     var buf bytes.Buffer
     prev := slog.Default()

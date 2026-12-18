@@ -535,7 +535,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         // #102/#159 slot lease would hold a second local-slot lease while
         // waiting and hide remote candidates behind local slots. The tier
         // wait is skipped here; RPM/TPM/KV admission upstream is untouched.
-        if s.router.LocalFairQueue() == nil {
+        if !s.router.LocalFairDispatchEnforced() {
             // #159: derive the 3-tier admission class. The bound tenant's Tier tag
             // wins (a tenant flagged "heavy" is admitted at heavy priority); else
             // a coarse heuristic from the request (streaming + a large-model hint

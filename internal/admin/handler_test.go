@@ -311,7 +311,7 @@ func (m *mockStore) GetCostSummaryAll() (*store.CostSummary, error) {
 func newTestAuth(t *testing.T) *AdminAuth {
     t.Helper()
     auth, err := NewAdminAuth("test-secret-that-is-at-least-32-characters-long", map[string]string{
-        "admin": "password123",
+        "admin": "$2a$04$laJ8b/pNr7dBJpfLY7WYYeflDnEkK0j1gtUAJFkZ8i20AtcVNRrV2",
     })
     if err != nil {
         t.Fatalf("failed to create test auth: %v", err)
