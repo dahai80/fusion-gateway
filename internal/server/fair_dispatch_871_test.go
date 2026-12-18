@@ -97,6 +97,51 @@ func Test871_FairQueueIsTheOnlyLocalWaitLayerForMessages(t *testing.T) {
     }
 }
 
+func Test871_ShadowFairDispatchRetainsTierAdmission(t *testing.T) {
+    s, engine, _ := new871FairTestServer(t)
+    cfg := s.cfg
+    cfg.Config.Routing.FairQueue.Mode = "shadow"
+    engine = router.NewEngine(cfg, hardware.NewCollector(&cfg.Config.Hardware))
+    t.Cleanup(engine.Shutdown)
+    s.router = engine
+    s.router.SetLocalReady(true)
+    fair := engine.LocalFairQueue()
+    seat, err := fair.Acquire(context.Background(), "occupier", 1, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer seat.Release()
+    tierSeat, err := engine.LocalTierQueue().Acquire(context.Background(), router.TierGeneral)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer tierSeat()
+    ctx, cancel := context.WithCancel(context.Background())
+    defer cancel()
+    body := `{"model":"test-model","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hi"}]}`
+    req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+    req = req.WithContext(config.WithSnapshot(ctx, cfg))
+    rec := httptest.NewRecorder()
+    done := make(chan struct{})
+    go func() {
+        defer close(done)
+        s.handleAnthropicMessages(rec, req)
+    }()
+    deadline := time.Now().Add(2 * time.Second)
+    for time.Now().Before(deadline) && tierWaiterCount871(engine) == 0 {
+        time.Sleep(2 * time.Millisecond)
+    }
+    if waiters := tierWaiterCount871(engine); waiters != 1 {
+        t.Fatalf("shadow fair dispatch tier waiters = %d, want 1", waiters)
+    }
+    cancel()
+    select {
+    case <-done:
+    case <-time.After(3 * time.Second):
+        t.Fatal("shadow fair dispatch request did not cancel tier wait")
+    }
+}
+
 // Test871_MessagesFairWaitCancelCompletesWithoutSlotLeak: a /v1/messages
 // request cancelled while queued at fair dispatch must return promptly with
 // no fair or tier waiters left behind.

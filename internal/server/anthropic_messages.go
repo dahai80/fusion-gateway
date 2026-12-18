@@ -288,7 +288,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         // local-slot lease while waiting and hide remote candidates behind
         // local slots. The tier wait is skipped here; RPM/TPM/KV admission
         // upstream is untouched.
-        if s.router.LocalFairQueue() == nil {
+        if !s.router.LocalFairDispatchEnforced() {
             // #159: 3-tier admission class (tenant Tier tag + coarse intent).
             tier := router.TierForRequest(coarseIntent{stream: antReq.Stream, model: antReq.Model}, tenantTierFromContext(ctx))
             if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
