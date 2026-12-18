@@ -190,6 +190,27 @@ func TestDecideIntent_HeavyModelDispatchesToPlatformCluster(t *testing.T) {
     }
 }
 
+func TestDecideIntent_MasterDelegationPreservesPlatformChat(t *testing.T) {
+    cfg := defaultTestSnapshot()
+    cfg.Config.Routing.IntentClassifier.Enabled = true
+    cfg.Config.Routing.IntentClassifier.MinConfidence = 0.5
+    cfg.Config.Cluster.Enabled = true
+    cfg.Config.Cluster.PlatformRouting.Enabled = true
+    cfg.Config.Cluster.PlatformRouting.HeavyModelPlatform = "windows-cuda"
+
+    e := newIntentEngine(t, cfg, stubClassifier{result: &IntentResult{Intent: IntentHeavyModel, Confidence: 0.9}})
+    e.SetClusterSelector(&delegatingMockClusterSelector{mockClusterSelector{
+        healthy:       1,
+        platformNodes: map[string]int{"windows-cuda": 1},
+        platformNode:  map[string]string{"windows-cuda": "win-node-1"},
+    }})
+
+    dec := e.Decide(intentCtx(cfg), &RouteRequest{Model: "big-llm", Stream: false})
+    if dec.Backend != ClusterBackend || dec.NodeID != "win-node-1" || dec.Reason != "intent:heavy_model:cluster_platform:windows-cuda" {
+        t.Fatalf("explicit platform chat must keep concrete node, got backend=%s node=%q reason=%q", dec.Backend, dec.NodeID, dec.Reason)
+    }
+}
+
 // Diffusion intent dispatches to its configured platform node.
 func TestDecideIntent_DiffusionDispatchesToPlatformCluster(t *testing.T) {
     cfg := defaultTestSnapshot()

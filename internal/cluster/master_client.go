@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"time"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 )
@@ -123,6 +124,30 @@ type MasterNodesResponse struct {
 	Total  int              `json:"total"`
 	Online int              `json:"online"`
 	Nodes  []MasterNodeInfo `json:"nodes"`
+}
+
+func (c *MasterClient) ListModels(ctx context.Context) ([]adapter.ModelInfo, error) {
+    resp, err := c.doRequest(ctx, http.MethodGet, "/v1/models")
+    if err != nil {
+        return nil, fmt.Errorf("list models from master: %w", err)
+    }
+    defer resp.Body.Close()
+    if resp.StatusCode != http.StatusOK {
+        body := httpx.ReadErrorBody(resp)
+        return nil, fmt.Errorf("master list models status %d: %s", resp.StatusCode, httpx.TruncateForError(body))
+    }
+    var result struct {
+        Object string              `json:"object"`
+        Data   []adapter.ModelInfo `json:"data"`
+    }
+    if err := json.NewDecoder(httpx.LimitResponseReader(resp.Body)).Decode(&result); err != nil {
+        return nil, fmt.Errorf("decode master models response: %w", err)
+    }
+    if result.Object != "list" {
+        return nil, fmt.Errorf("master list models returned object %q, want list", result.Object)
+    }
+    slog.Debug("master models listed", "count", len(result.Data))
+    return result.Data, nil
 }
 
 func (c *MasterClient) ListNodes(ctx context.Context) (*MasterNodesResponse, error) {

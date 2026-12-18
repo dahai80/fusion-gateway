@@ -488,6 +488,12 @@ type mockClusterSelector struct {
 func (m *mockClusterSelector) HealthyNodes() int                 { return m.healthy }
 func (m *mockClusterSelector) SelectNode(string) (string, error) { return m.nodeID, m.err }
 
+type delegatingMockClusterSelector struct {
+    mockClusterSelector
+}
+
+func (m *delegatingMockClusterSelector) MasterDelegated() bool { return true }
+
 func (m *mockClusterSelector) HealthyNodesByPlatform(platform string) int {
     if m.platformNodes != nil {
         if c, ok := m.platformNodes[platform]; ok {
@@ -571,6 +577,41 @@ func TestDecide_ClusterFallback(t *testing.T) {
     }
     if dec.NodeID != "node-1" {
         t.Errorf("expected node-1, got %s", dec.NodeID)
+    }
+}
+
+func TestDecide_MasterDelegationAppliesOnlyToChat(t *testing.T) {
+    tests := []struct {
+        name       string
+        requestType RequestType
+        model      string
+        localReady bool
+        wantNode   string
+        wantReason string
+    }{
+        {name: "chat", model: "test-model", wantReason: "cluster_master_delegated"},
+        {name: "embedding", requestType: RequestTypeEmbedding, model: "text-embedding-ada-002", wantNode: "node-1", wantReason: "cluster_fallback"},
+        {name: "rerank", requestType: RequestTypeRerank, model: "bge-rerank-v2-m3", localReady: true, wantNode: "node-1", wantReason: "cluster_fallback"},
+    }
+
+    for _, tt := range tests {
+        t.Run(tt.name, func(t *testing.T) {
+            cfg := defaultTestSnapshot()
+            cfg.Config.Cluster.Enabled = true
+            hw := hardware.NewCollector(&cfg.Config.Hardware)
+            e := NewEngine(cfg, hw)
+            e.SetLocalReady(tt.localReady)
+            e.SetLocalModels(func() map[string]bool { return nil })
+            e.SetClusterSelector(&delegatingMockClusterSelector{mockClusterSelector{healthy: 2, nodeID: "node-1"}})
+            if tt.requestType != RequestTypeRerank {
+                e.Trip("local", "test trip")
+            }
+
+            dec := e.Decide(config.WithSnapshot(context.Background(), cfg), &RouteRequest{Model: tt.model, Type: tt.requestType})
+            if dec.Backend != ClusterBackend || dec.NodeID != tt.wantNode || dec.Reason != tt.wantReason {
+                t.Fatalf("decision = backend=%s node=%q reason=%q, want backend=%s node=%q reason=%q", dec.Backend, dec.NodeID, dec.Reason, ClusterBackend, tt.wantNode, tt.wantReason)
+            }
+        })
     }
 }
 

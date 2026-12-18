@@ -761,6 +761,30 @@ func TestDiscovery_Start_StandaloneMode(t *testing.T) {
 	}
 }
 
+func TestDiscovery_SyncFromMasterIPv6Address(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(MasterNodesResponse{
+			Total: 1,
+			Online: 1,
+			Nodes: []MasterNodeInfo{{NodeID: "worker-v6", IPAddress: "2001:db8::10", Port: 8100, Status: "online"}},
+		})
+	}))
+	defer srv.Close()
+	d := NewDiscovery(config.ClusterConfig{
+		Enabled: true,
+		Mode: config.ClusterModeMaster,
+		Master: config.ClusterMasterConfig{Address: srv.URL},
+	})
+	d.syncFromMaster()
+	nodes := d.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected one discovered node, got %d", len(nodes))
+	}
+	if got, want := nodes[0].Address, "http://[2001:db8::10]:8100"; got != want {
+		t.Fatalf("IPv6 address = %q, want %q", got, want)
+	}
+}
+
 func TestDiscovery_Start_MasterMode(t *testing.T) {
     srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
         resp := MasterNodesResponse{

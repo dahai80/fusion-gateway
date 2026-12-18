@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Route default Master-mode cluster chat through fusion-multi-nodes Master with one scheduler, one generation attempt, explicit capability checks, correct DTOs, and OpenAI-compatible streaming.
+**Goal:** Route default Master-mode cluster chat through fusion-multi-nodes Master with one scheduler, one generation attempt, complete contract-v1 field forwarding, correct DTOs, model inventory, and OpenAI-compatible streaming.
 
 **Architecture:** Add a dedicated single-attempt Master chat provider and a discovery interface that exposes it. In default Master mode the router selects the cluster backend without selecting a concrete node; the server obtains the Master provider directly. Standalone cluster selection, explicit local-strategy opt-out, embeddings, rerank, and legacy completions retain their existing paths.
 
@@ -10,16 +10,16 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-17-master-chat-delegation-design.md`
 
-**Tracking:** Gateway #868 and #119; upstream blockers fusion-multi-nodes #179 and #180.
+**Tracking:** Gateway #868 and #119. Upstream fusion-multi-nodes #179 and #180 were fixed by merged PRs #181 and #182 and verified at v0.20.27.
 
 ## Global Constraints
 
 - No GPU use, model loading, model downloads, or live inference while performance testing is active.
 - Only CPU-only Go tests, HTTP fixtures, compile checks, vet, and race tests are permitted.
-- The user authorized `fusion-multi-nodes` changes on 2026-12-18. Keep that work in its isolated worktree with CPU-only tests; upstream gaps #179 and #180 remain open until independently fixed and verified.
+- The user authorized `fusion-multi-nodes` changes on 2026-12-18. Upstream #179/#180 are closed by merged PRs #181/#182; no duplicate implementation is needed. Any new upstream defect requires reproduction and an isolated TDD fix.
 - Default delegation applies only to `cluster.mode=master` with `ignore_strategy=false`.
 - One generation attempt per request: no Master-pool failover and no `RetryChat` for `ClusterBackend`.
-- Unsupported request fields fail before any HTTP dispatch; no silent field dropping.
+- Typed request mapping prevents silent loss of v1 fields; Master rejects unknown fields with HTTP 422.
 - Preserve standalone, explicit opt-out, embedding, rerank, and legacy completion behavior.
 - English-only code comments, logs, tests, documentation, commits, issues, and PR content.
 - Tests and PR completion do not establish production completion. Real-model verification is deferred until GPU contention is cleared.
@@ -83,12 +83,12 @@ git commit -m "fix: align cluster DTOs with Master responses"
 **Interfaces:**
 - Produces: `type MasterChatProvider struct` implementing `adapter.Provider` chat and streaming methods.
 - Produces: a constructor accepting one selected `MasterAPI` endpoint/client, shared token, and routing timeouts; unsupported `Provider` operations return explicit unsupported-capability errors.
-- Produces: `func (p *MasterPool) ChatProvider() (adapter.Provider, func(), error)` or equivalent single-selection lease; release is idempotent and stream release occurs only after body completion.
+- Produces: `func (p *masterPool) ChatProvider() (adapter.Provider, func(), error)` or equivalent single-selection lease; release is idempotent and stream release occurs only after body completion.
 - Consumes: `adapter.ChatRequest`, `adapter.ChatResponse`, and `adapter.StreamChunk`.
 
 - [ ] **Step 1: Write failing request-contract tests**
 
-Use `httptest.Server` to assert `POST /v1/chat/completions`, bearer authentication, native messages, and JSON mapping for `model`, `messages`, `temperature`, `max_tokens`, `stream`, and `extra.top_p`. Assert nil numeric fields are absent. Table-test rejection of populated `tools`, `tool_choice`, `stop`, `response_format`, `grammar`, `grammar_backend`, `adapters`, and unsupported `stream_options`; assert zero HTTP requests. Assert absent and empty optional containers are accepted where semantically empty.
+Use `httptest.Server` to assert `POST /v1/chat/completions`, bearer authentication, native messages, and JSON mapping for `model`, `messages`, `temperature`, `max_tokens`, `stream`, `extra.top_p`, populated `tools`, `tool_choice`, `stop`, `response_format`, `grammar`, `grammar_backend`, `adapters`, and supported `stream_options`. Assert nil numeric fields and absent or empty optional containers are omitted. Keep an HTTP 422 fixture proving that Master rejects unknown request fields rather than silently discarding them.
 
 - [ ] **Step 2: Verify RED**
 
@@ -97,12 +97,12 @@ Expected: compile failure for the missing provider, then behavioral failures aft
 
 - [ ] **Step 3: Implement request validation and mapping**
 
-Define a Master-specific outbound DTO with pointer numeric fields and `omitempty`. Validate supported fields before creating the HTTP request. Return the repository's existing provider/error type for unsupported capabilities, or add one typed error if none exists.
+Define a Master-specific outbound DTO with pointer numeric fields and `omitempty`. Map only the supported typed contract-v1 fields, omitting nil numbers and empty optional containers. Preserve Master validation errors, including HTTP 422 for unknown fields.
 
 - [ ] **Step 4: Verify request-contract GREEN**
 
 Run: `go test ./internal/cluster -run 'TestMasterProvider.*Request' -count=1`
-Expected: PASS, including zero dispatch for rejected requests.
+Expected: PASS for every supported typed field, including absent, empty, and populated optional values.
 
 - [ ] **Step 5: Write failing response, SSE, and cancellation tests**
 
@@ -223,7 +223,7 @@ git commit -m "fix: wire Master chat without generation replay"
 
 - [ ] **Step 1: Add documentation assertions as review checks**
 
-Document default delegation versus `ignore_strategy=true`, supported request fields, explicit rejection behavior, no replay semantics, and upstream limitations #179/#180. Do not claim embeddings, rerank, legacy completions, model-aware selection, or tenant quotas are supported by Master delegation.
+Document default delegation versus `ignore_strategy=true`, supported contract-v1 fields, Master-side HTTP 422 behavior for unknown fields, no replay semantics, model inventory, and the resolved upstream changes in #179/#180. Do not claim Master delegation for embeddings, rerank, or legacy completions. Tenant quota rollout remains incomplete until `security.trusted_identity_headers=true` is enabled and verified upstream.
 
 - [ ] **Step 2: Run focused CPU-only tests**
 
@@ -254,7 +254,7 @@ git commit -m "docs: define supported Master chat delegation contract"
 
 - [ ] **Step 7: Push and create PR after code review**
 
-Create an English PR linking #868 and #119, listing test evidence and explicitly stating: CPU-only verification; real-model and production verification deferred; upstream limitations #179/#180 remain open. Check CI and investigate every failure. Do not merge or deploy during GPU performance testing.
+Create an English PR linking #868 and #119, listing test evidence and explicitly stating: CPU-only verification; real-model and production verification deferred; upstream #179/#180 were fixed by merged PRs #181/#182 and verified at v0.20.27. Check CI and investigate every failure. Do not merge or deploy during GPU performance testing.
 
 ## Deferred Production Gate
 
@@ -263,6 +263,7 @@ After performance testing finishes and GPU use is explicitly cleared:
 1. Start an isolated integration environment without disturbing the performance environment.
 2. Load a real model through fusion-mlx; use `https://hf-mirror.com` if a download is required.
 3. Verify non-stream and SSE requests traverse Gateway, Master, Agent, and fusion-mlx exactly once.
-4. Verify unsupported fields fail before generation and errors do not replay generation.
-5. Capture logs, clean process data, and retain only final evidence and logs.
-6. Deploy through the normal release process and verify the running production configuration. Only then report production completion.
+4. Verify contract-v1 fields reach the inference boundary, unknown fields return Master HTTP 422, and errors do not replay generation.
+5. Enable and verify `security.trusted_identity_headers=true`, authenticated tenant identity, quota limits, and tenant-slot release across the real deployment.
+6. Capture logs, clean process data, and retain only final evidence and logs.
+7. Deploy through the normal release process and verify the running production configuration. Only then report production completion.
