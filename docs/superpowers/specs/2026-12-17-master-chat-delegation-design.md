@@ -1,3 +1,13 @@
+---
+doc_id: fusion-gateway/guide
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "多节点 Master Chat 委托设计", en: "Multi-Node Master Chat Delegation Design" }
+audience: engineer
+---
+
 # Multi-Node Master chat delegation design
 
 Date: 2026-12-17

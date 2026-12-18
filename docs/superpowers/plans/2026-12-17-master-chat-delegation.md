@@ -1,3 +1,13 @@
+---
+doc_id: fusion-gateway/guide
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "多节点 Master Chat 委托实施计划", en: "Multi-Node Master Chat Delegation Implementation Plan" }
+audience: engineer
+---
+
 # Multi-Node Master Chat Delegation Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
