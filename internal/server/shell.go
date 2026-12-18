@@ -314,7 +314,7 @@ func (s *Server) setupShellUsers(cfg *config.Config) {
 		// password logged once. The plaintext lives only in memory (the log
 		// already carries it) so operators can complete the first login.
 		username, password := shell.GenerateBootstrapAdmin()
-		hash, err := hashShellPassword(password)
+		hash, err := shellPasswordHasher(password)
 		if err != nil {
 			slog.Error("shell bootstrap admin hash failed — session login unavailable", "error", err)
 			return
@@ -337,7 +337,7 @@ func (s *Server) setupShellUsers(cfg *config.Config) {
 	for _, u := range cfg.Shell.Session.Users {
 		hash := u.PasswordBcrypt
 		if hash == "" && u.Password != "" {
-			h, err := hashShellPassword(u.Password)
+			h, err := shellPasswordHasher(u.Password)
 			if err != nil {
 				slog.Error("shell config user hash failed — user skipped", "username", u.Username, "error", err)
 				continue
@@ -602,6 +602,8 @@ const maxShellBody = 1 << 20 // 1 MiB
 // issuance and cleared at logout, so iframe navigation requests (which
 // cannot attach an Authorization header) authenticate on /shell/*.
 const shellSessionCookieName = "fusion_shell_session"
+
+var shellPasswordHasher = hashShellPassword
 
 func hashShellPassword(password string) (string, error) {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
