@@ -282,14 +282,22 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     // /v1/chat/completions. LocalQueue() is nil unless mode=local +
     // queue_enabled, so hybrid/cloud is untouched. 429 on queue_timeout.
     if decision.Backend == router.LocalBackend {
-        // #159: 3-tier admission class (tenant Tier tag + coarse intent).
-        tier := router.TierForRequest(coarseIntent{stream: antReq.Stream, model: antReq.Model}, tenantTierFromContext(ctx))
-        if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
-            slog.Warn("anthropic local slot queue rejected request", "reason", err.Error(), "model", antReq.Model)
-            writeQueue429(w, err)
-            return
-        } else {
-            defer release()
+        // #871: when fair dispatch is enabled it is THE single local wait
+        // layer (parity with /v1/chat/completions #847). Waiting in the fair
+        // queue while ALSO holding a #102/#159 slot lease would hold a second
+        // local-slot lease while waiting and hide remote candidates behind
+        // local slots. The tier wait is skipped here; RPM/TPM/KV admission
+        // upstream is untouched.
+        if s.router.LocalFairQueue() == nil {
+            // #159: 3-tier admission class (tenant Tier tag + coarse intent).
+            tier := router.TierForRequest(coarseIntent{stream: antReq.Stream, model: antReq.Model}, tenantTierFromContext(ctx))
+            if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
+                slog.Warn("anthropic local slot queue rejected request", "reason", err.Error(), "model", antReq.Model)
+                writeQueue429(w, err)
+                return
+            } else {
+                defer release()
+            }
         }
         lease, err := s.acquireFairDispatch(ctx, fairPromptTokens(ctx))
         if err != nil {
