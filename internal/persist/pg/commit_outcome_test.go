@@ -214,6 +214,45 @@ func TestSinkFinalDrainReconciliationFailureRemainsVisible(t *testing.T) {
     }
 }
 
+func TestSinkFinalDrainReconciliationTimeoutLeavesWriteBudget(t *testing.T) {
+    entry := persistedTestEntry(uuid.New(), time.Now().UTC())
+    writer := &drainTimeoutWriter{entry: entry}
+    sink := newSinkWithWriter(testCfg(4, 4, 60_000), writer)
+
+    sink.finalDrain([]*persist.Entry{entry})
+
+    if !writer.wrote {
+        t.Fatal("reconciliation must not consume the final write budget")
+    }
+    if writer.writeBudget < 9*time.Second {
+        t.Fatalf("final write needs a fresh timeout, got %s", writer.writeBudget)
+    }
+}
+
+type drainTimeoutWriter struct {
+    entry       *persist.Entry
+    wrote       bool
+    writeBudget time.Duration
+}
+
+func (w *drainTimeoutWriter) reconcileCommittedRows(ctx context.Context, entries []*persist.Entry) ([]*persist.Entry, error) {
+    <-ctx.Done()
+    return entries, ctx.Err()
+}
+
+func (w *drainTimeoutWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) error {
+    deadline, ok := ctx.Deadline()
+    if !ok {
+        return errors.New("final write has no timeout")
+    }
+    w.writeBudget = time.Until(deadline)
+    w.wrote = true
+    return nil
+}
+
+func (w *drainTimeoutWriter) Ping(context.Context) error { return nil }
+func (w *drainTimeoutWriter) Close()                     {}
+
 func TestWriteBatchCanceledCopyDoesNotIsolateRows(t *testing.T) {
     ctx, cancel := context.WithCancel(context.Background())
     cancel()
