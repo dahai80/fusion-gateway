@@ -25,6 +25,21 @@ on tag push; this file is the maintained, human-curated counterpart.
 
 ## [0.9.251] - 2026-12-17
 
+## [0.9.255] - 2026-12-18
+
+### Fixed
+
+- **Global RPM/TPM enforcement (`#876`)**: `routing.rate_limit.global_rpm`
+  and `global_tpm` were exposed through configuration, the admin APIs and
+  the example YAML but never read on the request path. The rate-limit
+  middleware now admits every keyed and anonymous request through one
+  process-wide window (global RPM → per-key RPM → global TPM → per-key
+  TPM), and every later rejection rolls back the reservations taken above
+  it (new `RateLimiter.RollbackTPM`), so rejected requests leave no global
+  or per-key residue. Master, admin-JWT and shell-session bypasses and
+  zero/negative unlimited semantics are unchanged. `config.example.yaml`
+  states the exact scope: enforced per gateway process, not cluster-wide.
+
 ## [0.9.254] - 2026-12-18
 
 ### Fixed
