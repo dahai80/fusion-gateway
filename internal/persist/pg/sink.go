@@ -220,6 +220,19 @@ write:
     }
     ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
     defer cancel()
+    if reconciler, ok := s.writer.(interface {
+        reconcileCommittedRows(context.Context, []*persist.Entry) ([]*persist.Entry, error)
+    }); ok {
+        pending, err := reconciler.reconcileCommittedRows(ctx, batch)
+        if err != nil {
+            slog.Error("pg persist shutdown reconciliation failed", "error", err, "batch_len", len(batch))
+        } else {
+            batch = pending
+        }
+    }
+    if len(batch) == 0 {
+        return
+    }
     if err := s.writer.WriteBatch(ctx, batch); err != nil {
         slog.Error("pg persist shutdown drain failed", "error", err, "batch_len", len(batch))
     } else {
