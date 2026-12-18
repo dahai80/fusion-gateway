@@ -27,6 +27,8 @@ type commitOutcomePool struct {
     queries   int
     writes    int
     queryErr  error
+    copyErr   error
+    copyErrs  []error
     copiedIDs []string
     visibleRows []persistedLogRow
 }
@@ -100,6 +102,16 @@ func (tx *commitOutcomeTx) Commit(ctx context.Context) error {
 }
 
 func (tx *commitOutcomeTx) CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, source pgx.CopyFromSource) (int64, error) {
+    if tx.pool.copyErr != nil {
+        return 0, tx.pool.copyErr
+    }
+    if len(tx.pool.copyErrs) > 0 {
+        err := tx.pool.copyErrs[0]
+        tx.pool.copyErrs = tx.pool.copyErrs[1:]
+        if err != nil {
+            return 0, err
+        }
+    }
     if len(table) != 1 || table[0] != "fg_request_logs" {
         return 0, nil
     }
@@ -199,6 +211,43 @@ func TestSinkFinalDrainReconciliationFailureRemainsVisible(t *testing.T) {
     _, written, _ := sink.Stats()
     if written != 0 {
         t.Fatalf("failed final drain must not increment written rows, got %d", written)
+    }
+}
+
+func TestWriteBatchCanceledCopyDoesNotIsolateRows(t *testing.T) {
+    ctx, cancel := context.WithCancel(context.Background())
+    cancel()
+    pool := &commitOutcomePool{persisted: map[persistedLogRow]bool{}, copyErr: context.Canceled}
+    writer := &copyWriter{pool: pool}
+    entry := persistedTestEntry(uuid.New(), time.Now().UTC())
+    entry.ReqBody = []byte(`{"prompt":"test"}`)
+
+    err := writer.WriteBatch(ctx, []*persist.Entry{entry})
+    if !errors.Is(err, context.Canceled) {
+        t.Fatalf("canceled copy must return cancellation, got %v", err)
+    }
+    if strings.Contains(err.Error(), "begin isolation") {
+        t.Fatalf("canceled copy must not start per-row isolation, got %v", err)
+    }
+    if pool.writes != 1 {
+        t.Fatalf("canceled copy must preserve the original transaction attempt, got %d writes", pool.writes)
+    }
+}
+
+func TestWriteBatchPayloadDataErrorStillIsolatesRows(t *testing.T) {
+    pool := &commitOutcomePool{
+        persisted: map[persistedLogRow]bool{},
+        copyErrs:  []error{errors.New("invalid payload"), nil},
+    }
+    writer := &copyWriter{pool: pool}
+    entry := persistedTestEntry(uuid.New(), time.Now().UTC())
+    entry.ReqBody = []byte(`{"prompt":"test"}`)
+
+    if err := writer.WriteBatch(context.Background(), []*persist.Entry{entry}); err != nil {
+        t.Fatalf("one payload data error must preserve the request log: %v", err)
+    }
+    if pool.writes != 2 {
+        t.Fatalf("payload data error must open one isolation transaction, got %d writes", pool.writes)
     }
 }
 

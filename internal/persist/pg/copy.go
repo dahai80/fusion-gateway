@@ -422,6 +422,9 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
             pgx.Identifier{"fg_request_payloads"},
             payloadCols,
             pgx.CopyFromRows(payloadRows)); err != nil {
+            if ctx.Err() != nil {
+                return fmt.Errorf("copy fg_request_payloads: %w", err)
+            }
             // #407: one data-error row fails the whole CopyFrom batch and the
             // flush loop would retry it forever. Isolate: copy the rows one at
             // a time, log and drop only the bad ones — the log rows and the
