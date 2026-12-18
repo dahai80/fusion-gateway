@@ -336,7 +336,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // timeout latency again only to overflow on the error path. Placed before
     // checkBackendAccess so the access check runs against the actual target
     // (cloud). Cooldown 0 / never-armed = no-op, hybrid behavior unchanged.
-    if decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend {
+    if decision.Backend == router.LocalBackend {
         ov := s.overflowConfig(ctx)
         if ov.Enabled && ov.Cooldown > 0 && s.overflow.cooldownActive(time.Now()) {
             // #389: a multimodal request carries the LOCAL vision model id at
@@ -1022,7 +1022,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         // conservatively (over-counts when cloud also fails, never
         // under-counts). Fail-closed / ceiling-reached → the local error
         // surfaces, same policy as non-stream.
-        if decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend {
+        if decision.Backend == router.LocalBackend {
             ov := s.overflowConfig(ctx)
             now := time.Now()
             if !ov.Enabled {
@@ -1720,7 +1720,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // surfaces, no cloud call); cost_ceiling caps the daily overflow spend
         // with an explicit error instead of a silent fallback to the broken
         // local backend; every overflow lands in fg_gateway_events.
-        if (decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend) && len(structuredSchema) == 0 {
+        if decision.Backend == router.LocalBackend && len(structuredSchema) == 0 {
             if !slotFull {
                 s.recordCanaryTerminal(decision, req, true, err, "")
             }

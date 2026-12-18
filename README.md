@@ -1163,6 +1163,53 @@ Two discovery modes:
 | `standalone` | Static node list from config + local health checks |
 | `master` | Sync nodes from fusion-multi-node Master (`:9753`) — gateway calls `/api/nodes` periodically |
 
+#### Master chat delegation
+
+With `mode: master` and `master.ignore_strategy: false`, cluster chat requests go
+to Master `POST /v1/chat/completions`. Master alone selects the worker node; the
+gateway does not select a node first. An empty local node cache does not block a
+configured Master. Set `master.ignore_strategy: true` to retain direct gateway
+node selection using the local load-balancing strategy.
+
+The delegated request follows fusion-multi-nodes chat contract v1: `model`,
+`messages`, `temperature`, `max_tokens`, `stream`, `extra.top_p`, `tools`,
+`tool_choice`, `stop`, `response_format`, `grammar`, `grammar_backend`,
+`adapters`, and `stream_options.include_usage`. Omitted numeric fields and empty
+optional containers stay omitted. Unknown Master request fields are rejected by
+Master with HTTP 422 rather than silently discarded. Upstream Agent also accepts
+`top_k`, `repeat_penalty`, and `seed` in `extra`, but this gateway contract
+forwards only `top_p` until typed contract tests add other fields.
+
+Generation is non-idempotent: one request selects one Master and is not replayed
+to another Master, by gateway retry, or by cloud overflow after connection, HTTP,
+decoding, or stream errors. SSE retains OpenAI-compatible content, usage,
+cancellation, and `[DONE]` handling. Only a reliable terminal `[DONE]` recovers a
+cooled Master; truncation or malformed SSE records a failure, while client
+cancellation leaves existing health evidence unchanged. A released generation
+lease cannot dispatch another request. The lease otherwise lasts for the entire
+HTTP request, so structured-output retries and coalesced uncacheable re-fetches
+can call the selected Master again without acquiring a new scheduling lease.
+Per-Master HTTP transports and their connection pools are reused across leases;
+successful response bodies stay live until closed, while release aborts stalled
+work. Explicit `models.supply` cloud pins still take precedence in the local
+circuit-breaker fallback; ordinary chat selection remains Master-delegated.
+
+Embeddings, rerank, legacy completions, and direct-node chat remain on their
+existing paths. In delegation mode, `GET /v1/models` includes Master inventory
+and uses the standard bare `id` for requests; `cluster-master` is source
+metadata, not a configurable `backend/model` routing pin. Duplicate model ids
+retain Master attribution and merge other sources into `available_backends`.
+Direct-node opt-out does not query Master inventory. Master v0.20.27 or later
+is required for chat contract v1 and the OpenAI model-list envelope; older or
+malformed inventory responses are logged and skipped rather than treated as a
+successful empty list.
+
+Authenticated tenant identity is forwarded through `X-Fusion-Tenant` and
+`X-Fusion-Tenant-ID`, replacing client-supplied values. Master per-tenant quota
+enforcement additionally requires `security.trusted_identity_headers=true` in
+fusion-multi-nodes v0.20.27 or later. The upstream default is off; these code
+and fixture tests do not constitute production quota rollout.
+
 ### Cluster Admission & Shared Circuit Breaker (#163)
 
 In a multi-node MLX cluster under concurrent client processes (e.g. several
