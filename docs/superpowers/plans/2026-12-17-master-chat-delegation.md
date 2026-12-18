@@ -6,6 +6,12 @@ entry: service
 doc_type: guide
 title: { zh: "多节点 Master Chat 委托实施计划", en: "Multi-Node Master Chat Delegation Implementation Plan" }
 audience: engineer
+status: draft
+version: 0.9.257
+updated: 2026-12-18
+owner: "@dahai"
+source_of_truth:
+    - docs/superpowers/plans/2026-12-17-master-chat-delegation.md
 ---
 
 # Multi-Node Master Chat Delegation Implementation Plan
