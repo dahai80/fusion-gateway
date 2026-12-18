@@ -368,8 +368,8 @@ routing:
         success_threshold: 3
     rate_limit:
         enabled: true
-        global_rpm: 1000                   # Global RPM cap across all keys
-        global_tpm: 10000000               # Global TPM cap across all keys
+        global_rpm: 1000                   # Global RPM cap shared by all keys (#876; enforced per gateway process, not cluster-wide)
+        global_tpm: 10000000               # Global TPM cap shared by all keys (#876; enforced per gateway process, not cluster-wide)
         key_enforcement: true              # Deny requests without key config when true
     retry:
         max_retries: 2                     # Max retry attempts for non-streaming

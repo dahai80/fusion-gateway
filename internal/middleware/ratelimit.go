@@ -88,6 +88,31 @@ func (rl *RateLimiter) RollbackRPM(key string, rpm int) {
     ks.mu.Unlock()
 }
 
+// RollbackTPM returns the most recent TPM reservation taken by AllowTPM
+// (#876: a request rejected by a later admission layer must not keep the
+// global TPM tokens it reserved). No-op when the key has no state or the
+// window is empty.
+func (rl *RateLimiter) RollbackTPM(key string, tpm int, tokenCount int) {
+    if tpm <= 0 {
+        return
+    }
+    v, ok := rl.counters.Load(key + ":tpm")
+    if !ok {
+        return
+    }
+    ks := v.(*keyState)
+    ks.mu.Lock()
+    if n := len(ks.sw.timestamps); n > 0 {
+        ks.sw.timestamps = ks.sw.timestamps[:n-1]
+        ks.sw.tokens = ks.sw.tokens[:n-1]
+        ks.sw.totalTokens -= tokenCount
+        if ks.sw.totalTokens < 0 {
+            ks.sw.totalTokens = 0
+        }
+    }
+    ks.mu.Unlock()
+}
+
 func (rl *RateLimiter) AllowRPM(key string, rpm int) bool {
     if rpm <= 0 {
         return true
@@ -199,11 +224,21 @@ func (rl *RateLimiter) cleanupIdle(ctx context.Context) {
     }
 }
 
-// RateLimit enforces per-key RPM and TPM windows. tokFn estimates the
-// request's token count for the TPM window (audit A4: wiring nil disabled TPM
-// enforcement entirely); it is only invoked for keys that actually configure
-// tpm > 0, so non-TPM traffic pays no estimation cost. On a TPM rejection the
-// RPM slot taken above is rolled back (audit B12).
+const (
+    // #876: shared windows backing routing.rate_limit.global_rpm / global_tpm.
+    // One window per gateway process (in-memory limiter), shared across every
+    // non-bypassed principal.
+    globalRPMKey = "global:rpm"
+    globalTPMKey = "global:tpm"
+)
+
+// RateLimit enforces global (#876), per-key and anonymous-per-IP RPM/TPM
+// windows, in that order. tokFn estimates the request's token count for the
+// TPM windows (audit A4: wiring nil disabled TPM enforcement entirely); it is
+// invoked when either the key or the global TPM cap is positive, so traffic
+// under no TPM cap pays no estimation cost. Every later rejection rolls back
+// the reservations taken above it (audit B12 + #876): a request rejected by
+// any layer must leave no global or per-key RPM/TPM residue.
 func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *http.Request) int) func(http.Handler) http.Handler {
     return func(next http.Handler) http.Handler {
         return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -228,12 +263,34 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
                 return
             }
 
+            // #876: global admission first — one process-wide window shared by
+            // every keyed and anonymous request. Master/bridged bypasses above
+            // are unchanged; zero/negative values keep unlimited behavior.
+            globalRPMHeld := false
+            if cfg.GlobalRPM > 0 {
+                if !limiter.AllowRPM(globalRPMKey, cfg.GlobalRPM) {
+                    slog.Warn("rate limit: global RPM exceeded", "global_rpm", cfg.GlobalRPM, "path", r.URL.Path)
+                    w.Header().Set("Retry-After", "1")
+                    w.Header().Set("X-RateLimit-Remaining", "0")
+                    http.Error(w, `{"error":{"message":"Rate limit exceeded (global RPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+                    return
+                }
+                globalRPMHeld = true
+            }
+            rollbackGlobalRPM := func() {
+                if globalRPMHeld {
+                    limiter.RollbackRPM(globalRPMKey, cfg.GlobalRPM)
+                    globalRPMHeld = false
+                }
+            }
+
             var keyCfg *config.AuthKeyConfig
             if p != nil {
                 keyCfg = p.KeyConfig
             }
             if keyCfg == nil {
                 if cfg.KeyEnforcement {
+                    rollbackGlobalRPM()
                     slog.Warn("rate limit: no key config in context, denying", "path", r.URL.Path)
                     http.Error(w, `{"error":{"message":"Rate limit: no API key","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
                     return
@@ -245,6 +302,7 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
                 if cfg.AnonymousRPM > 0 {
                     ip := clientIP(r)
                     if !limiter.AllowRPM("anon:"+ip, cfg.AnonymousRPM) {
+                        rollbackGlobalRPM()
                         slog.Warn("rate limit: anonymous RPM exceeded", "ip", ip, "rpm", cfg.AnonymousRPM, "path", r.URL.Path)
                         w.Header().Set("Retry-After", "1")
                         w.Header().Set("X-RateLimit-Remaining", "0")
@@ -254,6 +312,32 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
                     remaining := limiter.RemainingRPM("anon:"+ip, cfg.AnonymousRPM)
                     if remaining >= 0 {
                         w.Header().Set("X-RateLimit-Remaining", formatInt(remaining))
+                    }
+                    // #876: the global TPM window also binds anonymous traffic;
+                    // on its rejection the anonymous RPM slot rolls back too.
+                    if cfg.GlobalTPM > 0 && tokFn != nil {
+                        tokenCount := tokFn(r)
+                        if tokenCount > 0 && !limiter.AllowTPM(globalTPMKey, cfg.GlobalTPM, tokenCount) {
+                            limiter.RollbackRPM("anon:"+ip, cfg.AnonymousRPM)
+                            rollbackGlobalRPM()
+                            slog.Warn("rate limit: global TPM exceeded", "global_tpm", cfg.GlobalTPM, "tokens", tokenCount, "path", r.URL.Path)
+                            w.Header().Set("Retry-After", "1")
+                            w.Header().Set("X-RateLimit-Remaining", "0")
+                            http.Error(w, `{"error":{"message":"Rate limit exceeded (global TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+                            return
+                        }
+                    }
+                } else if cfg.GlobalTPM > 0 && tokFn != nil {
+                    // No anonymous RPM cap configured — only the global
+                    // windows bind this request.
+                    tokenCount := tokFn(r)
+                    if tokenCount > 0 && !limiter.AllowTPM(globalTPMKey, cfg.GlobalTPM, tokenCount) {
+                        rollbackGlobalRPM()
+                        slog.Warn("rate limit: global TPM exceeded", "global_tpm", cfg.GlobalTPM, "tokens", tokenCount, "path", r.URL.Path)
+                        w.Header().Set("Retry-After", "1")
+                        w.Header().Set("X-RateLimit-Remaining", "0")
+                        http.Error(w, `{"error":{"message":"Rate limit exceeded (global TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+                        return
                     }
                 }
                 next.ServeHTTP(w, r)
@@ -270,6 +354,7 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
             }
 
             if !limiter.AllowRPM(keyName, keyCfg.RPM) {
+                rollbackGlobalRPM()
                 slog.Warn("rate limit: RPM exceeded", "key", keyName, "rpm", keyCfg.RPM)
                 w.Header().Set("Retry-After", "1")
                 w.Header().Set("X-RateLimit-Remaining", "0")
@@ -278,14 +363,32 @@ func RateLimit(cfg *config.RateLimitConfig, limiter *RateLimiter, tokFn func(r *
             }
 
             tokenCount := 0
-            if tokFn != nil && keyCfg.TPM > 0 {
+            if tokFn != nil && (keyCfg.TPM > 0 || cfg.GlobalTPM > 0) {
                 tokenCount = tokFn(r)
+            }
+            globalTPMHeld := false
+            if tokenCount > 0 && cfg.GlobalTPM > 0 {
+                if !limiter.AllowTPM(globalTPMKey, cfg.GlobalTPM, tokenCount) {
+                    rollbackGlobalRPM()
+                    limiter.RollbackRPM(keyName, keyCfg.RPM)
+                    slog.Warn("rate limit: global TPM exceeded", "key", keyName, "global_tpm", cfg.GlobalTPM, "tokens", tokenCount)
+                    w.Header().Set("Retry-After", "1")
+                    w.Header().Set("X-RateLimit-Remaining", "0")
+                    http.Error(w, `{"error":{"message":"Rate limit exceeded (global TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+                    return
+                }
+                globalTPMHeld = true
             }
             if tokenCount > 0 && !limiter.AllowTPM(keyName, keyCfg.TPM, tokenCount) {
                 slog.Warn("rate limit: TPM exceeded", "key", keyName, "tpm", keyCfg.TPM, "tokens", tokenCount)
                 // B12 (audit): do not let a TPM rejection also consume an RPM
-                // slot — rollback the timestamp AllowRPM just appended.
+                // slot — rollback the timestamp AllowRPM just appended. #876:
+                // the global RPM/TPM reservations taken above roll back too.
                 limiter.RollbackRPM(keyName, keyCfg.RPM)
+                if globalTPMHeld {
+                    limiter.RollbackTPM(globalTPMKey, cfg.GlobalTPM, tokenCount)
+                }
+                rollbackGlobalRPM()
                 w.Header().Set("Retry-After", "1")
                 w.Header().Set("X-RateLimit-Remaining", "0")
                 http.Error(w, `{"error":{"message":"Rate limit exceeded (TPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
