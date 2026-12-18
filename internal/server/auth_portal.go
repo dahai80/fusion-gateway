@@ -231,6 +231,8 @@ func (s *Server) registerAuthPortalRoutes(mux *http.ServeMux) {
     if rate <= 0 {
         rate = 30
     }
+    cfg.CodeTTLSecs = ttl
+    cfg.RatePerMin = rate
     portal := &authPortal{
         cfg:        cfg,
         identity:   target,
