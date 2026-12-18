@@ -25,6 +25,23 @@ on tag push; this file is the maintained, human-curated counterpart.
 
 ## [0.9.251] - 2026-12-17
 
+## [0.9.254] - 2026-12-18
+
+### Fixed
+
+- **Shadow fair dispatch retains tier admission (`#871` follow-up)**: the
+  #872 guard skipped ordinary/tier local admission whenever a fair queue
+  existed, but a fair queue in `shadow` mode only observes — it does not
+  enforce fairness. Both chat handlers now bypass tier waiting only when
+  fair dispatch is `enforced` (`Engine.LocalFairDispatchEnforced()`),
+  restoring shadow-mode admission capacity on the Anthropic and OpenAI
+  paths.
+- **Race-suite test hygiene**: test-process-only bcrypt hasher
+  (`bcrypt.MinCost`) with the production helper pinned to
+  `bcrypt.DefaultCost` by a direct regression; auth portal TTL/rate
+  settings normalized before the janitor starts; test-owned portal workers
+  stopped; heartbeat throttle state isolated.
+
 ## [0.9.253] - 2026-12-18
 
 ### Fixed
