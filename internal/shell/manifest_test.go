@@ -689,6 +689,80 @@ func TestRegistry_RemoveClearsDynamicHealthForReplacement(t *testing.T) {
     }
 }
 
+func TestRegistry_ProbeIdentityChangeClearsPreviousHealth(t *testing.T) {
+    for _, field := range []string{"health", "upstream", "api_key"} {
+        for _, refresh := range []string{"upsert", "heartbeat"} {
+            t.Run(field+"/"+refresh, func(t *testing.T) {
+                r := NewRegistry(nil, nil, time.Minute)
+                m := validManifest("fusion-replaced")
+                m.Health = "http://127.0.0.1:11493/old-health"
+                if err := r.Upsert(m); err != nil {
+                    t.Fatalf("upsert old: %v", err)
+                }
+                r.RecordHealth(m.ID, false)
+                switch field {
+                case "health":
+                    m.Health = "http://127.0.0.1:11494/new-health"
+                case "upstream":
+                    m.Upstream = "http://127.0.0.1:11494"
+                case "api_key":
+                    m.APIKey = "replacement-key"
+                }
+                if refresh == "upsert" {
+                    if err := r.Upsert(m); err != nil {
+                        t.Fatalf("upsert new: %v", err)
+                    }
+                } else if err := r.HeartbeatWithManifest(m.ID, &m); err != nil {
+                    t.Fatalf("heartbeat new: %v", err)
+                }
+                if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+                    t.Fatalf("old probe result must not describe the changed probe identity: %+v", views)
+                }
+            })
+        }
+    }
+}
+
+func TestRegistry_UnchangedRefreshPreservesHealthObservationAndGeneration(t *testing.T) {
+    for _, retainedCredential := range []bool{false, true} {
+        for _, refresh := range []string{"upsert", "heartbeat"} {
+            t.Run(fmt.Sprintf("retained_credential=%t/%s", retainedCredential, refresh), func(t *testing.T) {
+                m := validManifest("fusion-stable")
+                m.Health = "/healthz"
+                if retainedCredential {
+                    m.APIKey = "retained-key"
+                }
+                r := NewRegistry(nil, nil, time.Minute)
+                if err := r.Upsert(m); err != nil {
+                    t.Fatalf("upsert initial registration: %v", err)
+                }
+                r.RecordHealth(m.ID, false)
+                before := r.List()[0]
+                if before.Status != StatusUnreachable || before.LastHeartbeat.IsZero() {
+                    t.Fatalf("failed observation precondition: %+v", before)
+                }
+                m.APIKey = ""
+                if refresh == "upsert" {
+                    if err := r.Upsert(m); err != nil {
+                        t.Fatalf("unchanged upsert: %v", err)
+                    }
+                } else if err := r.HeartbeatWithManifest(m.ID, &m); err != nil {
+                    t.Fatalf("unchanged heartbeat: %v", err)
+                }
+                after := r.List()[0]
+                if after.Status != before.Status || after.healthGeneration != before.healthGeneration || after.LastHeartbeat.IsZero() {
+                    t.Fatalf("unchanged probe identity must preserve observation and generation: before=%+v after=%+v", before, after)
+                }
+                if retainedCredential {
+                    if key, ok := r.CredentialFor(m.ID); !ok || key != "retained-key" {
+                        t.Fatalf("unchanged refresh lost retained credential: key=%q ok=%v", key, ok)
+                    }
+                }
+            })
+        }
+    }
+}
+
 func TestRegistry_RemoveBuiltinRejected(t *testing.T) {
     r := NewRegistry(nil, nil, time.Second)
     m := validManifest("fusion-admin")

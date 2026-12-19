@@ -71,6 +71,72 @@ func TestReplaceStatic_HealthLifecycle(t *testing.T) {
     }
 }
 
+func TestReplaceStatic_ProbeIdentityChangeClearsPreviousHealth(t *testing.T) {
+    for _, field := range []string{"health", "upstream", "api_key"} {
+        t.Run(field, func(t *testing.T) {
+            m := staticManifest("fusion-mod-a")
+            m.Health = "http://127.0.0.1:11493/old-health"
+            reg := NewRegistry([]config.ShellManifest{m}, nil, 30*time.Second)
+            reg.RecordHealth(m.ID, true)
+            if views := reg.List(); len(views) != 1 || views[0].Status != StatusOnline {
+                t.Fatalf("health observation precondition: %+v", views)
+            }
+            switch field {
+            case "health":
+                m.Health = "http://127.0.0.1:11494/new-health"
+            case "upstream":
+                m.Upstream = "http://127.0.0.1:11494"
+            case "api_key":
+                m.APIKey = "replacement-key"
+            }
+            reg.ReplaceStatic([]config.ShellManifest{m})
+            if views := reg.List(); len(views) != 1 || views[0].Status != StatusOffline {
+                t.Fatalf("old probe identity observation must be cleared: %+v", views)
+            }
+        })
+    }
+}
+
+func TestReplaceStatic_OverlappingDynamicHealthChangeRejectsInFlightResult(t *testing.T) {
+    m := staticManifest("fusion-mod-a")
+    m.Health = "http://127.0.0.1:11493/old-health"
+    reg := NewRegistry([]config.ShellManifest{m}, nil, 30*time.Second)
+    if err := reg.Upsert(m); err != nil {
+        t.Fatalf("upsert: %v", err)
+    }
+    reg.RecordHealth(m.ID, true)
+    views := reg.List()
+    if len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("health observation precondition: %+v", views)
+    }
+    staleGeneration := views[0].healthGeneration
+    m.Health = "http://127.0.0.1:11494/new-health"
+    if err := reg.Upsert(m); err != nil {
+        t.Fatalf("re-upsert with static health authority: %v", err)
+    }
+    reg.RecordHealth(m.ID, true)
+    views = reg.List()
+    if len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("replacement health observation precondition: %+v", views)
+    }
+    staleGeneration = views[0].healthGeneration
+    m.Health = "http://127.0.0.1:11495/final-health"
+    reg.ReplaceStatic([]config.ShellManifest{m})
+    views = reg.List()
+    if len(views) != 1 || views[0].Status != StatusUnreachable {
+        t.Fatalf("old health success must not survive a static target change: %+v", views)
+    }
+    reg.RecordHealth(m.ID, false)
+    reg.RecordHealth(m.ID, true)
+    if generation := reg.List()[0].healthGeneration; generation <= staleGeneration {
+        t.Fatalf("replacement generation = %d, want %d", generation, staleGeneration+1)
+    }
+    reg.RecordHealth(m.ID, true)
+    if views := reg.List(); len(views) != 1 || views[0].Status != StatusUnreachable {
+        t.Fatalf("old in-flight success must not mark replacement reachable: %+v", views)
+    }
+}
+
 // A live dynamic registration keeps precedence over its static fallback
 // entry after a static refresh.
 func TestReplaceStatic_DynamicWins(t *testing.T) {
