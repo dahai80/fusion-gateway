@@ -41,7 +41,8 @@ type ManifestView struct {
     // Unreachable is the host-menu flag (PRD §5.2 greyed-not-removed): any
     // status below online — stale heartbeat (unreachable) or never
     // registered (offline static fallback).
-    Unreachable bool `json:"unreachable"`
+    Unreachable     bool `json:"unreachable"`
+    healthGeneration uint64
 }
 
 type entry struct {
@@ -105,6 +106,9 @@ type Registry struct {
     // manifest id (health.go poller). A static fallback entry with a fresh
     // probe is surfaced online even though no dynamic registration exists.
     lastHealthy map[string]time.Time
+    lastUnhealthy map[string]time.Time
+    lastHealthOK map[string]bool
+    healthGeneration map[string]uint64
     // builtins are gateway-owned manifest ids (the auto-registered
     // fusion-admin, #216). They are dynamic registrations in every other
     // respect, but NOT API-owned: Remove rejects them like static entries
@@ -137,6 +141,9 @@ func NewRegistry(staticFallback []config.ShellManifest, allowlist []string, hear
         heartbeatExpiry: heartbeatExpiry,
         allowlist:       allowlist,
         lastHealthy:     make(map[string]time.Time),
+        lastUnhealthy:   make(map[string]time.Time),
+        lastHealthOK:    make(map[string]bool),
+        healthGeneration: make(map[string]uint64),
         builtins:        make(map[string]struct{}),
         proxyUpstreams:  make(map[string]string),
     }
@@ -658,6 +665,8 @@ func (r *Registry) Remove(id string) error {
         return ErrManifestNotFound
     }
     delete(r.dynamic, id)
+    r.deleteHealthLocked(id)
+    r.healthGeneration[id]++
     r.mu.Unlock()
     // Persist after releasing the lock (same pattern as Upsert): a failed
     // write must not fail the delete — log loudly, the next mutation retries.
@@ -677,17 +686,59 @@ func (r *Registry) Remove(id string) error {
 func (r *Registry) ReplaceStatic(manifests []config.ShellManifest) {
     r.mu.Lock()
     defer r.mu.Unlock()
+    previous := r.staticFallback
     r.staticFallback = manifests
     keep := make(map[string]bool, len(manifests))
     for _, m := range manifests {
         keep[m.ID] = true
     }
-    for id := range r.lastHealthy {
-        if !keep[id] {
-            delete(r.lastHealthy, id)
+    for _, m := range previous {
+        if _, dynamic := r.dynamic[m.ID]; !dynamic && !keep[m.ID] {
+            r.healthGeneration[m.ID]++
+        }
+    }
+    for id := range r.lastHealthOK {
+        if _, dynamic := r.dynamic[id]; !dynamic && !keep[id] {
+            r.deleteHealthLocked(id)
         }
     }
     slog.Info("shell static manifests replaced", "count", len(manifests))
+}
+
+func (r *Registry) HeartbeatExpired(id string, now time.Time) bool {
+    r.mu.RLock()
+    defer r.mu.RUnlock()
+    e, ok := r.dynamic[id]
+    return ok && now.Sub(e.lastHeartbeat) > r.heartbeatExpiry
+}
+
+func (r *Registry) removeIfExpired(id string) (bool, error) {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+    e, ok := r.dynamic[id]
+    if !ok {
+        return false, ErrManifestNotFound
+    }
+    if _, isBuiltin := r.builtins[id]; isBuiltin {
+        return false, ErrManifestStatic
+    }
+    if time.Since(e.lastHeartbeat) <= r.heartbeatExpiry {
+        return false, nil
+    }
+    r.deleteLocked(id)
+    r.healthGeneration[id]++
+    return true, nil
+}
+
+func (r *Registry) deleteLocked(id string) {
+    delete(r.dynamic, id)
+    r.deleteHealthLocked(id)
+}
+
+func (r *Registry) deleteHealthLocked(id string) {
+    delete(r.lastHealthy, id)
+    delete(r.lastUnhealthy, id)
+    delete(r.lastHealthOK, id)
 }
 
 // List returns static fallback entries plus dynamic registrations, each with
@@ -703,6 +754,9 @@ func (r *Registry) List() []ManifestView {
     views := make([]ManifestView, 0, len(r.dynamic)+len(r.staticFallback))
     for _, e := range r.dynamic {
         status := statusOf(e, now, r.heartbeatExpiry)
+        if healthy, observed := r.lastHealthOK[e.manifest.ID]; observed && !healthy {
+            status = StatusUnreachable
+        }
         m := e.manifest
         // #455: taxonomy (category/sort) is a deployment-side decision —
         // the static web_shell.manifests entry is the authority for ids it
@@ -713,6 +767,8 @@ func (r *Registry) List() []ManifestView {
             if s.ID == m.ID {
                 m.Category = s.Category
                 m.Sort = s.Sort
+                m.Entry = s.Entry
+                m.Health = s.Health
                 break
             }
         }
@@ -724,6 +780,7 @@ func (r *Registry) List() []ManifestView {
             LastHeartbeat: e.lastHeartbeat,
             Registered:    true,
             Unreachable:   status != StatusOnline,
+            healthGeneration: r.healthGeneration[m.ID],
         })
     }
     for _, m := range r.staticFallback {
@@ -731,7 +788,11 @@ func (r *Registry) List() []ManifestView {
             continue
         }
         status := StatusOffline
-        if t, ok := r.lastHealthy[m.ID]; ok && now.Sub(t) <= r.heartbeatExpiry {
+        healthyAt, wasHealthy := r.lastHealthy[m.ID]
+        freshSuccess := wasHealthy && now.Sub(healthyAt) <= r.heartbeatExpiry
+        if healthy, observed := r.lastHealthOK[m.ID]; observed && !healthy && freshSuccess {
+            status = StatusUnreachable
+        } else if freshSuccess {
             status = StatusOnline
         }
         m.APIKey = ""
@@ -741,6 +802,7 @@ func (r *Registry) List() []ManifestView {
             Status:        status,
             Registered:    false,
             Unreachable:   status != StatusOnline,
+            healthGeneration: r.healthGeneration[m.ID],
         })
     }
     // #455 MT-2: deterministic sidebar order — explicit `sort` wins
@@ -889,17 +951,38 @@ func extEndpointMatches(endpoint, path string) bool {
     return path == endpoint || strings.HasPrefix(path, endpoint+"/")
 }
 
-// RecordHealth stores a health-probe observation for one manifest id. A
-// failed probe clears the observation so a dead module goes offline on the
-// next list render (A5 recovery path: probe succeeds again -> online).
+// RecordHealth stores both observation timestamps and the latest result.
+// The explicit result breaks ties when consecutive wall-clock readings are
+// equal, while retaining a prior success distinguishes unreachable from a
+// static module that has never passed a health probe.
 func (r *Registry) RecordHealth(id string, healthy bool) {
     r.mu.Lock()
+    generation := r.healthGeneration[id]
+    r.mu.Unlock()
+    r.recordHealth(id, healthy, generation)
+}
+
+// recordHealth rejects observations from a registration generation that has
+// since been removed. A current successful observation refreshes dynamic
+// liveness in the same critical section; a discarded result cannot heartbeat
+// a replacement registration.
+func (r *Registry) recordHealth(id string, healthy bool, generation uint64) bool {
+    r.mu.Lock()
     defer r.mu.Unlock()
-    if healthy {
-        r.lastHealthy[id] = time.Now()
-    } else {
-        delete(r.lastHealthy, id)
+    if generation != r.healthGeneration[id] {
+        return false
     }
+    now := time.Now()
+    r.lastHealthOK[id] = healthy
+    if healthy {
+        r.lastHealthy[id] = now
+        if e, ok := r.dynamic[id]; ok {
+            e.lastHeartbeat = now
+        }
+    } else {
+        r.lastUnhealthy[id] = now
+    }
+    return true
 }
 
 func statusOf(e *entry, now time.Time, expiry time.Duration) Status {
