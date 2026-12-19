@@ -447,14 +447,7 @@ func (h *HealthPoller) pollAll(ctx context.Context) {
         reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
         err := h.probeHealth(reqCtx, healthURL, apiKey)
         cancel()
-        h.registry.RecordHealth(view.ID, err == nil)
-        if err == nil {
-            // A successful probe proves liveness for dynamic registrations
-            // too: nobody else heartbeats them after the initial register,
-            // otherwise a healthy module flips unreachable after
-            // heartbeat_timeout despite a green probe.
-            _ = h.registry.Heartbeat(view.ID)
-        }
+        h.registry.recordHealth(view.ID, err == nil, view.healthGeneration)
         if err != nil {
             slog.Debug("shell module health probe failed", "module", view.ID, "health", view.Health, "error", err)
         }
@@ -487,11 +480,19 @@ func (h *HealthPoller) expireStale(ctx context.Context) {
             // wire; keep it greyed, dropping would flap a half-up module.
             continue
         }
-        if rmErr := h.registry.Remove(view.ID); rmErr != nil {
+        removed, rmErr := h.registry.removeIfExpired(view.ID)
+        if rmErr != nil {
             // Builtins / static entries land here — protected by design.
             slog.Debug("shell stale manifest kept", "module", view.ID, "error", rmErr)
             continue
         }
+        if !removed {
+            continue
+        }
+        if saveErr := h.registry.save(); saveErr != nil {
+            slog.Error("shell manifest registry save failed", "path", h.registry.path, "error", saveErr)
+        }
+        slog.Info("shell manifest removed", "id", view.ID)
         slog.Info("shell stale manifest expired (heartbeat gone, upstream refuses connections)",
             "module", view.ID, "upstream", view.Upstream, "probe_error", err)
     }

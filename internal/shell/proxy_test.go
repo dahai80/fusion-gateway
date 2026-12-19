@@ -4,6 +4,7 @@ import (
     "bufio"
     "context"
     "encoding/json"
+    "fmt"
     "net"
     "net/http"
     "net/http/httptest"
@@ -715,7 +716,7 @@ func TestHealthPoller_RejectsRedirectedHealthEndpoint(t *testing.T) {
 
 func TestHealthPoller_RemovedRegistrationCannotBeProbedStale(t *testing.T) {
     oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-        _, _ = w.Write([]byte("ok"))
+        w.WriteHeader(http.StatusNotFound)
     }))
     defer oldHealth.Close()
     newHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -737,9 +738,236 @@ func TestHealthPoller_RemovedRegistrationCannotBeProbedStale(t *testing.T) {
     if err := r.Upsert(m); err != nil {
         t.Fatalf("upsert replacement: %v", err)
     }
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("old health observation must not survive removal: %+v", views)
+    }
     poller.pollAll(context.Background())
     if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable {
-        t.Fatalf("removed registration's health observation must not survive: %+v", views)
+        t.Fatalf("replacement health probe must report its own failure: %+v", views)
+    }
+}
+
+func TestHealthPoller_InFlightRemovalCannotPolluteReplacement(t *testing.T) {
+    started := make(chan struct{})
+    release := make(chan struct{})
+    oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        close(started)
+        <-release
+        w.WriteHeader(http.StatusNotFound)
+    }))
+    defer oldHealth.Close()
+    r := NewRegistry(nil, nil, 30*time.Second)
+    m := validManifest("fusion-replaced")
+    m.Health = oldHealth.URL
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert old: %v", err)
+    }
+    poller := NewHealthPoller(r, time.Second, "")
+    polled := make(chan struct{})
+    go func() {
+        poller.pollAll(context.Background())
+        close(polled)
+    }()
+    <-started
+    if err := r.Remove(m.ID); err != nil {
+        t.Fatalf("remove old: %v", err)
+    }
+    m.Health = ""
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert replacement: %v", err)
+    }
+    close(release)
+    <-polled
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("in-flight old health result must not pollute replacement: %+v", views)
+    }
+}
+
+func TestHealthPoller_InFlightSuccessCannotHeartbeatReplacement(t *testing.T) {
+    started := make(chan struct{})
+    release := make(chan struct{})
+    oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        close(started)
+        <-release
+        w.WriteHeader(http.StatusOK)
+    }))
+    defer oldHealth.Close()
+    r := NewRegistry(nil, nil, 30*time.Second)
+    m := validManifest("fusion-replaced")
+    m.Health = oldHealth.URL
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert old: %v", err)
+    }
+    poller := NewHealthPoller(r, time.Second, "")
+    polled := make(chan struct{})
+    go func() {
+        poller.pollAll(context.Background())
+        close(polled)
+    }()
+    <-started
+    if err := r.Remove(m.ID); err != nil {
+        t.Fatalf("remove old: %v", err)
+    }
+    m.Health = ""
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert replacement: %v", err)
+    }
+    replacementHeartbeat := r.List()[0].LastHeartbeat
+    time.Sleep(5 * time.Millisecond)
+    close(release)
+    <-polled
+    views := r.List()
+    if len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("replacement must remain registered: %+v", views)
+    }
+    if !views[0].LastHeartbeat.Equal(replacementHeartbeat) {
+        t.Fatalf("discarded successful probe refreshed replacement heartbeat: before=%v after=%v", replacementHeartbeat, views[0].LastHeartbeat)
+    }
+}
+
+func TestHealthPoller_InFlightRemovalCannotPolluteLaterRegistration(t *testing.T) {
+    started := make(chan struct{})
+    release := make(chan struct{})
+    oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        close(started)
+        <-release
+        w.WriteHeader(http.StatusNotFound)
+    }))
+    defer oldHealth.Close()
+    r := NewRegistry(nil, nil, 30*time.Second)
+    m := validManifest("fusion-replaced")
+    m.Health = oldHealth.URL
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert old: %v", err)
+    }
+    poller := NewHealthPoller(r, time.Second, "")
+    polled := make(chan struct{})
+    go func() {
+        poller.pollAll(context.Background())
+        close(polled)
+    }()
+    <-started
+    if err := r.Remove(m.ID); err != nil {
+        t.Fatalf("remove old: %v", err)
+    }
+    close(release)
+    <-polled
+    m.Health = ""
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert replacement: %v", err)
+    }
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("removed registration must not inherit an in-flight result: %+v", views)
+    }
+}
+
+func TestHealthPoller_InFlightStaticRemovalCannotPolluteLaterConfiguration(t *testing.T) {
+    for _, healthy := range []bool{false, true} {
+        t.Run(fmt.Sprintf("healthy=%v", healthy), func(t *testing.T) {
+            started := make(chan struct{})
+            release := make(chan struct{})
+            oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+                close(started)
+                <-release
+                if healthy {
+                    w.WriteHeader(http.StatusOK)
+                    return
+                }
+                w.WriteHeader(http.StatusNotFound)
+            }))
+            defer oldHealth.Close()
+            m := validManifest("fusion-replaced")
+            m.Health = oldHealth.URL
+            r := NewRegistry([]config.ShellManifest{m}, nil, 30*time.Second)
+            poller := NewHealthPoller(r, time.Second, "")
+            polled := make(chan struct{})
+            go func() {
+                poller.pollAll(context.Background())
+                close(polled)
+            }()
+            <-started
+            r.ReplaceStatic(nil)
+            close(release)
+            <-polled
+            r.ReplaceStatic([]config.ShellManifest{validManifest("fusion-replaced")})
+            if views := r.List(); len(views) != 1 || views[0].Status != StatusOffline {
+                t.Fatalf("restored static manifest must not inherit an in-flight result: %+v", views)
+            }
+        })
+    }
+}
+
+func TestHealthPoller_ExpiryDoesNotRemoveRefreshedRegistration(t *testing.T) {
+    started := make(chan struct{})
+    release := make(chan struct{})
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        close(started)
+        <-release
+        w.WriteHeader(http.StatusInternalServerError)
+    }))
+    defer upstream.Close()
+    r := NewRegistry(nil, nil, 30*time.Second)
+    m := validManifest("fusion-refreshed")
+    m.Upstream = upstream.URL
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert: %v", err)
+    }
+    r.mu.Lock()
+    r.dynamic[m.ID].lastHeartbeat = time.Now().Add(-time.Minute)
+    r.mu.Unlock()
+    poller := NewHealthPoller(r, time.Second, "")
+    expired := make(chan struct{})
+    go func() {
+        poller.expireStale(context.Background())
+        close(expired)
+    }()
+    <-started
+    if err := r.Heartbeat(m.ID); err != nil {
+        t.Fatalf("heartbeat: %v", err)
+    }
+    close(release)
+    <-expired
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("fresh heartbeat must prevent an in-flight expiry removal: %+v", views)
+    }
+}
+
+func TestHealthPoller_InFlightExpiryCannotRemoveReplacement(t *testing.T) {
+    started := make(chan struct{})
+    release := make(chan struct{})
+    oldUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        close(started)
+        <-release
+        w.WriteHeader(http.StatusInternalServerError)
+    }))
+    defer oldUpstream.Close()
+    r := NewRegistry(nil, nil, 30*time.Second)
+    m := validManifest("fusion-replaced")
+    m.Upstream = oldUpstream.URL
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert old: %v", err)
+    }
+    r.mu.Lock()
+    r.dynamic[m.ID].lastHeartbeat = time.Now().Add(-time.Minute)
+    r.mu.Unlock()
+    poller := NewHealthPoller(r, time.Second, "")
+    expired := make(chan struct{})
+    go func() {
+        poller.expireStale(context.Background())
+        close(expired)
+    }()
+    <-started
+    if err := r.Remove(m.ID); err != nil {
+        t.Fatalf("remove old: %v", err)
+    }
+    m.Upstream = "http://127.0.0.1:2"
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert replacement: %v", err)
+    }
+    close(release)
+    <-expired
+    if views := r.List(); len(views) != 1 || views[0].Upstream != m.Upstream || views[0].Status != StatusOnline {
+        t.Fatalf("old in-flight expiry must not remove replacement: %+v", views)
     }
 }
 

@@ -656,6 +656,22 @@ func TestRegistry_Remove(t *testing.T) {
     }
 }
 
+func TestRegistry_LatestHealthObservationWinsAtEqualTimestamp(t *testing.T) {
+    r := NewRegistry([]config.ShellManifest{validManifest("fusion-static")}, nil, time.Minute)
+    observedAt := time.Now()
+    r.RecordHealth("fusion-static", true)
+    r.lastHealthy["fusion-static"] = observedAt
+    r.RecordHealth("fusion-static", false)
+    r.lastUnhealthy["fusion-static"] = observedAt
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable {
+        t.Fatalf("latest failed observation must win when clock readings are equal: %+v", views)
+    }
+    r.RecordHealth("fusion-static", true)
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("successful recovery must clear the failed observation: %+v", views)
+    }
+}
+
 func TestRegistry_RemoveClearsDynamicHealthForReplacement(t *testing.T) {
     r := NewRegistry(nil, nil, time.Minute)
     if err := r.Upsert(validManifest("fusion-replaced")); err != nil {
