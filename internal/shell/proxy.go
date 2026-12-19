@@ -358,7 +358,13 @@ func NewHealthPoller(registry *Registry, interval time.Duration, baseOrigin stri
         registry:   registry,
         interval:   interval,
         baseOrigin: strings.TrimSuffix(strings.TrimSpace(baseOrigin), "/"),
-        client:     &http.Client{Transport: httpx.TransportForBackend(bc), Timeout: 5 * time.Second},
+        client: &http.Client{
+            Transport: httpx.TransportForBackend(bc),
+            Timeout:   5 * time.Second,
+            CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+                return http.ErrUseLastResponse
+            },
+        },
     }
 }
 

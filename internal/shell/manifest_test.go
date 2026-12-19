@@ -656,6 +656,23 @@ func TestRegistry_Remove(t *testing.T) {
     }
 }
 
+func TestRegistry_RemoveClearsDynamicHealthForReplacement(t *testing.T) {
+    r := NewRegistry(nil, nil, time.Minute)
+    if err := r.Upsert(validManifest("fusion-replaced")); err != nil {
+        t.Fatalf("upsert old: %v", err)
+    }
+    r.RecordHealth("fusion-replaced", false)
+    if err := r.Remove("fusion-replaced"); err != nil {
+        t.Fatalf("remove old: %v", err)
+    }
+    if err := r.Upsert(validManifest("fusion-replaced")); err != nil {
+        t.Fatalf("upsert replacement: %v", err)
+    }
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("removed registration health must not mark replacement unreachable: %+v", views)
+    }
+}
+
 func TestRegistry_RemoveBuiltinRejected(t *testing.T) {
     r := NewRegistry(nil, nil, time.Second)
     m := validManifest("fusion-admin")

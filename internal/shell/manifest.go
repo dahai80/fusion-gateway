@@ -660,6 +660,8 @@ func (r *Registry) Remove(id string) error {
         return ErrManifestNotFound
     }
     delete(r.dynamic, id)
+    delete(r.lastHealthy, id)
+    delete(r.lastUnhealthy, id)
     r.mu.Unlock()
     // Persist after releasing the lock (same pattern as Upsert): a failed
     // write must not fail the delete — log loudly, the next mutation retries.
@@ -754,6 +756,9 @@ func (r *Registry) List() []ManifestView {
         status := StatusOffline
         if t, ok := r.lastHealthy[m.ID]; ok && now.Sub(t) <= r.heartbeatExpiry {
             status = StatusOnline
+            if unhealthyAt, failed := r.lastUnhealthy[m.ID]; failed && unhealthyAt.After(t) {
+                status = StatusUnreachable
+            }
         }
         m.APIKey = ""
         m.Category = normalizeCategory(m.ID, m.Category)
@@ -910,19 +915,17 @@ func extEndpointMatches(endpoint, path string) bool {
     return path == endpoint || strings.HasPrefix(path, endpoint+"/")
 }
 
-// RecordHealth stores a health-probe observation for one manifest id. A
-// failed probe clears the observation so a dead module goes offline on the
-// next list render (A5 recovery path: probe succeeds again -> online).
+// RecordHealth stores the newest health-probe observations for one manifest
+// id. Keep both timestamps: a failed probe after a success is unreachable,
+// while a never-successful static fallback remains offline. A later success
+// makes the module online again.
 func (r *Registry) RecordHealth(id string, healthy bool) {
     r.mu.Lock()
     defer r.mu.Unlock()
-    now := time.Now()
     if healthy {
-        r.lastHealthy[id] = now
-        delete(r.lastUnhealthy, id)
+        r.lastHealthy[id] = time.Now()
     } else {
-        delete(r.lastHealthy, id)
-        r.lastUnhealthy[id] = now
+        r.lastUnhealthy[id] = time.Now()
     }
 }
 

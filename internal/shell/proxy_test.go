@@ -673,6 +673,76 @@ func TestHealthPoller_SameOriginHealthPreservesEscapedPathAndQuery(t *testing.T)
     }
 }
 
+func TestHealthPoller_StaticOnlyRejectsUnhealthyObservation(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        w.WriteHeader(http.StatusNotFound)
+        _, _ = w.Write([]byte(`{"detail":"Not Found"}`))
+    }))
+    defer upstream.Close()
+    m := validManifest("fusion-static-unhealthy")
+    m.Health = upstream.URL
+    r := NewRegistry([]config.ShellManifest{m}, nil, 30*time.Second)
+    r.RecordHealth(m.ID, true)
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("test setup must start online: %+v", views)
+    }
+    NewHealthPoller(r, time.Second, "").pollAll(context.Background())
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable || !views[0].Unreachable {
+        t.Fatalf("static health failure must not report online: %+v", views)
+    }
+}
+
+func TestHealthPoller_RejectsRedirectedHealthEndpoint(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if r.URL.Path == "/health" {
+            http.Redirect(w, r, "/login", http.StatusFound)
+            return
+        }
+        _, _ = w.Write([]byte("ok"))
+    }))
+    defer upstream.Close()
+    m := validManifest("fusion-redirected")
+    m.Health = upstream.URL + "/health"
+    r := NewRegistry(nil, nil, 30*time.Second)
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert: %v", err)
+    }
+    NewHealthPoller(r, time.Second, "").pollAll(context.Background())
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable {
+        t.Fatalf("redirect to an unrelated successful page must not be online: %+v", views)
+    }
+}
+
+func TestHealthPoller_RemovedRegistrationCannotBeProbedStale(t *testing.T) {
+    oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        _, _ = w.Write([]byte("ok"))
+    }))
+    defer oldHealth.Close()
+    newHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        w.WriteHeader(http.StatusNotFound)
+    }))
+    defer newHealth.Close()
+    r := NewRegistry(nil, nil, 30*time.Second)
+    m := validManifest("fusion-replaced")
+    m.Health = oldHealth.URL
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert old: %v", err)
+    }
+    poller := NewHealthPoller(r, time.Second, "")
+    poller.pollAll(context.Background())
+    if err := r.Remove(m.ID); err != nil {
+        t.Fatalf("remove old: %v", err)
+    }
+    m.Health = newHealth.URL
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert replacement: %v", err)
+    }
+    poller.pollAll(context.Background())
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable {
+        t.Fatalf("removed registration's health observation must not survive: %+v", views)
+    }
+}
+
 func TestHealthPoller_FreshUnhealthyRegistrationSurvivesExpiry(t *testing.T) {
     upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
         w.WriteHeader(http.StatusNotFound)
