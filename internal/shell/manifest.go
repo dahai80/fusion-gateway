@@ -105,6 +105,7 @@ type Registry struct {
     // manifest id (health.go poller). A static fallback entry with a fresh
     // probe is surfaced online even though no dynamic registration exists.
     lastHealthy map[string]time.Time
+    lastUnhealthy map[string]time.Time
     // builtins are gateway-owned manifest ids (the auto-registered
     // fusion-admin, #216). They are dynamic registrations in every other
     // respect, but NOT API-owned: Remove rejects them like static entries
@@ -137,6 +138,7 @@ func NewRegistry(staticFallback []config.ShellManifest, allowlist []string, hear
         heartbeatExpiry: heartbeatExpiry,
         allowlist:       allowlist,
         lastHealthy:     make(map[string]time.Time),
+        lastUnhealthy:   make(map[string]time.Time),
         builtins:        make(map[string]struct{}),
         proxyUpstreams:  make(map[string]string),
     }
@@ -683,11 +685,23 @@ func (r *Registry) ReplaceStatic(manifests []config.ShellManifest) {
         keep[m.ID] = true
     }
     for id := range r.lastHealthy {
-        if !keep[id] {
+        if _, dynamic := r.dynamic[id]; !dynamic && !keep[id] {
             delete(r.lastHealthy, id)
         }
     }
+    for id := range r.lastUnhealthy {
+        if _, dynamic := r.dynamic[id]; !dynamic && !keep[id] {
+            delete(r.lastUnhealthy, id)
+        }
+    }
     slog.Info("shell static manifests replaced", "count", len(manifests))
+}
+
+func (r *Registry) HeartbeatExpired(id string, now time.Time) bool {
+    r.mu.RLock()
+    defer r.mu.RUnlock()
+    e, ok := r.dynamic[id]
+    return ok && now.Sub(e.lastHeartbeat) > r.heartbeatExpiry
 }
 
 // List returns static fallback entries plus dynamic registrations, each with
@@ -703,6 +717,11 @@ func (r *Registry) List() []ManifestView {
     views := make([]ManifestView, 0, len(r.dynamic)+len(r.staticFallback))
     for _, e := range r.dynamic {
         status := statusOf(e, now, r.heartbeatExpiry)
+        if unhealthyAt, failed := r.lastUnhealthy[e.manifest.ID]; failed {
+            if healthyAt, ok := r.lastHealthy[e.manifest.ID]; !ok || unhealthyAt.After(healthyAt) {
+                status = StatusUnreachable
+            }
+        }
         m := e.manifest
         // #455: taxonomy (category/sort) is a deployment-side decision —
         // the static web_shell.manifests entry is the authority for ids it
@@ -713,6 +732,8 @@ func (r *Registry) List() []ManifestView {
             if s.ID == m.ID {
                 m.Category = s.Category
                 m.Sort = s.Sort
+                m.Entry = s.Entry
+                m.Health = s.Health
                 break
             }
         }
@@ -895,10 +916,13 @@ func extEndpointMatches(endpoint, path string) bool {
 func (r *Registry) RecordHealth(id string, healthy bool) {
     r.mu.Lock()
     defer r.mu.Unlock()
+    now := time.Now()
     if healthy {
-        r.lastHealthy[id] = time.Now()
+        r.lastHealthy[id] = now
+        delete(r.lastUnhealthy, id)
     } else {
         delete(r.lastHealthy, id)
+        r.lastUnhealthy[id] = now
     }
 }
 

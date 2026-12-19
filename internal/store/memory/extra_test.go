@@ -879,8 +879,8 @@ func TestTeamsStore_AddCost_MissingTeam(t *testing.T) {
 func TestTeamsStore_CheckQuota_MissingTeam(t *testing.T) {
     s := NewTeamsStore()
     _, _, ok := s.CheckQuota("nonexistent")
-    if ok {
-        t.Fatal("expected false for missing team")
+    if !ok {
+        t.Fatal("missing team has no quota cap and must not read as exhausted")
     }
 }
 

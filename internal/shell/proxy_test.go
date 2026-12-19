@@ -553,6 +553,145 @@ func TestProxy_TransportCachePerUpstream(t *testing.T) {
     }
 }
 
+func TestHealthPoller_RejectsNon2xxAndWrongPayload(t *testing.T) {
+    cases := []struct {
+        name string
+        code int
+        body string
+    }{
+        {"not found", http.StatusNotFound, `{"detail":"Not Found"}`},
+        {"unauthorized", http.StatusUnauthorized, `{"code":"session_required"}`},
+        {"arbitrary html", http.StatusOK, `<html><title>unrelated service</title></html>`},
+        {"error json", http.StatusOK, `{"detail":"Not Found"}`},
+        {"unhealthy json", http.StatusOK, `{"status":"unhealthy"}`},
+    }
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+                w.WriteHeader(tc.code)
+                _, _ = w.Write([]byte(tc.body))
+            }))
+            defer upstream.Close()
+            m := validManifest("fusion-unhealthy")
+            m.Health = upstream.URL
+            r := NewRegistry(nil, nil, 30*time.Second)
+            if err := r.Upsert(m); err != nil {
+                t.Fatalf("upsert: %v", err)
+            }
+            NewHealthPoller(r, time.Second, "").pollAll(context.Background())
+            views := r.List()
+            if len(views) != 1 || views[0].Status != StatusUnreachable || !views[0].Unreachable {
+                t.Fatalf("invalid health response must not report online: %+v", views)
+            }
+            if err := r.Heartbeat(m.ID); err != nil {
+                t.Fatalf("heartbeat: %v", err)
+            }
+            if view := r.List()[0]; view.Status != StatusUnreachable {
+                t.Fatalf("fresh heartbeat must not erase failed health observation: %s", view.Status)
+            }
+        })
+    }
+}
+
+func TestHealthPoller_AcceptsRecognizedHealthPayloads(t *testing.T) {
+    for _, body := range []string{"", "ok", `{"status":"ok"}`, `{"status":"healthy"}`, `{"status":"degraded"}`} {
+        upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+            _, _ = w.Write([]byte(body))
+        }))
+        m := validManifest("fusion-healthy")
+        m.Health = upstream.URL
+        r := NewRegistry(nil, nil, 30*time.Second)
+        if err := r.Upsert(m); err != nil {
+            t.Fatalf("upsert: %v", err)
+        }
+        NewHealthPoller(r, time.Second, "").pollAll(context.Background())
+        if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+            t.Errorf("body %q must be online: %+v", body, views)
+        }
+        upstream.Close()
+    }
+}
+
+func TestHealthPoller_SameOriginShellHealthUsesDirectUpstreamCredential(t *testing.T) {
+    var gotPath, gotAuth string
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        gotPath = r.URL.Path
+        gotAuth = r.Header.Get("Authorization")
+        _, _ = w.Write([]byte(`{"status":"ok"}`))
+    }))
+    defer upstream.Close()
+    gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        w.WriteHeader(http.StatusUnauthorized)
+        _, _ = w.Write([]byte(`{"code":"session_required"}`))
+    }))
+    defer gateway.Close()
+    m := validManifest("fusion-agent-studio")
+    m.Health = "/shell/fusion-agent-studio/v1/health"
+    m.Upstream = upstream.URL
+    r := NewRegistry(nil, nil, 30*time.Second)
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert: %v", err)
+    }
+    poller := NewHealthPoller(r, time.Second, gateway.URL)
+    poller.SetUpstreamResolver(func(string) (string, string) { return upstream.URL, "module-secret" })
+    poller.pollAll(context.Background())
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("same-origin health must bypass public shell auth via direct upstream: %+v", views)
+    }
+    if gotPath != "/v1/health" || gotAuth != "Bearer module-secret" {
+        t.Fatalf("path=%q auth=%q", gotPath, gotAuth)
+    }
+}
+
+func TestHealthPoller_SameOriginHealthPreservesEscapedPathAndQuery(t *testing.T) {
+    var gotEscapedPath, gotQuery string
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        gotEscapedPath = r.URL.EscapedPath()
+        gotQuery = r.URL.RawQuery
+        _, _ = w.Write([]byte(`{"status":"ok"}`))
+    }))
+    defer upstream.Close()
+    gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        w.WriteHeader(http.StatusUnauthorized)
+    }))
+    defer gateway.Close()
+    m := validManifest("fusion-escaped")
+    m.Health = "/shell/fusion-escaped/v1/health/a%20b/c%2Fd?probe=full"
+    m.Upstream = upstream.URL
+    r := NewRegistry(nil, nil, 30*time.Second)
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert: %v", err)
+    }
+    poller := NewHealthPoller(r, time.Second, gateway.URL)
+    poller.SetUpstreamResolver(func(string) (string, string) { return upstream.URL, "" })
+    poller.pollAll(context.Background())
+    if gotEscapedPath != "/v1/health/a%20b/c%2Fd" || gotQuery != "probe=full" {
+        t.Fatalf("escaped path=%q query=%q", gotEscapedPath, gotQuery)
+    }
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+        t.Fatalf("escaped health path must retain the recognized response: %+v", views)
+    }
+}
+
+func TestHealthPoller_FreshUnhealthyRegistrationSurvivesExpiry(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+        w.WriteHeader(http.StatusNotFound)
+        _, _ = w.Write([]byte(`{"detail":"Not Found"}`))
+    }))
+    defer upstream.Close()
+    m := validManifest("fusion-fresh")
+    m.Health = upstream.URL + "/health"
+    m.Upstream = upstream.URL
+    r := NewRegistry(nil, nil, 30*time.Second)
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert: %v", err)
+    }
+    NewHealthPoller(r, time.Second, "").pollAll(context.Background())
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable {
+        t.Fatalf("fresh unhealthy registration must stay listed as unreachable: %+v", views)
+    }
+}
+
 func TestHealthPoller_ExpiresStaleRefusedRegistration(t *testing.T) {
     // #276: dynamic registration whose heartbeat expired AND whose upstream
     // refuses connections must be dropped from the registry — not served as

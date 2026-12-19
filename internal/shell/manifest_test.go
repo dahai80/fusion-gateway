@@ -107,6 +107,47 @@ func TestRegistry_StaticFallbackHealthProbeFlipsOnline(t *testing.T) {
     }
 }
 
+func TestRegistry_StaticEntryAndHealthStayAuthoritative(t *testing.T) {
+    staticM := validManifest("fusion-design")
+    staticM.Entry = "/shell/fusion-design/"
+    staticM.Health = "http://127.0.0.1:11493/api/health"
+    dynamicM := validManifest("fusion-design")
+    dynamicM.Entry = "/shell/fusion-design/workbench.html"
+    dynamicM.Health = "http://127.0.0.1:9999/health"
+    r := NewRegistry([]config.ShellManifest{staticM}, nil, 30*time.Second)
+    if err := r.Upsert(dynamicM); err != nil {
+        t.Fatalf("upsert: %v", err)
+    }
+    views := r.List()
+    if len(views) != 1 || views[0].Entry != staticM.Entry || views[0].Health != staticM.Health {
+        t.Fatalf("static deployment fields must win: entry=%q health=%q", views[0].Entry, views[0].Health)
+    }
+    dynamicOnly := validManifest("fusion-other")
+    dynamicOnly.Entry = "/shell/fusion-other/workbench.html"
+    if err := r.Upsert(dynamicOnly); err != nil {
+        t.Fatalf("upsert dynamic-only: %v", err)
+    }
+    for _, view := range r.List() {
+        if view.ID == dynamicOnly.ID && view.Entry != dynamicOnly.Entry {
+            t.Fatalf("dynamic-only entry must not be changed: %q", view.Entry)
+        }
+    }
+}
+
+func TestRegistry_DynamicHealthObservationSurvivesStaticReload(t *testing.T) {
+    r := NewRegistry(nil, nil, 30*time.Second)
+    if err := r.Upsert(validManifest("fusion-dynamic")); err != nil {
+        t.Fatalf("upsert: %v", err)
+    }
+    r.RecordHealth("fusion-dynamic", true)
+    r.ReplaceStatic([]config.ShellManifest{validManifest("fusion-static")})
+    for _, view := range r.List() {
+        if view.ID == "fusion-dynamic" && view.Status != StatusOnline {
+            t.Fatalf("dynamic-only health observation lost on static reload: %+v", view)
+        }
+    }
+}
+
 func TestRegistry_UpsertValidation(t *testing.T) {
     r := NewRegistry(nil, nil, time.Second)
     cases := []struct {

@@ -296,7 +296,7 @@ func (s *TeamsStore) CheckQuota(teamID string) (float64, float64, bool) {
     defer s.mu.RUnlock()
     team, exists := s.teams[teamID]
     if !exists {
-        return 0, 0, false
+        return 0, 0, true
     }
     if team.QuotaUsed >= team.QuotaLimit {
         return team.QuotaLimit, team.QuotaUsed, false
