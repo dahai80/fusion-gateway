@@ -961,8 +961,8 @@ func TestHealthPoller_InFlightManifestRefreshCannotPolluteNewHealthTarget(t *tes
                 time.Sleep(5 * time.Millisecond)
                 close(release)
                 <-polled
-                if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline || !views[0].LastHeartbeat.Equal(replacementHeartbeat) {
-                    t.Fatalf("old in-flight result must not describe the refreshed registration: %+v", views)
+                if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable || !views[0].LastHeartbeat.Equal(replacementHeartbeat) {
+                    t.Fatalf("changed health target must wait for a current probe: %+v", views)
                 }
             })
         }

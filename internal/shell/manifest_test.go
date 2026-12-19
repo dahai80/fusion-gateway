@@ -715,8 +715,8 @@ func TestRegistry_ProbeIdentityChangeClearsPreviousHealth(t *testing.T) {
                 } else if err := r.HeartbeatWithManifest(m.ID, &m); err != nil {
                     t.Fatalf("heartbeat new: %v", err)
                 }
-                if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
-                    t.Fatalf("old probe result must not describe the changed probe identity: %+v", views)
+                if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable {
+                    t.Fatalf("changed health target must require a fresh successful probe: %+v", views)
                 }
             })
         }

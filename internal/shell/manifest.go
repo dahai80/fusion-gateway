@@ -144,6 +144,7 @@ func NewRegistry(staticFallback []config.ShellManifest, allowlist []string, hear
         lastHealthy:     make(map[string]time.Time),
         lastUnhealthy:   make(map[string]time.Time),
         lastHealthOK:    make(map[string]bool),
+        healthVerificationRequired: make(map[string]bool),
         healthGeneration: make(map[string]uint64),
         builtins:        make(map[string]struct{}),
         proxyUpstreams:  make(map[string]string),
@@ -710,13 +711,11 @@ func (r *Registry) ReplaceStatic(manifests []config.ShellManifest) {
         }
     }
     for id, current := range keep {
-        if _, existed := previousByID[id]; !existed {
-            if _, dynamic := r.dynamic[id]; dynamic {
-                r.invalidateHealthLocked(id)
-            }
+        _, existed := previousByID[id]
+        if existed || current.Health == "" {
             continue
         }
-        if dynamic, ok := r.dynamic[id]; ok && probeIdentityChanged(dynamic.manifest, current) {
+        if dynamic, ok := r.dynamic[id]; ok && dynamic.manifest.Health != current.Health {
             r.invalidateHealthLocked(id)
         }
     }
@@ -761,6 +760,7 @@ func (r *Registry) deleteHealthLocked(id string) {
 
 func (r *Registry) invalidateHealthLocked(id string) {
     r.deleteHealthLocked(id)
+    r.healthVerificationRequired[id] = true
     r.healthGeneration[id]++
 }
 
@@ -798,6 +798,9 @@ func (r *Registry) List() []ManifestView {
                 m.Health = s.Health
                 break
             }
+        }
+        if (strings.HasPrefix(m.Health, "http://") || strings.HasPrefix(m.Health, "https://") || strings.HasPrefix(m.Health, "/shell/")) && r.healthVerificationRequired[m.ID] {
+            status = StatusUnreachable
         }
         m.APIKey = ""
         m.Category = normalizeCategory(m.ID, m.Category)
@@ -1001,6 +1004,7 @@ func (r *Registry) recordHealth(id string, healthy bool, generation uint64) bool
         return false
     }
     now := time.Now()
+    delete(r.healthVerificationRequired, id)
     r.lastHealthOK[id] = healthy
     if healthy {
         r.lastHealthy[id] = now
