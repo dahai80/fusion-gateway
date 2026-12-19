@@ -10,8 +10,10 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3987,12 +3989,29 @@ func validate(cfg *Config) error {
 	return nil
 }
 
+func homeDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err == nil {
+		return home, nil
+	}
+	uid := os.Getuid()
+	current, currentErr := user.LookupId(strconv.Itoa(uid))
+	if currentErr != nil {
+		return "", fmt.Errorf("resolve home directory: %w; uid %d account lookup: %v", err, uid, currentErr)
+	}
+	if current.HomeDir == "" {
+		return "", fmt.Errorf("resolve home directory: %w; uid %d account has empty home dir", err, uid)
+	}
+	slog.Info("expandPath: resolved home via account database", "uid", uid, "home", current.HomeDir)
+	return current.HomeDir, nil
+}
+
 func ExpandPath(p string) string {
 	if p == "" {
 		return ""
 	}
 	if strings.HasPrefix(p, "~"+string(filepath.Separator)) {
-		home, err := os.UserHomeDir()
+		home, err := homeDir()
 		if err != nil {
 			slog.Warn("expandPath: cannot resolve home dir, returning path as-is", "path", p, "error", err)
 			return p
@@ -4000,8 +4019,9 @@ func ExpandPath(p string) string {
 		return filepath.Join(home, p[2:])
 	}
 	if p == "~" {
-		home, err := os.UserHomeDir()
+		home, err := homeDir()
 		if err != nil {
+			slog.Warn("expandPath: cannot resolve home dir, returning path as-is", "path", p, "error", err)
 			return p
 		}
 		return home
