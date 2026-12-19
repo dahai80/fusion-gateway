@@ -1669,7 +1669,7 @@ store:
 ```
 
 - **Scope**: admin CRUD on API keys, channels, teams/orgs, and key↔team bindings are flushed to JSON files (`keys.json`, `channels.json`, `teams.json`) on each mutation, and reloaded on boot. **Excluded**: `AddCost` (per-request high-frequency usage/billing) and logs/analytics (ring-buffer, regenerable from logs) — persisting these would write disk on every inference request.
-- **`~` expansion**: `~/x` resolves against the user home dir (`os.UserHomeDir`); absolute paths pass through. Insensitive to the process working directory, so launchd-managed deployments work.
+- **`~` expansion**: `~/x` resolves against the user home dir (`os.UserHomeDir`); when `HOME` is unset (e.g. systemd units without `Environment=HOME`), it falls back to the current UID's home from the account database (`os/user.LookupId`). Absolute paths pass through. Insensitive to the process working directory, so launchd- and systemd-managed deployments work. If home cannot be resolved, the raw `~`-prefixed path is kept and the dependent route is skipped (fail-closed).
 - **Atomic writes**: each file is written via temp-file + `fsync` + `rename`, so a crash mid-write cannot corrupt `keys.json` (critical for credentials). Files are mode `0o600`, the data dir `0o700`.
 - **Corruption tolerance**: a malformed JSON file is logged and skipped — that sub-store starts empty rather than crashing the gateway.
 - **Redis backend**: not applicable (Redis provides its own persistence); `data_dir` is ignored when `backend: redis`.
