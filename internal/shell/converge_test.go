@@ -34,6 +34,24 @@ func Test669_ConvergeCredential_SwapsFailedDynamicKey(t *testing.T) {
     }
 }
 
+func Test669_ConvergeCredential_InvalidatesInFlightHealth(t *testing.T) {
+    r := NewRegistry(nil, []string{"http://127.0.0.1:11432"}, time.Second)
+    m := validManifest("fusion-security")
+    m.Upstream = "http://127.0.0.1:11454"
+    m.Health = "http://127.0.0.1:11454/health"
+    m.APIKey = "stale-issued-key"
+    if err := r.Upsert(m); err != nil {
+        t.Fatalf("upsert failed: %v", err)
+    }
+    generation := r.List()[0].healthGeneration
+    if !r.ConvergeCredential("fusion-security", "stale-issued-key", "static-key") {
+        t.Fatal("converge should succeed when failedKey is authoritative")
+    }
+    if r.recordHealth("fusion-security", true, generation) {
+        t.Fatal("old in-flight health result must not describe the replacement credential")
+    }
+}
+
 func Test669_ConvergeCredential_GuardsReject(t *testing.T) {
     r := NewRegistry(nil, []string{"http://127.0.0.1:11432"}, time.Second)
     m := validManifest("fusion-security")

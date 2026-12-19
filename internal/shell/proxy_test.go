@@ -115,7 +115,7 @@ func TestHealthPoller_RecordsObservations(t *testing.T) {
     var hits atomic.Int64
     upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
         hits.Add(1)
-        w.WriteHeader(http.StatusOK)
+        _, _ = w.Write([]byte("ok"))
     }))
     defer upstream.Close()
 
@@ -187,7 +187,7 @@ func TestHealthPoller_ResolvesRelativeHealthAgainstBaseOrigin(t *testing.T) {
     var hits atomic.Int64
     upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
         hits.Add(1)
-        w.WriteHeader(http.StatusOK)
+        _, _ = w.Write([]byte("ok"))
     }))
     defer upstream.Close()
 
@@ -562,6 +562,15 @@ func TestHealthPoller_RejectsNon2xxAndWrongPayload(t *testing.T) {
     }{
         {"not found", http.StatusNotFound, `{"detail":"Not Found"}`},
         {"unauthorized", http.StatusUnauthorized, `{"code":"session_required"}`},
+        {"empty body", http.StatusOK, ""},
+        {"whitespace body", http.StatusOK, "  \n"},
+        {"wrong service identity", http.StatusOK, `{"service":"unrelated-service","version":"1.0.0"}`},
+        {"wrong service overrides healthy fields", http.StatusOK, `{"service":"unrelated-service","ok":true,"status":"healthy"}`},
+        {"recognized service cannot override unhealthy status", http.StatusOK, `{"service":"fusion-design-server","status":"unhealthy"}`},
+        {"recognized service cannot override false boolean", http.StatusOK, `{"service":"fusion-design-server","ok":false,"status":"healthy"}`},
+        {"explicit unhealthy boolean", http.StatusOK, `{"ok":false,"status":"ok"}`},
+        {"true boolean cannot override unhealthy status", http.StatusOK, `{"ok":true,"status":"unhealthy"}`},
+        {"true boolean cannot override error status", http.StatusOK, `{"ok":true,"status":"error"}`},
         {"arbitrary html", http.StatusOK, `<html><title>unrelated service</title></html>`},
         {"error json", http.StatusOK, `{"detail":"Not Found"}`},
         {"unhealthy json", http.StatusOK, `{"status":"unhealthy"}`},
@@ -595,7 +604,16 @@ func TestHealthPoller_RejectsNon2xxAndWrongPayload(t *testing.T) {
 }
 
 func TestHealthPoller_AcceptsRecognizedHealthPayloads(t *testing.T) {
-    for _, body := range []string{"", "ok", `{"status":"ok"}`, `{"status":"healthy"}`, `{"status":"degraded"}`} {
+    for _, body := range []string{
+        "ok",
+        `{"status":"ok"}`,
+        `{"status":"healthy"}`,
+        `{"status":"degraded"}`,
+        `{"service":"fusion-design-server","version":"0.1.0","sessions":0,"mlx":{"probed":false}}`,
+        `{"service":"fusion-design-server","ok":true,"status":"healthy"}`,
+        `{"ok":true}`,
+        `{"ok":true,"status":"   "}`,
+    } {
         upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
             _, _ = w.Write([]byte(body))
         }))
@@ -789,7 +807,7 @@ func TestHealthPoller_InFlightSuccessCannotHeartbeatReplacement(t *testing.T) {
     oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
         close(started)
         <-release
-        w.WriteHeader(http.StatusOK)
+        _, _ = w.Write([]byte("ok"))
     }))
     defer oldHealth.Close()
     r := NewRegistry(nil, nil, 30*time.Second)
@@ -870,7 +888,7 @@ func TestHealthPoller_InFlightStaticRemovalCannotPolluteLaterConfiguration(t *te
                 close(started)
                 <-release
                 if healthy {
-                    w.WriteHeader(http.StatusOK)
+                    _, _ = w.Write([]byte("ok"))
                     return
                 }
                 w.WriteHeader(http.StatusNotFound)
@@ -892,6 +910,97 @@ func TestHealthPoller_InFlightStaticRemovalCannotPolluteLaterConfiguration(t *te
             r.ReplaceStatic([]config.ShellManifest{validManifest("fusion-replaced")})
             if views := r.List(); len(views) != 1 || views[0].Status != StatusOffline {
                 t.Fatalf("restored static manifest must not inherit an in-flight result: %+v", views)
+            }
+        })
+    }
+}
+
+func TestHealthPoller_InFlightManifestRefreshCannotPolluteNewHealthTarget(t *testing.T) {
+    for _, healthy := range []bool{false, true} {
+        for _, refresh := range []string{"upsert", "heartbeat"} {
+            t.Run(fmt.Sprintf("healthy=%v/refresh=%s", healthy, refresh), func(t *testing.T) {
+                started := make(chan struct{})
+                release := make(chan struct{})
+                oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+                    close(started)
+                    <-release
+                    if healthy {
+                        _, _ = w.Write([]byte("ok"))
+                        return
+                    }
+                    w.WriteHeader(http.StatusNotFound)
+                }))
+                defer oldHealth.Close()
+                r := NewRegistry(nil, nil, 30*time.Second)
+                m := validManifest("fusion-replaced")
+                m.Health = oldHealth.URL
+                if err := r.Upsert(m); err != nil {
+                    t.Fatalf("upsert old: %v", err)
+                }
+                if healthy {
+                    r.RecordHealth(m.ID, false)
+                } else {
+                    r.RecordHealth(m.ID, true)
+                }
+                poller := NewHealthPoller(r, time.Second, "")
+                polled := make(chan struct{})
+                go func() {
+                    poller.pollAll(context.Background())
+                    close(polled)
+                }()
+                <-started
+                m.Health = "http://127.0.0.1:1/new-health"
+                if refresh == "upsert" {
+                    if err := r.Upsert(m); err != nil {
+                        t.Fatalf("upsert new: %v", err)
+                    }
+                } else if err := r.HeartbeatWithManifest(m.ID, &m); err != nil {
+                    t.Fatalf("heartbeat new: %v", err)
+                }
+                replacementHeartbeat := r.List()[0].LastHeartbeat
+                time.Sleep(5 * time.Millisecond)
+                close(release)
+                <-polled
+                if views := r.List(); len(views) != 1 || views[0].Status != StatusUnreachable || !views[0].LastHeartbeat.Equal(replacementHeartbeat) {
+                    t.Fatalf("changed health target must wait for a current probe: %+v", views)
+                }
+            })
+        }
+    }
+}
+
+func TestHealthPoller_InFlightStaticHealthChangeCannotPolluteConfiguration(t *testing.T) {
+    for _, healthy := range []bool{false, true} {
+        t.Run(fmt.Sprintf("healthy=%v", healthy), func(t *testing.T) {
+            started := make(chan struct{})
+            release := make(chan struct{})
+            oldHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+                close(started)
+                <-release
+                if healthy {
+                    _, _ = w.Write([]byte("ok"))
+                    return
+                }
+                w.WriteHeader(http.StatusNotFound)
+            }))
+            defer oldHealth.Close()
+            m := validManifest("fusion-replaced")
+            m.Health = oldHealth.URL
+            r := NewRegistry([]config.ShellManifest{m}, nil, 30*time.Second)
+            r.RecordHealth(m.ID, !healthy)
+            poller := NewHealthPoller(r, time.Second, "")
+            polled := make(chan struct{})
+            go func() {
+                poller.pollAll(context.Background())
+                close(polled)
+            }()
+            <-started
+            m.Health = "http://127.0.0.1:1/new-health"
+            r.ReplaceStatic([]config.ShellManifest{m})
+            close(release)
+            <-polled
+            if views := r.List(); len(views) != 1 || views[0].Status != StatusOffline {
+                t.Fatalf("old static health result must not pollute its replacement: %+v", views)
             }
         })
     }

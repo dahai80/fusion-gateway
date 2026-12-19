@@ -108,6 +108,7 @@ type Registry struct {
     lastHealthy map[string]time.Time
     lastUnhealthy map[string]time.Time
     lastHealthOK map[string]bool
+    healthVerificationRequired map[string]bool
     healthGeneration map[string]uint64
     // builtins are gateway-owned manifest ids (the auto-registered
     // fusion-admin, #216). They are dynamic registrations in every other
@@ -143,6 +144,7 @@ func NewRegistry(staticFallback []config.ShellManifest, allowlist []string, hear
         lastHealthy:     make(map[string]time.Time),
         lastUnhealthy:   make(map[string]time.Time),
         lastHealthOK:    make(map[string]bool),
+        healthVerificationRequired: make(map[string]bool),
         healthGeneration: make(map[string]uint64),
         builtins:        make(map[string]struct{}),
         proxyUpstreams:  make(map[string]string),
@@ -205,6 +207,9 @@ func (r *Registry) Upsert(m config.ShellManifest) error {
         e.serviceKeyAuthAt = prev.serviceKeyAuthAt
     }
     r.dynamic[m.ID] = e
+    if exists && probeIdentityChanged(prev.manifest, e.manifest) {
+        r.invalidateHealthLocked(m.ID)
+    }
     r.warnUpstreamDriftLocked(m)
     r.warnGroupTitleMismatchLocked(m)
     if exists {
@@ -607,6 +612,9 @@ func (r *Registry) HeartbeatWithManifest(id string, m *config.ShellManifest) err
     if fresh.APIKey == "" {
         fresh.APIKey = e.manifest.APIKey
     }
+    if probeIdentityChanged(e.manifest, fresh) {
+        r.invalidateHealthLocked(id)
+    }
     e.manifest = fresh
     e.lastHeartbeat = time.Now()
     r.mu.Unlock()
@@ -688,18 +696,27 @@ func (r *Registry) ReplaceStatic(manifests []config.ShellManifest) {
     defer r.mu.Unlock()
     previous := r.staticFallback
     r.staticFallback = manifests
-    keep := make(map[string]bool, len(manifests))
-    for _, m := range manifests {
-        keep[m.ID] = true
-    }
+    previousByID := make(map[string]config.ShellManifest, len(previous))
     for _, m := range previous {
-        if _, dynamic := r.dynamic[m.ID]; !dynamic && !keep[m.ID] {
-            r.healthGeneration[m.ID]++
+        previousByID[m.ID] = m
+    }
+    keep := make(map[string]config.ShellManifest, len(manifests))
+    for _, m := range manifests {
+        keep[m.ID] = m
+    }
+    for _, previousManifest := range previous {
+        current, retained := keep[previousManifest.ID]
+        if !retained || probeIdentityChanged(previousManifest, current) {
+            r.invalidateHealthLocked(previousManifest.ID)
         }
     }
-    for id := range r.lastHealthOK {
-        if _, dynamic := r.dynamic[id]; !dynamic && !keep[id] {
-            r.deleteHealthLocked(id)
+    for id, current := range keep {
+        _, existed := previousByID[id]
+        if existed || current.Health == "" {
+            continue
+        }
+        if dynamic, ok := r.dynamic[id]; ok && dynamic.manifest.Health != current.Health {
+            r.invalidateHealthLocked(id)
         }
     }
     slog.Info("shell static manifests replaced", "count", len(manifests))
@@ -741,6 +758,16 @@ func (r *Registry) deleteHealthLocked(id string) {
     delete(r.lastHealthOK, id)
 }
 
+func (r *Registry) invalidateHealthLocked(id string) {
+    r.deleteHealthLocked(id)
+    r.healthVerificationRequired[id] = true
+    r.healthGeneration[id]++
+}
+
+func probeIdentityChanged(previous, current config.ShellManifest) bool {
+    return previous.Health != current.Health || previous.Upstream != current.Upstream || previous.APIKey != current.APIKey
+}
+
 // List returns static fallback entries plus dynamic registrations, each with
 // its derived status. Static entries whose id has a dynamic registration are
 // suppressed (the dynamic one wins). Stale dynamic entries stay listed as
@@ -771,6 +798,9 @@ func (r *Registry) List() []ManifestView {
                 m.Health = s.Health
                 break
             }
+        }
+        if (strings.HasPrefix(m.Health, "http://") || strings.HasPrefix(m.Health, "https://") || strings.HasPrefix(m.Health, "/shell/")) && r.healthVerificationRequired[m.ID] {
+            status = StatusUnreachable
         }
         m.APIKey = ""
         m.Category = normalizeCategory(m.ID, m.Category)
@@ -884,6 +914,7 @@ func (r *Registry) ConvergeCredential(id, failedKey, newKey string) bool {
         return false
     }
     e.manifest.APIKey = newKey
+    r.invalidateHealthLocked(id)
     r.mu.Unlock()
     if convergeCredentialWarn.Allow(id + ":converge") {
         slog.Info("shell proxy credential converged: upstream 401 on dynamic credential; static api_key adopted (#669)",
@@ -973,6 +1004,7 @@ func (r *Registry) recordHealth(id string, healthy bool, generation uint64) bool
         return false
     }
     now := time.Now()
+    delete(r.healthVerificationRequired, id)
     r.lastHealthOK[id] = healthy
     if healthy {
         r.lastHealthy[id] = now

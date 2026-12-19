@@ -563,21 +563,33 @@ func (h *HealthPoller) doProbe(ctx context.Context, healthURL, apiKey string, va
 
 func validateHealthPayload(body []byte) error {
     trimmed := strings.TrimSpace(string(body))
-    if trimmed == "" || strings.EqualFold(trimmed, "ok") {
+    if strings.EqualFold(trimmed, "ok") {
         return nil
     }
     var payload struct {
-        Status string `json:"status"`
+        Status  string `json:"status"`
+        Service string `json:"service"`
+        OK      *bool  `json:"ok"`
     }
     if err := json.Unmarshal(body, &payload); err != nil {
         return fmt.Errorf("unrecognized health payload")
     }
-    switch strings.ToLower(strings.TrimSpace(payload.Status)) {
-    case "ok", "healthy", "degraded":
-        return nil
+    if payload.OK != nil && !*payload.OK {
+        return fmt.Errorf("health payload reports not ok")
+    }
+    status := strings.ToLower(strings.TrimSpace(payload.Status))
+    switch status {
+    case "", "ok", "healthy", "degraded":
     default:
         return fmt.Errorf("unrecognized health payload status %q", payload.Status)
     }
+    if payload.Service != "" && payload.Service != "fusion-design-server" {
+        return fmt.Errorf("unrecognized health service %q", payload.Service)
+    }
+    if payload.Service != "" || (payload.OK != nil && *payload.OK) || status != "" {
+        return nil
+    }
+    return fmt.Errorf("unrecognized health payload")
 }
 
 func (h *HealthPoller) resolveShellHealth(moduleID, raw string) (string, string, bool) {

@@ -76,6 +76,7 @@ func (r *Registry) EnsureServiceKey(id string) (keyID, plaintext string, issued 
     e.serviceKeyPrevHash = ""
     e.serviceKeyRotatedAt = time.Now()
     e.serviceKeyRevoked = false
+    r.invalidateHealthLocked(id)
     r.mu.Unlock()
     if err := r.save(); err != nil {
         slog.Error("shell manifest registry save failed", "path", r.path, "error", err)
@@ -114,6 +115,7 @@ func (r *Registry) RotateServiceKey(id string, grace time.Duration) (keyID, plai
     e.serviceKeyID = keyID
     e.serviceKeyHash = serviceKeyHashOf(plaintext)
     e.serviceKeyRotatedAt = time.Now()
+    r.invalidateHealthLocked(id)
     r.mu.Unlock()
     if err := r.save(); err != nil {
         slog.Error("shell manifest registry save failed", "path", r.path, "error", err)
@@ -147,6 +149,7 @@ func (r *Registry) RevokeServiceKey(id string) error {
     e.serviceKeyPrevHash = ""
     e.serviceKeyRotatedAt = time.Time{}
     e.serviceKeyRevoked = true
+    r.invalidateHealthLocked(id)
     r.mu.Unlock()
     if err := r.save(); err != nil {
         slog.Error("shell manifest registry save failed", "path", r.path, "error", err)
