@@ -2,8 +2,10 @@ package shell
 
 import (
     "bytes"
+    "fmt"
     "log/slog"
     "strings"
+    "sync/atomic"
     "testing"
     "time"
 
@@ -40,11 +42,14 @@ func driftManifest(id, upstream string) config.ShellManifest {
     }
 }
 
+var upstreamDriftTestID atomic.Uint64
+
 func TestUpstreamDrift_StaticVsSelfRegistered_Warns(t *testing.T) {
     buf := driftCaptureLogs(t)
     r := NewRegistry(nil, nil, time.Second)
-    r.SetProxyUpstreams(map[string]string{"fusion-drift": "http://127.0.0.1:8765"})
-    if err := r.Upsert(driftManifest("fusion-drift", "http://127.0.0.1:8795")); err != nil {
+    id := fmt.Sprintf("fusion-drift-%d", upstreamDriftTestID.Add(1))
+    r.SetProxyUpstreams(map[string]string{id: "http://127.0.0.1:8765"})
+    if err := r.Upsert(driftManifest(id, "http://127.0.0.1:8795")); err != nil {
         t.Fatalf("upsert: %v", err)
     }
     if !strings.Contains(buf.String(), "upstream drift") {

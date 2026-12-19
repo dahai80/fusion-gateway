@@ -156,39 +156,7 @@ func (s *Server) setupShell() {
 			slog.Error("shell manifest store load failed — continuing memory-only", "path", path, "error", err)
 		}
 	}
-	s.shellProxy = shell.NewProxy(func(moduleID string) (string, string) {
-		// #232: static config wins the UPSTREAM (override); a dynamic
-		// manifest carrying its own upstream is the fallback so
-		// self-registering modules are proxied without a config edit +
-		// restart. Both paths keep the same entry-origin allowlist (checked
-		// at registration) and api_key injection semantics.
-		//
-		// #294: the CREDENTIAL prefers the dynamic registration when it
-		// points at the same upstream as the static entry — the fm- key the
-		// gateway issued (and the module validates) is kept fresh on the
-		// registry entry across rotations, while a hardcoded static api_key
-		// goes stale and produces module-side 401 API_KEY_INVALID. When the
-		// upstreams differ (#256 engine-vs-bridge split) the static api_key
-		// stays — it authenticates the static upstream, not the module's
-		// self-registered one.
-		dynUp, dynKey, dynOK := s.shellRegistry.UpstreamFor(moduleID)
-		if m, ok := s.cfg.Config.Shell.Modules[moduleID]; ok && m.Upstream != "" {
-			if dynOK && dynKey != "" && sameShellUpstream(dynUp, m.Upstream) {
-				if m.APIKey != "" && m.APIKey != dynKey {
-					if shellCredentialDivergeLog.Allow(moduleID) {
-						slog.Warn("shell proxy: static api_key diverges from dynamic registration credential; dynamic wins (remove the stale static entry or leave it as fallback)",
-							"module", moduleID)
-					}
-				}
-				return m.Upstream, dynKey
-			}
-			return m.Upstream, m.APIKey
-		}
-		if dynOK {
-			return dynUp, dynKey
-		}
-		return "", ""
-	})
+	s.shellProxy = shell.NewProxy(s.resolveShellUpstream)
 	// #256: ext endpoints a self-registered manifest declares
 	// (searchProviders/notifications) route to that registration's own
 	// upstream when static config pins the module elsewhere (engine vs web
@@ -1237,6 +1205,27 @@ var shellCredentialDivergeLog = logthrottle.New(5 * time.Minute)
 // module): keep-alive re-registers arrive every ~15s per source, and the
 // suppressed-count carries the churn volume without flooding the log.
 var rotateGateLog = logthrottle.New(5 * time.Minute)
+
+func (s *Server) resolveShellUpstream(moduleID string) (string, string) {
+    dynUp, dynKey, dynOK := s.shellRegistry.UpstreamFor(moduleID)
+    snap := s.snapshot()
+    if m, ok := snap.Config.Shell.Modules[moduleID]; ok && m.Upstream != "" {
+        if dynOK && dynKey != "" && sameShellUpstream(dynUp, m.Upstream) {
+            if m.APIKey != "" && m.APIKey != dynKey {
+                if shellCredentialDivergeLog.Allow(moduleID) {
+                    slog.Warn("shell proxy: static api_key diverges from dynamic registration credential; dynamic wins (remove the stale static entry or leave it as fallback)",
+                        "module", moduleID)
+                }
+            }
+            return m.Upstream, dynKey
+        }
+        return m.Upstream, m.APIKey
+    }
+    if dynOK {
+        return dynUp, dynKey
+    }
+    return "", ""
+}
 
 // sameShellUpstream compares two module upstream URLs ignoring a trailing
 // slash so the #294 dynamic-credential preference is not defeated by

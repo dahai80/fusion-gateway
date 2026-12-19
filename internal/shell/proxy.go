@@ -2,7 +2,9 @@ package shell
 
 import (
     "context"
+    "encoding/json"
     "fmt"
+    "io"
     "log/slog"
     "net/http"
     "net/http/httputil"
@@ -339,6 +341,7 @@ type HealthPoller struct {
     interval   time.Duration
     baseOrigin string
     client     *http.Client
+    resolveUpstream upstreamFn
 }
 
 // baseOrigin is the gateway's own absolute origin ("http://127.0.0.1:11432").
@@ -355,8 +358,20 @@ func NewHealthPoller(registry *Registry, interval time.Duration, baseOrigin stri
         registry:   registry,
         interval:   interval,
         baseOrigin: strings.TrimSuffix(strings.TrimSpace(baseOrigin), "/"),
-        client:     &http.Client{Transport: httpx.TransportForBackend(bc), Timeout: 5 * time.Second},
+        client: &http.Client{
+            Transport: httpx.TransportForBackend(bc),
+            Timeout:   5 * time.Second,
+            CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+                return http.ErrUseLastResponse
+            },
+        },
     }
+}
+
+// SetUpstreamResolver resolves same-origin /shell/<module>/ health paths
+// directly against the real module upstream, bypassing the shell-session gate.
+func (h *HealthPoller) SetUpstreamResolver(fn upstreamFn) {
+    h.resolveUpstream = fn
 }
 
 // Run blocks until ctx is canceled; wired through lifecycle.Start.
@@ -397,6 +412,19 @@ func (h *HealthPoller) pollAll(ctx context.Context) {
             continue
         }
         healthURL := view.Health
+        apiKey := ""
+        if h.resolveUpstream != nil {
+            probePath := healthURL
+            if absolute, ok := h.resolveRelativeHealth(healthURL); absoluteHealthURL(healthURL) || ok {
+                if !absoluteHealthURL(healthURL) {
+                    probePath = absolute
+                }
+                if directURL, key, directOK := h.resolveShellHealth(view.ID, probePath); directOK {
+                    healthURL = directURL
+                    apiKey = key
+                }
+            }
+        }
         if !absoluteHealthURL(healthURL) {
             // #223: a bare-path health field is same-origin — served by the
             // gateway itself. Resolve it against the gateway's own origin
@@ -417,16 +445,9 @@ func (h *HealthPoller) pollAll(ctx context.Context) {
             healthURL = resolved
         }
         reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-        err := h.probe(reqCtx, healthURL)
+        err := h.probeHealth(reqCtx, healthURL, apiKey)
         cancel()
-        h.registry.RecordHealth(view.ID, err == nil)
-        if err == nil {
-            // A successful probe proves liveness for dynamic registrations
-            // too: nobody else heartbeats them after the initial register,
-            // otherwise a healthy module flips unreachable after
-            // heartbeat_timeout despite a green probe.
-            _ = h.registry.Heartbeat(view.ID)
-        }
+        h.registry.recordHealth(view.ID, err == nil, view.healthGeneration)
         if err != nil {
             slog.Debug("shell module health probe failed", "module", view.ID, "health", view.Health, "error", err)
         }
@@ -448,7 +469,7 @@ func (h *HealthPoller) pollAll(ctx context.Context) {
 // without an upstream cannot be connection-checked — both stay unreachable.
 func (h *HealthPoller) expireStale(ctx context.Context) {
     for _, view := range h.registry.List() {
-        if !view.Registered || view.Status != StatusUnreachable || view.Upstream == "" {
+        if !view.Registered || view.Upstream == "" || !h.registry.HeartbeatExpired(view.ID, time.Now()) {
             continue
         }
         reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -459,11 +480,19 @@ func (h *HealthPoller) expireStale(ctx context.Context) {
             // wire; keep it greyed, dropping would flap a half-up module.
             continue
         }
-        if rmErr := h.registry.Remove(view.ID); rmErr != nil {
+        removed, rmErr := h.registry.removeIfExpired(view.ID)
+        if rmErr != nil {
             // Builtins / static entries land here — protected by design.
             slog.Debug("shell stale manifest kept", "module", view.ID, "error", rmErr)
             continue
         }
+        if !removed {
+            continue
+        }
+        if saveErr := h.registry.save(); saveErr != nil {
+            slog.Error("shell manifest registry save failed", "path", h.registry.path, "error", saveErr)
+        }
+        slog.Info("shell manifest removed", "id", view.ID)
         slog.Info("shell stale manifest expired (heartbeat gone, upstream refuses connections)",
             "module", view.ID, "upstream", view.Upstream, "probe_error", err)
     }
@@ -486,17 +515,99 @@ func (h *HealthPoller) resolveRelativeHealth(raw string) (string, bool) {
 }
 
 func (h *HealthPoller) probe(ctx context.Context, healthURL string) error {
+    _, err := h.doProbe(ctx, healthURL, "", false)
+    return err
+}
+
+func (h *HealthPoller) probeHealth(ctx context.Context, healthURL, apiKey string) error {
+    _, err := h.doProbe(ctx, healthURL, apiKey, true)
+    return err
+}
+
+func (h *HealthPoller) doProbe(ctx context.Context, healthURL, apiKey string, validatePayload bool) (*http.Response, error) {
     req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
     if err != nil {
-        return err
+        return nil, err
+    }
+    if apiKey != "" {
+        req.Header.Set("Authorization", "Bearer "+apiKey)
     }
     resp, err := h.client.Do(req)
     if err != nil {
-        return err
+        return nil, err
     }
     defer resp.Body.Close()
-    if resp.StatusCode >= 500 {
-        return fmt.Errorf("health probe status %d", resp.StatusCode)
+    if !validatePayload {
+        _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+        if resp.StatusCode >= 500 {
+            return resp, fmt.Errorf("health probe status %d", resp.StatusCode)
+        }
+        return resp, nil
     }
-    return nil
+    if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+        _, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+        return resp, fmt.Errorf("health probe status %d", resp.StatusCode)
+    }
+    body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
+    if err != nil {
+        return resp, fmt.Errorf("read health payload: %w", err)
+    }
+    if len(body) > 64<<10 {
+        return resp, fmt.Errorf("health payload exceeds 64 KiB")
+    }
+    if err := validateHealthPayload(body); err != nil {
+        return resp, err
+    }
+    return resp, nil
+}
+
+func validateHealthPayload(body []byte) error {
+    trimmed := strings.TrimSpace(string(body))
+    if trimmed == "" || strings.EqualFold(trimmed, "ok") {
+        return nil
+    }
+    var payload struct {
+        Status string `json:"status"`
+    }
+    if err := json.Unmarshal(body, &payload); err != nil {
+        return fmt.Errorf("unrecognized health payload")
+    }
+    switch strings.ToLower(strings.TrimSpace(payload.Status)) {
+    case "ok", "healthy", "degraded":
+        return nil
+    default:
+        return fmt.Errorf("unrecognized health payload status %q", payload.Status)
+    }
+}
+
+func (h *HealthPoller) resolveShellHealth(moduleID, raw string) (string, string, bool) {
+    if h.baseOrigin == "" {
+        return "", "", false
+    }
+    base, err := url.Parse(h.baseOrigin)
+    if err != nil {
+        return "", "", false
+    }
+    health, err := url.Parse(raw)
+    if err != nil || !strings.EqualFold(base.Scheme, health.Scheme) || !strings.EqualFold(base.Host, health.Host) {
+        return "", "", false
+    }
+    prefix := "/shell/" + moduleID + "/"
+    if !strings.HasPrefix(health.EscapedPath(), prefix) {
+        return "", "", false
+    }
+    upstream, apiKey := h.resolveUpstream(moduleID)
+    if upstream == "" || upstream == "_" {
+        return "", "", false
+    }
+    target, err := url.Parse(upstream)
+    if err != nil || target.Scheme == "" || target.Host == "" {
+        return "", "", false
+    }
+    escapedRest := strings.TrimPrefix(health.EscapedPath(), prefix)
+    target.RawPath = strings.TrimSuffix(target.EscapedPath(), "/") + "/" + escapedRest
+    rest := strings.TrimPrefix(health.Path, prefix)
+    target.Path = strings.TrimSuffix(target.Path, "/") + "/" + rest
+    target.RawQuery = health.RawQuery
+    return target.String(), apiKey, true
 }
