@@ -30,6 +30,9 @@ func TestExpandPathWithoutHomeUsesCurrentAccount(t *testing.T) {
 	if got := ExpandPath("~/.fusion-cowork/web_module_key"); got != want {
 		t.Fatalf("ExpandPath without HOME = %q, want %q", got, want)
 	}
+	if got := ExpandPath("~"); got != current.HomeDir {
+		t.Fatalf("ExpandPath(~) without HOME = %q, want %q", got, current.HomeDir)
+	}
 }
 
 func TestExpandPathExplicitHomeWinsOverAccount(t *testing.T) {
