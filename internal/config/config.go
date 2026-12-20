@@ -1986,6 +1986,10 @@ type ShellConfig struct {
 	// cooldown_seconds; ejected requests short-circuit to a structured 503
 	// without dialing. Opt-in — default off keeps existing behavior.
 	UpstreamCooldown ShellUpstreamCooldownConfig `mapstructure:"upstream_cooldown"`
+	// AdaptiveConcurrency (#908): per-upstream Gradient2 concurrency limit
+	// measured from RTT; protects a live but saturated upstream the way
+	// upstream_cooldown protects a dead one. Opt-in — default off.
+	AdaptiveConcurrency ShellAdaptiveConfig `mapstructure:"adaptive_concurrency"`
 	// Link (#717) provisions the fusion-link daemon's local service-ticket
 	// plane: the daemon exchanges its device credential for a short-lived
 	// loopback-only ticket that drives shell task APIs with no browser
@@ -2163,6 +2167,19 @@ type ShellUpstreamCooldownConfig struct {
 	FailureThreshold int `mapstructure:"failure_threshold"`
 	// CooldownSeconds is the ejection window. Default 60 when enabled.
 	CooldownSeconds int `mapstructure:"cooldown_seconds"`
+}
+
+// ShellAdaptiveConfig (#908) holds the per-upstream adaptive concurrency
+// knobs for the shell proxy plane (Gradient2 lineage): the limit is measured
+// from upstream RTT, not configured. Disabled by default — proxy behavior
+// is unchanged until enabled.
+type ShellAdaptiveConfig struct {
+	// Enabled turns adaptive limiting on. Default false.
+	Enabled bool `mapstructure:"enabled"`
+	// Floor is the smallest allowed limit. Default 1 when enabled.
+	Floor int `mapstructure:"floor"`
+	// Ceiling is both the initial limit and the hard maximum.
+	Ceiling int `mapstructure:"ceiling"`
 }
 
 type ShellSessionConfig struct {
@@ -3890,6 +3907,20 @@ func validate(cfg *Config) error {
 			}
 			if cfg.Shell.UpstreamCooldown.CooldownSeconds <= 0 {
 				cfg.Shell.UpstreamCooldown.CooldownSeconds = 60
+			}
+		}
+		if cfg.Shell.AdaptiveConcurrency.Enabled {
+			// #908: clamp rather than reject — a partial block
+			// ({enabled: true}) is complete. Ceiling is both the initial
+			// limit and the hard max; floor can never exceed it.
+			if cfg.Shell.AdaptiveConcurrency.Ceiling <= 0 {
+				cfg.Shell.AdaptiveConcurrency.Ceiling = 16
+			}
+			if cfg.Shell.AdaptiveConcurrency.Floor <= 0 {
+				cfg.Shell.AdaptiveConcurrency.Floor = 1
+			}
+			if cfg.Shell.AdaptiveConcurrency.Floor > cfg.Shell.AdaptiveConcurrency.Ceiling {
+				cfg.Shell.AdaptiveConcurrency.Floor = cfg.Shell.AdaptiveConcurrency.Ceiling
 			}
 		}
 		usernames := make(map[string]bool, len(cfg.Shell.Session.Users))
