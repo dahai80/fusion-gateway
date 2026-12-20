@@ -22,6 +22,12 @@ const (
     taskHeaderAttempt  = "X-Fusion-Attempt-Id"
     taskHeaderArm      = "X-Fusion-Arm"
     taskHeaderIdem     = "X-Fusion-Idempotency-Key"
+    // #902 (RFC-012): brain/worker attribution. Accepted from the same
+    // trusted callers as the work-item plane; consumed by the post_llm
+    // event's TraceContext so the Harness ledger can bucket worker usage
+    // separately from the brain. Empty = unattributed (never guessed).
+    taskHeaderAgent     = "X-Fusion-Agent"
+    taskHeaderBrainMode = "X-Fusion-Brain-Mode"
 )
 
 // taskHeaderMaxLen caps each header value; anything longer is ignored —
@@ -33,6 +39,8 @@ type taskContext struct {
     AttemptID      string
     Arm            string
     IdempotencyKey string
+    AgentName      string
+    BrainMode      string
 }
 
 type taskCtxKey struct{}
@@ -52,6 +60,8 @@ func parseTaskContext(r *http.Request) taskContext {
         AttemptID:      grab(taskHeaderAttempt),
         Arm:            grab(taskHeaderArm),
         IdempotencyKey: grab(taskHeaderIdem),
+        AgentName:      grab(taskHeaderAgent),
+        BrainMode:      grab(taskHeaderBrainMode),
     }
 }
 

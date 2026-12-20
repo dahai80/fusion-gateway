@@ -49,6 +49,14 @@ type PostLLMEvent struct {
     MeteredTokens       int64        `json:"metered_tokens"`
     RawTokens           int64        `json:"raw_tokens"`
     CachedTokens        int64        `json:"cached_tokens"`
+    // #902 (RFC-012): explicit prompt/completion split and the trusted tenant
+    // identity, so the Harness ledger can split measured input and output and
+    // serve tenant-scoped usage queries. Additive JSON keys: older consumers
+    // ignore them; older WAL entries decode as zero (missing-usage semantics
+    // preserved — the legacy aggregates remain authoritative when zero).
+    PromptTokens        int64        `json:"prompt_tokens,omitempty"`
+    CompletionTokens    int64        `json:"completion_tokens,omitempty"`
+    TenantID            string       `json:"tenant_id,omitempty"`
     GenerationDurationMS int64       `json:"generation_duration_ms"`
     Abort               bool         `json:"abort"`
     Error               string       `json:"error"`
