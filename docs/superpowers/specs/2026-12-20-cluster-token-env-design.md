@@ -14,7 +14,7 @@ Allow authenticated Gateway-to-Master delegation without storing the cluster sha
 
 ## Design
 
-Bind `FUSION_CLUSTER_TOKEN` on initial configuration load and reload. Preserve the file value when the environment variable is absent. Tests use only a non-secret fixture token. No routing or default configuration changes.
+Bind `FUSION_CLUSTER_TOKEN` on initial configuration load and reload. Preserve the file value when the environment variable is absent. Tests use only a non-secret fixture token. No routing or default configuration changes. Document the operator-facing override in the README environment table and beside `shared_token` in the example configuration.
 
 ## Constraints
 

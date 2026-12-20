@@ -54,6 +54,10 @@ func TestClusterMasterSharedTokenEnvReload(t *testing.T) {
 
 func TestClusterMasterSharedTokenFileFallback(t *testing.T) {
 	path := writeClusterTokenConfig(t, "file-token-fixture")
+	t.Setenv("FUSION_CLUSTER_TOKEN", os.Getenv("FUSION_CLUSTER_TOKEN"))
+	if err := os.Unsetenv("FUSION_CLUSTER_TOKEN"); err != nil {
+		t.Fatalf("unset cluster token: %v", err)
+	}
 
 	snap, err := Load(path)
 	if err != nil {
