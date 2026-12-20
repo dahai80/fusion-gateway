@@ -29,6 +29,13 @@ on tag push; this file is the maintained, human-curated counterpart.
 
 - **`~` expansion without `HOME` (`#891`)**: `expandPath` now falls back to the current UID's home directory from the account database (`os/user.LookupId`) when `os.UserHomeDir` fails because `HOME` is unset (e.g. systemd units without `Environment=HOME`). This applies to service route `upstream_token_file`, link credential files, and `store.data_dir`. If home still cannot be resolved, the raw `~`-prefixed path is kept and dependent routes are skipped — fail-closed behavior unchanged. Deployments with `HOME` set are byte-for-byte unchanged; a fallback resolution is logged, and the empty-home vs lookup-failed cases produce distinct error messages that include the UID.
 
+## [0.9.260] - 2026-12-20
+
+### Fixed
+
+- **Team quota bypass via keyless budgets (`#894`)**: a team-bound API key with no `BudgetLimit`/`DailyBudgetLimit` exited the budget middleware early and never reached the per-tenant (team) daily quota check, letting such tenants bypass `DailyQuotaLimit` entirely. The gate now runs `CheckTeamQuota` whenever the principal carries a team, independent of per-key limits; per-key checks run only when a per-key limit is set. Fail-closed behavior (503 on store errors, 429 on limit reached) is preserved for both layers. Keys without a team binding (including the master key) are unaffected.
+- **Auth portal janitor zero-TTL panic (`#894`)**: a zero-value `authPortal` passed `CodeTTLSecs=0` to `time.NewTicker`, which panics on a non-positive interval. The janitor now falls back to the register-path default of 60 seconds when the configured TTL is not positive.
+
 ## [0.9.258] - 2026-12-19
 
 ### Fixed
