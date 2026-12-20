@@ -756,7 +756,10 @@ func TestHealthPoller_RemovedRegistrationCannotBeProbedStale(t *testing.T) {
     if err := r.Upsert(m); err != nil {
         t.Fatalf("upsert replacement: %v", err)
     }
-    if views := r.List(); len(views) != 1 || views[0].Status != StatusOnline {
+    if views := r.List(); len(views) != 1 || views[0].Status != StatusWarming {
+        // #895: the replacement registration has a fresh heartbeat and zero
+        // completed probes, so it surfaces as warming — but crucially NOT
+        // with the old registration's failed observation attached.
         t.Fatalf("old health observation must not survive removal: %+v", views)
     }
     poller.pollAll(context.Background())
