@@ -199,6 +199,14 @@ func (s *Server) setupShell() {
 			"failure_threshold", cfg.Shell.UpstreamCooldown.FailureThreshold,
 			"cooldown_seconds", cfg.Shell.UpstreamCooldown.CooldownSeconds)
 	}
+	// #908: per-upstream adaptive concurrency (Gradient2) for the shell
+	// proxy plane. Opt-in; defaults clamp in config.Validate.
+	if cfg.Shell.AdaptiveConcurrency.Enabled {
+		s.shellProxy.SetAdaptiveLimit(shell.NewAdaptiveLimit(cfg.Shell.AdaptiveConcurrency))
+		slog.Info("shell proxy adaptive concurrency enabled",
+			"floor", cfg.Shell.AdaptiveConcurrency.Floor,
+			"ceiling", cfg.Shell.AdaptiveConcurrency.Ceiling)
+	}
 	slog.Info("shell subsystem initialized",
 		"static_manifests", len(cfg.Shell.Manifests),
 		"modules", len(cfg.Shell.Modules),
