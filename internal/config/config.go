@@ -1980,6 +1980,12 @@ type ShellConfig struct {
 	// behaves exactly as before (back-compat); on = POST /api/v1/shell/session
 	// requires a live challenge id + code BEFORE credential verification.
 	Captcha ShellCaptchaConfig `mapstructure:"captcha"`
+	// UpstreamCooldown (#896): deterministic per-upstream outlier ejection
+	// for the /shell/<id>/ proxy plane. N consecutive same-class failures
+	// (connect_fail / timeout / server_error) eject the upstream for
+	// cooldown_seconds; ejected requests short-circuit to a structured 503
+	// without dialing. Opt-in — default off keeps existing behavior.
+	UpstreamCooldown ShellUpstreamCooldownConfig `mapstructure:"upstream_cooldown"`
 	// Link (#717) provisions the fusion-link daemon's local service-ticket
 	// plane: the daemon exchanges its device credential for a short-lived
 	// loopback-only ticket that drives shell task APIs with no browser
@@ -2143,6 +2149,20 @@ type ShellRateLimitConfig struct {
 	// ledger with an unbounded completion. 0 = off (not recommended while
 	// the gate is enabled).
 	MaxOutputTokens int `mapstructure:"max_output_tokens"`
+}
+
+// ShellUpstreamCooldownConfig (#896) holds the deterministic per-upstream
+// outlier-ejection knobs for the shell proxy plane. See
+// docs/shell-upstream-cooldown.md for the design contract.
+type ShellUpstreamCooldownConfig struct {
+	// Enabled turns ejection on. Default false — existing proxy behavior
+	// (dial every request, structured 503 on failure) is unchanged.
+	Enabled bool `mapstructure:"enabled"`
+	// FailureThreshold is the consecutive same-class failure count that
+	// ejects an upstream. Default 3 when enabled; 1 = first failure cools.
+	FailureThreshold int `mapstructure:"failure_threshold"`
+	// CooldownSeconds is the ejection window. Default 60 when enabled.
+	CooldownSeconds int `mapstructure:"cooldown_seconds"`
 }
 
 type ShellSessionConfig struct {
@@ -3859,6 +3879,16 @@ func validate(cfg *Config) error {
 		if cfg.Shell.HealthPollInterval <= 0 {
 			return fmt.Errorf("web_shell.health_poll_interval must be positive when shell enabled, got %s", cfg.Shell.HealthPollInterval)
 		}
+		if cfg.Shell.UpstreamCooldown.Enabled {
+			// #896: clamp rather than reject — the design contract fixes the
+			// defaults, so a partial block ({enabled: true}) is complete.
+			if cfg.Shell.UpstreamCooldown.FailureThreshold <= 0 {
+				cfg.Shell.UpstreamCooldown.FailureThreshold = 3
+			}
+			if cfg.Shell.UpstreamCooldown.CooldownSeconds <= 0 {
+				cfg.Shell.UpstreamCooldown.CooldownSeconds = 60
+			}
+		}
 		usernames := make(map[string]bool, len(cfg.Shell.Session.Users))
 		for i, u := range cfg.Shell.Session.Users {
 			if u.Username == "" {
@@ -4474,6 +4504,11 @@ func DefaultConfig() Config {
 			},
 			Captcha: ShellCaptchaConfig{
 				TTL: 5 * time.Minute,
+			},
+			UpstreamCooldown: ShellUpstreamCooldownConfig{
+				Enabled:          false,
+				FailureThreshold: 3,
+				CooldownSeconds:  60,
 			},
 		},
 		Persistence: defaultPersistenceConfig(),

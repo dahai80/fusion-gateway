@@ -191,6 +191,14 @@ func (s *Server) setupShell() {
 	// module proxy hop (fusion-site#83) — the upstream auth gate can trust
 	// the caller without the session cookie, which is stripped (#222).
 	s.shellProxy.SetIdentityInjector(s.shellIdentityHeaders)
+	// #896: per-upstream outlier ejection for the shell proxy plane. Opt-in
+	// (web_shell.upstream_cooldown.enabled); defaults clamp in config.Validate.
+	if cfg.Shell.UpstreamCooldown.Enabled {
+		s.shellProxy.SetUpstreamCooldown(shell.NewUpstreamCooldown(cfg.Shell.UpstreamCooldown))
+		slog.Info("shell proxy upstream cooldown enabled",
+			"failure_threshold", cfg.Shell.UpstreamCooldown.FailureThreshold,
+			"cooldown_seconds", cfg.Shell.UpstreamCooldown.CooldownSeconds)
+	}
 	slog.Info("shell subsystem initialized",
 		"static_manifests", len(cfg.Shell.Manifests),
 		"modules", len(cfg.Shell.Modules),

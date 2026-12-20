@@ -863,6 +863,15 @@ web_shell:
     #           password_bcrypt: "$2a$..."
     #           roles: [user]             # plain user role
     #           modules: [fusion-charactervoice]  # ONLY this module + public items
+    # Per-upstream outlier ejection (#896): N consecutive same-class proxy
+    # failures (connect_fail / timeout / server_error) of one module upstream
+    # eject it for cooldown_seconds and requests short-circuit to a 503
+    # backend_cooldown envelope without dialing. Streaks are per (upstream,
+    # class); any sub-500 response resets. Off by default.
+    # upstream_cooldown:
+    #     enabled: true
+    #     failure_threshold: 3             # consecutive same-class failures
+    #     cooldown_seconds: 60             # ejection window
     # #247: host the union-web shell SPA dist at the gateway root ("/", with
     # index.html fallback for deep links) — one port, one process, same-origin
     # cookie SSO. Point at the built fusion-web-shell apps/shell dist. Empty
