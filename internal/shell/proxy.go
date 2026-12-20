@@ -84,7 +84,11 @@ type Proxy struct {
     // identityFn (#679): computes the signed shell identity headers for a
     // validated session. nil = never inject (strip-only behavior).
     identityFn identityFn
-    transports  sync.Map // "<moduleID>|<upstream>" -> *http.Client (built once per pair)
+    // cooldown (#896): per-upstream outlier ejection. Non-nil = ejected
+    // upstreams short-circuit to a structured 503 before dialing. nil =
+    // disabled (default).
+    cooldown   *UpstreamCooldown
+    transports sync.Map // "<moduleID>|<upstream>" -> *http.Client (built once per pair)
     bodyCap     int64
 }
 
@@ -215,6 +219,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         }
     }
 
+    // #896: an ejected upstream short-circuits before any dialing — the
+    // failure is already deterministic (threshold consecutive same-class
+    // failures), so re-dialing would only burn the client's timeout.
+    if p.cooldown != nil {
+        if ejected, retryAfter := p.cooldown.Check(upstream); ejected {
+            slog.Warn("shell proxy upstream in cooldown, request short-circuited",
+                "module", moduleID, "upstream", upstream, "path", rest, "retry_after", retryAfter.String())
+            cooldownEnvelope(w, moduleID, retryAfter)
+            return
+        }
+    }
+
     client, err := p.moduleClient(moduleID, upstream)
     if err != nil {
         slog.Error("shell proxy upstream invalid", "module", moduleID, "upstream", upstream, "error", err)
@@ -298,6 +314,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
             if resp.StatusCode == http.StatusUnauthorized && apiKey != "" && p.convergeFn != nil && !BearerPassthroughFrom(r.Context()) {
                 p.convergeFn(moduleID, apiKey)
             }
+            // #896: a 5xx reaching the client is a server_error observation;
+            // anything below 500 proves the process is alive and resets the
+            // streak (including expiry recovery after an ejection).
+            if p.cooldown != nil {
+                if resp.StatusCode >= 500 {
+                    p.cooldown.RecordFailure(upstream, ClassServerError)
+                } else {
+                    p.cooldown.RecordSuccess(upstream)
+                }
+            }
             return nil
         },
         ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -307,6 +333,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
             if r.Context().Err() != nil {
                 slog.Info("shell proxy request canceled by client", "module", moduleID, "path", rest)
                 return
+            }
+            // #896: a transport-level failure (dial refused/reset/EOF or a
+            // timeout) folds into the per-class streak; classification lives
+            // in cooldown.go.
+            if p.cooldown != nil {
+                p.cooldown.RecordFailure(upstream, classifyTransportError(err))
             }
             slog.Error("shell proxy upstream unavailable",
                 "module", moduleID, "upstream", upstream, "path", rest, "error", err)

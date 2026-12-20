@@ -381,6 +381,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         "reason", decision.Reason,
         "input_tokens", budget.InputTokens,
         "total_budget", budget.TotalBudget,
+        "gen_ai.request.model", req.Model,
+        "gen_ai.system", observability.GenAISystemForBackend(string(decision.Backend)),
     )
 
     // #120: multimodal request but no local vision model and no cloud VLM
@@ -1348,7 +1350,10 @@ streamDone:
             "chunks", chunkCount,
             "first_event_ttfb", firstTTFB,
             "last_event_idle", lastIdle,
-            "end_reason", endReason)
+            "end_reason", endReason,
+            "gen_ai.request.model", req.Model,
+            "gen_ai.system", observability.GenAISystemForBackend(string(decision.Backend)),
+            "gen_ai.response.finish_reasons", []string{endReason})
     }()
 
     // Plan §5.2: stamp TTFT/TPOT/chunk signals BEFORE the cancel/write_failed
@@ -1430,6 +1435,7 @@ streamDone:
     }
     observability.RecordDuration(string(decision.Backend), req.Model, duration)
     observability.RecordTokens("input", string(decision.Backend), budget.InputTokens)
+    observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "input", budget.InputTokens)
 
     // Update request log with model/channel/token details
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
@@ -1760,8 +1766,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                             observability.RecordRequest("cloud", req.Model, "success")
                             observability.RecordDuration("cloud", req.Model, duration.Seconds())
                             observability.RecordTokens("input", "cloud", budget.InputTokens)
+                            observability.RecordGenAITokens(observability.GenAISystemForBackend("cloud"), req.Model, "input", budget.InputTokens)
                             if fallbackResp.Usage.CompletionTokens > 0 {
                                 observability.RecordTokens("output", "cloud", fallbackResp.Usage.CompletionTokens)
+                                observability.RecordGenAITokens(observability.GenAISystemForBackend("cloud"), req.Model, "output", fallbackResp.Usage.CompletionTokens)
                             }
                             s.router.RecordSuccess("cloud")
 
@@ -1864,7 +1872,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     observability.RecordTokens("input", string(decision.Backend), budget.InputTokens)
     if resp.Usage.CompletionTokens > 0 {
         observability.RecordTokens("output", string(decision.Backend), resp.Usage.CompletionTokens)
+        observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "output", resp.Usage.CompletionTokens)
     }
+    observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "input", budget.InputTokens)
     s.recordOutcome(decision.Backend, decision.NodeID, true)
     s.recordCanaryTerminal(decision, req, true, nil, "")
     s.recordRoleLatency(config.ResolvedModel{Backend: provider.Name(), Bare: req.Model}, float64(duration)/float64(time.Millisecond))
@@ -2041,6 +2051,8 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         "backend", string(decision.Backend),
         "reason", decision.Reason,
         "input_tokens", budget.InputTokens,
+        "gen_ai.request.model", chatReq.Model,
+        "gen_ai.system", observability.GenAISystemForBackend(string(decision.Backend)),
     )
 
     var provider adapter.Provider

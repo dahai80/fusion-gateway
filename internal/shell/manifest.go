@@ -29,6 +29,11 @@ const (
     StatusOnline      Status = "online"
     StatusUnreachable Status = "unreachable"
     StatusOffline     Status = "offline"
+    // #895: a dynamic registration with a fresh heartbeat and a declared
+    // health endpoint but zero completed health probes. Unverified, not
+    // dead — the empty -> warming -> healthy ordering makes "registered
+    // but never probed" observable instead of masquerading as online.
+    StatusWarming Status = "warming"
 )
 
 // ManifestView is what GET /api/v1/shell/manifests returns: the manifest
@@ -42,6 +47,13 @@ type ManifestView struct {
     // status below online — stale heartbeat (unreachable) or never
     // registered (offline static fallback).
     Unreachable     bool `json:"unreachable"`
+    // #895: generation observability (xDS NACK analog) — how many
+    // registrations the registry last accepted for this id, and the
+    // would-be generation plus validation detail of its last rejection.
+    // Zero values omit from the payload.
+    LastAcceptedGeneration uint64 `json:"last_accepted_generation,omitempty"`
+    LastRejectedGeneration uint64 `json:"last_rejected_generation,omitempty"`
+    LastRejectionDetail    string `json:"last_rejection_detail,omitempty"`
     healthGeneration uint64
 }
 
@@ -116,6 +128,14 @@ type Registry struct {
     // (#253) — a restart re-registers them, yet the process-lifetime menu
     // loss is a config-plane change, not an API one.
     builtins map[string]struct{}
+    // #895: per-manifest generation observability (xDS NACK analog).
+    // lastAcceptedGen counts accepted upserts per id; a rejected upsert
+    // records the would-be generation and the validation detail so the
+    // submitter can observe what the registry last accepted and why it
+    // last said no. One atomic write under mu in Upsert/recordRejection.
+    lastAcceptedGen     map[string]uint64
+    lastRejectedGen     map[string]uint64
+    lastRejectionDetail map[string]string
     // proxyUpstreams mirrors web_shell.modules[*].upstream (the static
     // proxy mapping the server feeds in at setup). Read-only drift
     // reference: when a module self-registers an upstream that disagrees
@@ -146,6 +166,9 @@ func NewRegistry(staticFallback []config.ShellManifest, allowlist []string, hear
         lastHealthOK:    make(map[string]bool),
         healthVerificationRequired: make(map[string]bool),
         healthGeneration: make(map[string]uint64),
+        lastAcceptedGen:     make(map[string]uint64),
+        lastRejectedGen:     make(map[string]uint64),
+        lastRejectionDetail: make(map[string]string),
         builtins:        make(map[string]struct{}),
         proxyUpstreams:  make(map[string]string),
     }
@@ -166,17 +189,25 @@ func (r *Registry) SetProxyUpstreams(m map[string]string) {
 // Upsert registers or refreshes a manifest. Validation: required fields, id
 // shape (fusion-*), device/category vocabulary, and the entry origin
 // whitelist (A7 — reject 403 at registration, not at load time).
+// #895: every outcome is observable — an accepted upsert bumps the per-id
+// accepted generation, a rejected one records the would-be generation and
+// the validation detail (xDS NACK analog).
 func (r *Registry) Upsert(m config.ShellManifest) error {
     if err := validateManifest(m); err != nil {
+        r.recordRejection(m.ID, err)
         return err
     }
     if !strings.HasPrefix(m.ID, "fusion-") {
-        return fmt.Errorf("manifest id %q must use the fusion-<name> prefix", m.ID)
+        err := fmt.Errorf("manifest id %q must use the fusion-<name> prefix", m.ID)
+        r.recordRejection(m.ID, err)
+        return err
     }
     if err := r.checkEntryAllowlist(m.Entry); err != nil {
+        r.recordRejection(m.ID, err)
         return err
     }
     if err := validateUpstreamURL(m); err != nil {
+        r.recordRejection(m.ID, err)
         return err
     }
 
@@ -207,6 +238,7 @@ func (r *Registry) Upsert(m config.ShellManifest) error {
         e.serviceKeyAuthAt = prev.serviceKeyAuthAt
     }
     r.dynamic[m.ID] = e
+    r.lastAcceptedGen[m.ID]++
     if exists && probeIdentityChanged(prev.manifest, e.manifest) {
         r.invalidateHealthLocked(m.ID)
     }
@@ -231,10 +263,33 @@ func (r *Registry) Upsert(m config.ShellManifest) error {
     return nil
 }
 
+// recordRejection stores the would-be generation and validation detail for
+// a rejected registration (#895). Unattributable payloads (empty id) are
+// skipped — there is no manifest to attach the observation to. The log is
+// throttled: modules retry on their heartbeat cadence, an unthrottled WARN
+// would flood the log the way the #281 sweep cleaned up.
+func (r *Registry) recordRejection(id string, err error) {
+    if id == "" {
+        return
+    }
+    r.mu.Lock()
+    r.lastRejectedGen[id] = r.lastAcceptedGen[id] + 1
+    r.lastRejectionDetail[id] = err.Error()
+    r.mu.Unlock()
+    if rejectWarn.Allow(id) {
+        slog.Warn("shell manifest registration rejected", "id", id, "error", err)
+    }
+}
+
 // groupTitleWarn throttles group-title mismatch warnings (#297): sibling
 // modules re-register on every heartbeat (15s), an unthrottled WARN would
 // flood the log the way the #281 log-flood sweep cleaned up.
 var groupTitleWarn = logthrottle.New(5 * time.Minute)
+
+// rejectWarn throttles #895 registration-rejection warnings: rejected
+// payloads re-arrive on the module heartbeat cadence, same flood risk the
+// other registry throttles guard against.
+var rejectWarn = logthrottle.New(5 * time.Minute)
 
 // categoryWarn throttles legacy-category normalization warnings (#463): one
 // per (module, raw value) per window — the end state is every module
@@ -768,6 +823,17 @@ func probeIdentityChanged(previous, current config.ShellManifest) bool {
     return previous.Health != current.Health || previous.Upstream != current.Upstream || previous.APIKey != current.APIKey
 }
 
+// probeableHealthDeclared reports whether the manifest health field names an
+// endpoint the poller can actually probe: an absolute http(s) URL or a
+// /shell/<id>/-form same-origin path. A bare relative path ("/healthz") is
+// only resolvable when a base origin is configured; the warming status must
+// not latch onto endpoints no probe will ever complete for (#895).
+func probeableHealthDeclared(health string) bool {
+    return strings.HasPrefix(health, "http://") ||
+        strings.HasPrefix(health, "https://") ||
+        strings.HasPrefix(health, "/shell/")
+}
+
 // List returns static fallback entries plus dynamic registrations, each with
 // its derived status. Static entries whose id has a dynamic registration are
 // suppressed (the dynamic one wins). Stale dynamic entries stay listed as
@@ -799,8 +865,19 @@ func (r *Registry) List() []ManifestView {
                 break
             }
         }
-        if (strings.HasPrefix(m.Health, "http://") || strings.HasPrefix(m.Health, "https://") || strings.HasPrefix(m.Health, "/shell/")) && r.healthVerificationRequired[m.ID] {
+        if probeableHealthDeclared(m.Health) && r.healthVerificationRequired[m.ID] {
             status = StatusUnreachable
+        }
+        // #895: registered + heartbeat-current + a probeable declared
+        // health endpoint + zero completed health probes = warming. A
+        // completed-but-failed probe stays unreachable (fresh failure
+        // visible, #885); a bare-relative health path the poller cannot
+        // resolve (no base origin) keeps the pre-warming online behavior
+        // because no probe will ever complete for it.
+        if status == StatusOnline && probeableHealthDeclared(m.Health) {
+            if _, observed := r.lastHealthOK[m.ID]; !observed {
+                status = StatusWarming
+            }
         }
         m.APIKey = ""
         m.Category = normalizeCategory(m.ID, m.Category)
@@ -809,7 +886,10 @@ func (r *Registry) List() []ManifestView {
             Status:        status,
             LastHeartbeat: e.lastHeartbeat,
             Registered:    true,
-            Unreachable:   status != StatusOnline,
+            Unreachable:   status == StatusUnreachable || status == StatusOffline,
+            LastAcceptedGeneration: r.lastAcceptedGen[m.ID],
+            LastRejectedGeneration: r.lastRejectedGen[m.ID],
+            LastRejectionDetail:    r.lastRejectionDetail[m.ID],
             healthGeneration: r.healthGeneration[m.ID],
         })
     }
