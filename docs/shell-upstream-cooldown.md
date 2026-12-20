@@ -1,12 +1,12 @@
 ---
-doc_id: fusion-gateway/design
+doc_id: fusion-gateway/guide
 product: fusion-gateway
 class: core
 entry: service
-doc_type: design
+doc_type: guide
 title: { zh: "Shell 上游冷却（离群剔除）", en: "Shell upstream cooldown (outlier ejection)" }
 audience: engineer
-status: approved
+status: draft
 version: 1.0
 updated: 2026-12-20
 owner: "@dahai"
