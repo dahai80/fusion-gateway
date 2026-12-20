@@ -28,7 +28,13 @@ func BudgetBlock(st store.Store) func(http.Handler) http.Handler {
                 return
             }
 
-            if keyCfg.BudgetLimit <= 0 && keyCfg.DailyBudgetLimit <= 0 {
+            // #765-followup: a team-bound key without its own budget limits
+            // must still reach the per-tenant (team) daily quota check below.
+            // Skipping the whole gate here let tenants without per-key budgets
+            // bypass their team's DailyQuotaLimit entirely.
+            p := PrincipalFromContext(r.Context())
+            hasTeam := p != nil && p.Team != nil && p.Team.ID != ""
+            if keyCfg.BudgetLimit <= 0 && keyCfg.DailyBudgetLimit <= 0 && !hasTeam {
                 next.ServeHTTP(w, r)
                 return
             }
@@ -38,37 +44,39 @@ func BudgetBlock(st store.Store) func(http.Handler) http.Handler {
                 return
             }
 
-            used, _, exceeded, err := st.CheckQuota(keyCfg.Name)
-            if err != nil {
-                // AH5 (audit P0): fail-closed. A quota-store error (Redis
-                // disconnect, memory-store corruption) previously allowed the
-                // request through ("budget check failed, allowing request"), so
-                // a BudgetLimit=100 key could consume unboundedly during a
-                // store outage — billing bypass. Commercial safety gates must
-                // fail closed: when we cannot verify the budget, refuse rather
-                // than risk unlimited spend. 503 (not 403) signals a transient
-                // infrastructure fault the client may retry, distinct from a
-                // hard quota-exceeded 403. The master key is unaffected — it
-                // has no keyCfg.Name budget path (Name=="master" has no
-                // BudgetLimit, so the BudgetLimit<=0 guard above already passed
-                // it through before reaching here for non-budgeted keys).
-                slog.Error("budget check failed, refusing request (fail-closed)",
-                    "key", keyCfg.Name, "error", err)
-                http.Error(w, `{"error":{"message":"Budget quota check unavailable","type":"quota_error"}}`, http.StatusServiceUnavailable)
-                return
-            }
+            if keyCfg.BudgetLimit > 0 || keyCfg.DailyBudgetLimit > 0 {
+                used, _, exceeded, err := st.CheckQuota(keyCfg.Name)
+                if err != nil {
+                    // AH5 (audit P0): fail-closed. A quota-store error (Redis
+                    // disconnect, memory-store corruption) previously allowed the
+                    // request through ("budget check failed, allowing request"), so
+                    // a BudgetLimit=100 key could consume unboundedly during a
+                    // store outage — billing bypass. Commercial safety gates must
+                    // fail closed: when we cannot verify the budget, refuse rather
+                    // than risk unlimited spend. 503 (not 403) signals a transient
+                    // infrastructure fault the client may retry, distinct from a
+                    // hard quota-exceeded 403. The master key is unaffected — it
+                    // has no keyCfg.Name budget path (Name=="master" has no
+                    // BudgetLimit, so the guard above already passed it through
+                    // before reaching here for non-budgeted keys).
+                    slog.Error("budget check failed, refusing request (fail-closed)",
+                        "key", keyCfg.Name, "error", err)
+                    http.Error(w, `{"error":{"message":"Budget quota check unavailable","type":"quota_error"}}`, http.StatusServiceUnavailable)
+                    return
+                }
 
-            if exceeded {
-                // #765: spend-limit denials are 429 rate-limit semantics with
-                // a structured error code (cc-gateway analog), not a bare 403 —
-                // clients key retry/backoff policy off the status class and
-                // the error_code, not the prose message.
-                slog.Warn("budget exceeded, blocking request",
-                    "key", keyCfg.Name,
-                    "used", used,
-                )
-                writeSpendLimit429(w, "Budget quota exceeded")
-                return
+                if exceeded {
+                    // #765: spend-limit denials are 429 rate-limit semantics with
+                    // a structured error code (cc-gateway analog), not a bare 403 —
+                    // clients key retry/backoff policy off the status class and
+                    // the error_code, not the prose message.
+                    slog.Warn("budget exceeded, blocking request",
+                        "key", keyCfg.Name,
+                        "used", used,
+                    )
+                    writeSpendLimit429(w, "Budget quota exceeded")
+                    return
+                }
             }
 
             // #159: per-tenant (team) daily quota check. The gateway is the
@@ -77,7 +85,7 @@ func BudgetBlock(st store.Store) func(http.Handler) http.Handler {
             // the inference pool. Fail-closed mirrors the per-key path. Only
             // checked when a team is bound and configured a daily cap; the
             // cumulative QuotaLimit cap is still owned by CheckTeamQuota.
-            if p := PrincipalFromContext(r.Context()); p != nil && p.Team != nil && p.Team.ID != "" {
+            if hasTeam {
                 _, _, teamOk, teamErr := st.CheckTeamQuota(p.Team.ID)
                 if teamErr != nil {
                     slog.Error("tenant budget check failed, refusing request (fail-closed)",
@@ -97,3 +105,4 @@ func BudgetBlock(st store.Store) func(http.Handler) http.Handler {
         })
     }
 }
+
