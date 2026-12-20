@@ -314,7 +314,14 @@ func (p *authPortal) allow(ip string) bool {
 // janitor purges expired codes and stale rate windows periodically. Runs as
 // a lifecycle.Worker (bare-goroutine gate) so Shutdown cancels + joins it.
 func (p *authPortal) janitor(ctx context.Context) {
-    ticker := time.NewTicker(time.Duration(p.cfg.CodeTTLSecs) * time.Second)
+    interval := p.cfg.CodeTTLSecs
+    if interval <= 0 {
+        // Mirror the register-path default so a zero-value authPortal (tests,
+        // future callers) cannot panic in time.NewTicker with a non-positive
+        // interval.
+        interval = 60
+    }
+    ticker := time.NewTicker(time.Duration(interval) * time.Second)
     defer ticker.Stop()
     for {
         select {
