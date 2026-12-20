@@ -1,0 +1,21 @@
+# Cluster Token Environment Binding
+
+Issue: #904.
+
+## Intent
+
+Allow authenticated Gateway-to-Master delegation without storing the cluster shared token in YAML.
+
+## Approaches
+
+- Use the existing `bindSecretEnv` pattern for `cluster.master.shared_token` and `FUSION_CLUSTER_TOKEN`. This matches other deployment secrets and fusion-multi-node's token source. Selected.
+- Rely on `AutomaticEnv` or place the token in YAML. Rejected: nested-key behavior is unsupported here, and the secret must remain outside YAML.
+- Add a new secret loader or file reference. Rejected as unnecessary for one existing secret.
+
+## Design
+
+Bind `FUSION_CLUSTER_TOKEN` on initial configuration load and reload. Preserve the file value when the environment variable is absent. Tests use only a non-secret fixture token. No routing or default configuration changes.
+
+## Constraints
+
+No GPU activity. No `fusion-multi-nodes` edits. Production deployment follows review and merge; do not claim activation while Gateway remains standalone.
