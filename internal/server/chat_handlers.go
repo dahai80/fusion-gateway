@@ -349,6 +349,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             if !mmOK {
                 slog.Info("overflow cooldown active but multimodal request has no cloud VLM, keeping local decision",
                     "model", req.Model, "cooldown", ov.Cooldown.String())
+            } else if !router.PrivacyCloudAllowed(ctx, config.GetSnapshot()) {
+                // #906: a local_only / tainted pin excludes cloud from the
+                // allowed set — the cooldown optimization must not lift the
+                // request out of it (#800: privacy checks re-execute on every
+                // late backend switch). Keep the local decision; if local
+                // fails the error-path A4 check rejects retryably.
+                slog.Info("overflow cooldown active but privacy pin excludes cloud, keeping local decision",
+                    "model", req.Model, "cooldown", ov.Cooldown.String())
             } else if mmDivert != nil {
                 decision = mmDivert
                 slog.Info("overflow cooldown active, multimodal request diverted to cloud VLM",
@@ -1047,6 +1055,20 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     slog.Warn("cloud overflow refused for multimodal request: no cloud VLM configured (fail-closed), surfacing local stream error",
                         "backend", decision.Backend, "model", req.Model, "error", err,
                         "hint", "configure routing.multimodal.cloud_backend + cloud_model")
+                } else if !router.PrivacyCloudAllowed(ctx, config.GetSnapshot()) {
+                    // #906: same privacy re-check as the non-stream A4 path —
+                    // a local_only / tainted pin never leaves the allowed set,
+                    // even when the local stream-establish failed.
+                    slog.Warn("privacy pin excludes cloud, refusing stream overflow (fail-closed)",
+                        "backend", decision.Backend, "model", req.Model, "local_error", err)
+                    s.recordCloudOverflowEvent("privacy_blocked", string(decision.Backend), "", req.Model, 0)
+                    s.stampRouteInfo(ctx, req, decision, provider.Name())
+                    w.Header().Set("Content-Type", "application/json")
+                    w.Header().Set("Retry-After", "5")
+                    w.WriteHeader(http.StatusTooManyRequests)
+                    fmt.Fprintf(w, `{"error":{"message":"privacy constraints exclude cloud backends and the local backend failed, retry shortly","type":"rate_limit_error"}}`)
+                    s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "privacy_rejected")
+                    return
                 } else {
                     cloudDecision := &router.RouteDecision{Backend: router.CloudBackend, Reason: "overflow_stream"}
                     if mmDivert != nil {
@@ -1753,6 +1775,22 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                     slog.Warn("multimodal request cannot overflow to text-only cloud default (no cloud VLM configured), surfacing local error",
                         "backend", decision.Backend, "model", req.Model, "error", err,
                         "hint", "configure routing.multimodal.cloud_backend + cloud_model")
+                } else if !router.PrivacyCloudAllowed(ctx, config.GetSnapshot()) {
+                    // #906: re-check the #800 privacy allowed set before the
+                    // A4 local-failure fallback dispatches to cloud — the
+                    // initial decision was local, so enforcePrivacy never ran
+                    // on a cloud candidate and a local_only / tainted pin
+                    // would otherwise leak the request to public cloud.
+                    slog.Warn("privacy pin excludes cloud, refusing A4 overflow (fail-closed)",
+                        "backend", decision.Backend, "model", req.Model, "local_error", err)
+                    s.recordCloudOverflowEvent("privacy_blocked", string(decision.Backend), "", req.Model, 0)
+                    s.stampRouteInfo(ctx, req, decision, provider.Name())
+                    w.Header().Set("Content-Type", "application/json")
+                    w.Header().Set("Retry-After", "5")
+                    w.WriteHeader(http.StatusTooManyRequests)
+                    fmt.Fprintf(w, `{"error":{"message":"privacy constraints exclude cloud backends and the local backend failed, retry shortly","type":"rate_limit_error"}}`)
+                    s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "privacy_rejected")
+                    return
                 } else {
                     fallbackProvider := s.resolveCloudProvider(mmDivert, req, nil)
                     if fallbackProvider != nil {
