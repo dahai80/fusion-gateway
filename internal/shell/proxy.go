@@ -88,6 +88,10 @@ type Proxy struct {
     // upstreams short-circuit to a structured 503 before dialing. nil =
     // disabled (default).
     cooldown   *UpstreamCooldown
+    // adaptive (#908): per-upstream Gradient2 concurrency limit measured
+    // from RTT. Non-nil = requests beyond the measured limit short-circuit
+    // with a Retry-After before dialing. nil = disabled (default).
+    adaptive   *AdaptiveLimit
     transports sync.Map // "<moduleID>|<upstream>" -> *http.Client (built once per pair)
     bodyCap     int64
 }
@@ -231,6 +235,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         }
     }
 
+    // #908: a saturated (healthy but slow) upstream short-circuits with a
+    // Retry-After instead of piling onto the queue that is causing the
+    // latency. Slot is released when the reverse proxy hop completes.
+    if p.adaptive != nil {
+        if ok, retryAfter := p.adaptive.Acquire(upstream); !ok {
+            slog.Warn("shell proxy upstream at adaptive limit, request short-circuited",
+                "module", moduleID, "upstream", upstream, "path", rest,
+                "retry_after", retryAfter.String())
+            cooldownEnvelope(w, moduleID, retryAfter)
+            return
+        }
+    }
+
     client, err := p.moduleClient(moduleID, upstream)
     if err != nil {
         slog.Error("shell proxy upstream invalid", "module", moduleID, "upstream", upstream, "error", err)
@@ -253,6 +270,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
     }
 
     target, _ := url.Parse(upstream)
+    adaptiveStart := time.Now()
     rp := &httputil.ReverseProxy{
         Rewrite: func(pr *httputil.ProxyRequest) {
             pr.SetURL(target)
@@ -363,6 +381,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         w.Header().Set("Cache-Control", "no-store, max-age=0")
     }
     rp.ServeHTTP(w, r)
+    // #908: release the adaptive slot after the full hop (headers + body).
+    // RTT includes body streaming — a slow stream is exactly the saturation
+    // signal the limit is measuring.
+    if p.adaptive != nil {
+        p.adaptive.Release(upstream, time.Since(adaptiveStart))
+    }
 }
 
 // HealthPoller polls each registered manifest's health URL and records
