@@ -227,7 +227,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     ctx = canaryDecisionContext(ctx, decision)
     ctx = withCanaryRouteDecision(ctx, decision)
 
-    slog.Info("anthropic messages route decision", "model", antReq.Model, "backend", string(decision.Backend), "reason", decision.Reason, "input_tokens", inputTokens)
+    slog.Info("anthropic messages route decision", "model", antReq.Model, "backend", string(decision.Backend), "reason", decision.Reason, "input_tokens", inputTokens,
+        "gen_ai.request.model", antReq.Model, "gen_ai.system", observability.GenAISystemForBackend(string(decision.Backend)))
 
     // #log-tokens: stamp model/route info on the request-log entry as soon as
     // the route is resolved — BEFORE any early-exit (backend gate, slot queue,

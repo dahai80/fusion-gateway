@@ -393,6 +393,7 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     duration := time.Since(start).Seconds()
     observability.RecordDuration(string(decision.Backend), req.Model, duration)
     observability.RecordTokens("input", string(decision.Backend), budget.InputTokens)
+    observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "input", budget.InputTokens)
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         logEntry.Model = req.Model
         logEntry.ChannelName = provider.Name()
