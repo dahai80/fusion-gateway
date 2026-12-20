@@ -1,3 +1,19 @@
+---
+doc_id: fusion-gateway/guide
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "集群令牌环境变量绑定实施计划", en: "Cluster Token Environment Binding Implementation Plan" }
+audience: engineer
+status: draft
+version: 0.9.20
+updated: 2026-12-20
+owner: "@dahai"
+source_of_truth:
+    - docs/superpowers/plans/2026-12-20-cluster-token-env.md
+---
+
 # Cluster Token Environment Binding Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

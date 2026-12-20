@@ -1,3 +1,19 @@
+---
+doc_id: fusion-gateway/guide
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "集群令牌环境变量绑定设计", en: "Cluster Token Environment Binding" }
+audience: engineer
+status: draft
+version: 0.9.20
+updated: 2026-12-20
+owner: "@dahai"
+source_of_truth:
+    - docs/superpowers/specs/2026-12-20-cluster-token-env-design.md
+---
+
 # Cluster Token Environment Binding
 
 Issue: #904.
