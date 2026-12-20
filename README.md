@@ -142,6 +142,7 @@ The image ships a minimal `config.container.yaml` (auth off, `auto_start` off, `
 |-----|------------|---------|---------|
 | `FUSION_GATEWAY_PORT` | `server.port` | 11432 | In-container listen port (must match `EXPOSE`/`-p`) |
 | `FUSION_MLX_URL` | `backends.fusion-mlx.base_url` | `http://host.docker.internal:11434` | Reach bare-metal fusion-mlx on the Docker host |
+| `FUSION_CLUSTER_TOKEN` | `cluster.master.shared_token` | "" | Authenticate chat delegation to fusion-multi-node Master without storing the token in YAML; an unset or empty value preserves the YAML token |
 | `FG_MASTER_KEY` | `auth.master_key` | "" | Admin-equivalent key + `/metrics` gate (set for production) |
 | `FG_ENCRYPTION_MASTER_KEY` | `encryption.master_key` | "" | Protects OAuth2/connector tokens at rest |
 | `FG_ADMIN_JWT_SECRET` | `admin.jwt_secret` | "" | HS256 signing key for admin dashboard sessions (#175) |

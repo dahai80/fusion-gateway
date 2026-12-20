@@ -2511,6 +2511,9 @@ func bindSecretEnv(v *viper.Viper) {
 	// reaches the backend key only via an explicit api_key_env reference
 	// (normalizeBackends), which is what the shipped configs use.
 	v.BindEnv("backends.fusion-mlx.api_key", "FUSION_MLX_API_KEY")
+	// #904: cluster.master.shared_token shares the cluster token file source
+	// with fusion-multi-node without requiring a plaintext token in config.yaml.
+	v.BindEnv("cluster.master.shared_token", "FUSION_CLUSTER_TOKEN")
 	// #493: FUSION_NETWORK_TIER drives the deployment network tier
 	// (local|lan) with env-first precedence, same family as the other
 	// deployment-injected settings.

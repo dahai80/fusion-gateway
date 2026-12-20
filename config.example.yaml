@@ -684,6 +684,8 @@ cluster:
     #       memory_gb: 128
     master:
         address: "http://127.0.0.1:9753"  # fusion-multi-node Master address
+        # FUSION_CLUSTER_TOKEN overrides this value on load and reload.
+        # Keep production tokens in the environment instead of YAML.
         shared_token: ""                   # authentication token
         ignore_strategy: false             # #119/#868: false delegates cluster chat
                                            # directly to Master, which selects one
