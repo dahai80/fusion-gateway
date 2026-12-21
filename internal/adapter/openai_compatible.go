@@ -10,6 +10,7 @@ import (
     "strings"
 
 	"github.com/fusion-gateway/fusion-gateway/internal/safego"
+    "github.com/fusion-gateway/fusion-gateway/internal/httpx"
     "net/http"
     "time"
 
@@ -41,10 +42,10 @@ func NewOpenAICompatibleProvider(name string, backendCfg config.BackendConfig) *
     streamTransport, ok := baseTransport.(*http.Transport)
     if !ok {
         slog.Warn("TransportForBackend not *http.Transport, stream client cannot set ResponseHeaderTimeout", "backend", backendCfg.BaseURL)
-        streamTransport = &http.Transport{ResponseHeaderTimeout: timeout, Proxy: http.ProxyFromEnvironment}
+        streamTransport = &http.Transport{ResponseHeaderTimeout: httpx.ResolveResponseHeaderTimeout(backendCfg), Proxy: http.ProxyFromEnvironment}
     } else {
         streamTransport = streamTransport.Clone()
-        streamTransport.ResponseHeaderTimeout = timeout
+        streamTransport.ResponseHeaderTimeout = httpx.ResolveResponseHeaderTimeout(backendCfg)
     }
 
     return &OpenAICompatibleProvider{

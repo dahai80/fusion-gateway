@@ -209,6 +209,14 @@ func resolveResponseHeaderTimeout(cfg config.BackendConfig) time.Duration {
     return defaultResponseHeaderTimeout
 }
 
+// ResolveResponseHeaderTimeout re-exports resolveResponseHeaderTimeout for
+// callers outside httpx (GW-007: stream transport clones must carry the same
+// factory-resolved header timeout as the non-stream half, not the overall
+// backend timeout).
+func ResolveResponseHeaderTimeout(cfg config.BackendConfig) time.Duration {
+    return resolveResponseHeaderTimeout(cfg)
+}
+
 // resolveMaxConnsPerHost returns the configured cap or the safe default,
 // logging when the default is applied so an operator can see the effective FD
 // bound per host. A negative config value is treated as "no explicit cap" (the
