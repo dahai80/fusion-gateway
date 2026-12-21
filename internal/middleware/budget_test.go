@@ -305,3 +305,58 @@ func assertSpendLimitBody(t *testing.T, body string) {
         }
     }
 }
+func TestBudgetBlock_TeamQuotaWithoutKeyBudget(t *testing.T) {
+    st := &mockBudgetStore{teamOk: false}
+    p := &Principal{
+        KeyConfig: &config.AuthKeyConfig{Name: "team-key"},
+        Team:      &TeamInfo{ID: "teamA", Name: "Team A"},
+    }
+    ctx := ContextWithPrincipal(context.Background(), p)
+    handler := BudgetBlock(st)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        t.Fatal("team quota must apply without a per-key budget")
+    }))
+    req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+    rec := httptest.NewRecorder()
+    handler.ServeHTTP(rec, req)
+    if rec.Code != http.StatusTooManyRequests {
+        t.Fatalf("expected 429 for team-only quota, got %d", rec.Code)
+    }
+    assertSpendLimitBody(t, rec.Body.String())
+    if st.teamCallCount != 1 {
+        t.Fatalf("expected team quota checked once, got %d", st.teamCallCount)
+    }
+}
+
+func TestBudgetBlock_TeamStoreErrorWithoutKeyBudget(t *testing.T) {
+    st := &mockBudgetStore{teamErr: errors.New("store unavailable")}
+    p := &Principal{
+        KeyConfig: &config.AuthKeyConfig{Name: "team-key"},
+        Team:      &TeamInfo{ID: "teamA", Name: "Team A"},
+    }
+    ctx := ContextWithPrincipal(context.Background(), p)
+    handler := BudgetBlock(st)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        t.Fatal("team store errors must fail closed without a per-key budget")
+    }))
+    req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+    rec := httptest.NewRecorder()
+    handler.ServeHTTP(rec, req)
+    if rec.Code != http.StatusServiceUnavailable {
+        t.Fatalf("expected 503 for team store error, got %d", rec.Code)
+    }
+}
+
+func TestBudgetBlock_UnlimitedKeyWithoutTeamSkipsQuota(t *testing.T) {
+    st := &mockBudgetStore{err: errors.New("store unavailable")}
+    p := &Principal{KeyConfig: &config.AuthKeyConfig{Name: "unlimited"}}
+    ctx := ContextWithPrincipal(context.Background(), p)
+    handler := BudgetBlock(st)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.WriteHeader(http.StatusOK)
+    }))
+    req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+    rec := httptest.NewRecorder()
+    handler.ServeHTTP(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected unlimited key to pass, got %d", rec.Code)
+    }
+}
+

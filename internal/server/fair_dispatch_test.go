@@ -174,6 +174,48 @@ func TestFairQueueIsTheOnlyLocalWaitLayerWhenEnabled(t *testing.T) {
     }
 }
 
+func TestAnthropicFairAccountingUnavailableRejectsBeforeTierWait(t *testing.T) {
+    cfg := &config.ConfigSnapshot{Config: config.DefaultConfig()}
+    cfg.Config.Routing.Mode = "local"
+    cfg.Config.Routing.TierQueue.Enabled = true
+    cfg.Config.Routing.TierQueue.MaxConcurrent = 1
+    cfg.Config.Routing.TierQueue.QueueTimeout = 5 * time.Second
+    cfg.Config.Routing.FairQueue.Enabled = true
+    cfg.Config.Routing.FairQueue.Mode = "enforced"
+    cfg.Config.Routing.FairQueue.Redis.Addr = "127.0.0.1:1"
+    cfg.Config.Routing.FairQueue.KeyPrefix = "test:871:anthropic-unavailable"
+    cfg.Config.Routing.FairQueue.MaxConcurrent = 1
+    cfg.Config.Routing.FairQueue.QueueTimeout = 5 * time.Second
+    engine := router.NewEngine(cfg, hardware.NewCollector(&cfg.Config.Hardware))
+    defer engine.Shutdown()
+    provider := &h2MockMessagesProvider{h2MockProvider: h2MockProvider{name: "fusion-mlx"}}
+    s := newTestServer()
+    s.router = engine
+    s.router.SetLocalReady(true)
+    s.pool.Register("fusion-mlx", provider, config.BackendConfig{Type: "fusion-mlx", Enabled: true})
+    tierSeat, err := engine.LocalTierQueue().Acquire(context.Background(), router.TierGeneral)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer tierSeat()
+    req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`))
+    rec := httptest.NewRecorder()
+    s.handleAnthropicMessages(rec, req)
+    if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), router.ErrFairAccountingUnavailable.Error()) {
+        t.Fatalf("unavailable fair accounting response = %d body=%s, want 429", rec.Code, rec.Body.String())
+    }
+    tierWaiters := 0
+    for _, count := range engine.LocalTierQueue().Waiters() {
+        tierWaiters += count
+    }
+    if tierWaiters != 0 {
+        t.Fatalf("tier waiters = %d after fair accounting rejection, want 0", tierWaiters)
+    }
+    if provider.streamCalled {
+        t.Fatal("fair accounting rejection reached native messages provider")
+    }
+}
+
 type fairDispatchTestLease struct {
     mu sync.Mutex
     output int

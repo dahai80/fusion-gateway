@@ -4,6 +4,7 @@
 package server
 
 import (
+    "context"
     "crypto/rand"
     "crypto/rsa"
     "encoding/base64"
@@ -296,3 +297,30 @@ func TestAuthPortalLoginLockout(t *testing.T) {
         t.Fatalf("post-clear login: want 200, got %d", rec.Code)
     }
 }
+
+func TestAuthPortalJanitorUsesDefaultTTL(t *testing.T) {
+    p := &authPortal{
+        cfg:   config.AuthPortalConfig{CodeTTLSecs: 0},
+        codes: make(map[string]*authCodeGrant),
+        hits:  make(map[string][]time.Time),
+    }
+    ctx, cancel := context.WithCancel(context.Background())
+    defer cancel()
+    done := make(chan struct{})
+    go func() {
+        defer close(done)
+        p.janitor(ctx)
+    }()
+    select {
+    case <-done:
+        t.Fatal("janitor returned instead of running with the default TTL")
+    case <-time.After(50 * time.Millisecond):
+    }
+    cancel()
+    select {
+    case <-done:
+    case <-time.After(time.Second):
+        t.Fatal("janitor did not stop after cancellation")
+    }
+}
+

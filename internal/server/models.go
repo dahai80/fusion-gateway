@@ -41,6 +41,14 @@ func appendUniqueStrings(dst []string, values ...string) []string {
 // single unreachable cloud backend cannot stall the /v1/models endpoint.
 const listModelsPerProviderTimeout = 3 * time.Second
 
+// listModelsCloudProviderTimeout bounds cloud backends only (#914): the
+// legacy 3s per-provider budget matched clients' /v1/models health deadline
+// (fusion-code times out at 3s), so one unreachable cloud backend stalled
+// every local health probe to exactly that deadline. Cloud catalogs are not
+// on the critical path for local-first clients — serve local models after
+// the shorter window and log the skipped provider.
+const listModelsCloudProviderTimeout = 1 * time.Second
+
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
     ctx := adapter.WithFusionHeaders(r.Context(), r)
     snap := config.SnapshotFromContext(ctx)
@@ -300,7 +308,11 @@ func (s *Server) listModelsConcurrent(ctx context.Context, names []string) []ada
                 results <- providerResult{name: name, err: fmt.Errorf("provider not found")}
                 return
             }
-            pCtx, cancel := context.WithTimeout(ctx, listModelsPerProviderTimeout)
+            timeout := listModelsPerProviderTimeout
+            if !s.pool.IsLocalProvider(name) {
+                timeout = listModelsCloudProviderTimeout
+            }
+            pCtx, cancel := context.WithTimeout(ctx, timeout)
             defer cancel()
             providerModels, err := provider.ListModels(pCtx)
             results <- providerResult{name: name, models: providerModels, err: err}

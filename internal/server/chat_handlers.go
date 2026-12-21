@@ -8,6 +8,7 @@ import (
     "io"
     "log/slog"
     "net/http"
+    "sort"
     "strings"
     "time"
 
@@ -36,6 +37,47 @@ func (s *Server) clampMaxTokens(v *int, path string) {
     }
     slog.Info("clamping max_tokens to configured ceiling", "path", path, "requested", *v, "ceiling", ceiling)
     *v = ceiling
+}
+
+// masterChatAllowedFields (#868): top-level fields the cluster master chat
+// contract accepts (ChatCompletionsProxyRequest + agent ALLOWED_EXTRA_KEYS
+// sampling keys). Anything else the master would 422 — reject it here, never
+// silently drop it.
+var masterChatAllowedFields = map[string]bool{
+    "model":            true,
+    "messages":         true,
+    "temperature":      true,
+    "max_tokens":       true,
+    "stream":           true,
+    "stream_options":   true,
+    "stop":             true,
+    "top_p":            true,
+    "top_k":            true,
+    "repeat_penalty":   true,
+    "seed":             true,
+    "tools":            true,
+    "tool_choice":      true,
+    "response_format":  true,
+    "grammar":          true,
+    "grammar_backend":  true,
+    "adapters":         true,
+}
+
+// unsupportedChatFields returns the top-level request-body keys that the
+// cluster master chat contract does not accept, in sorted order.
+func unsupportedChatFields(body []byte) []string {
+    var keys map[string]json.RawMessage
+    if err := json.Unmarshal(body, &keys); err != nil {
+        return nil
+    }
+    var unknown []string
+    for k := range keys {
+        if !masterChatAllowedFields[k] {
+            unknown = append(unknown, k)
+        }
+    }
+    sort.Strings(unknown)
+    return unknown
 }
 
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -294,7 +336,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // timeout latency again only to overflow on the error path. Placed before
     // checkBackendAccess so the access check runs against the actual target
     // (cloud). Cooldown 0 / never-armed = no-op, hybrid behavior unchanged.
-    if decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend {
+    if decision.Backend == router.LocalBackend {
         ov := s.overflowConfig(ctx)
         if ov.Enabled && ov.Cooldown > 0 && s.overflow.cooldownActive(time.Now()) {
             // #389: a multimodal request carries the LOCAL vision model id at
@@ -306,6 +348,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             mmDivert, mmOK := s.multimodalDivertDecision(&req)
             if !mmOK {
                 slog.Info("overflow cooldown active but multimodal request has no cloud VLM, keeping local decision",
+                    "model", req.Model, "cooldown", ov.Cooldown.String())
+            } else if !router.PrivacyCloudAllowed(ctx, config.GetSnapshot()) {
+                // #906: a local_only / tainted pin excludes cloud from the
+                // allowed set — the cooldown optimization must not lift the
+                // request out of it (#800: privacy checks re-execute on every
+                // late backend switch). Keep the local decision; if local
+                // fails the error-path A4 check rejects retryably.
+                slog.Info("overflow cooldown active but privacy pin excludes cloud, keeping local decision",
                     "model", req.Model, "cooldown", ov.Cooldown.String())
             } else if mmDivert != nil {
                 decision = mmDivert
@@ -339,6 +389,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         "reason", decision.Reason,
         "input_tokens", budget.InputTokens,
         "total_budget", budget.TotalBudget,
+        "gen_ai.request.model", req.Model,
+        "gen_ai.system", observability.GenAISystemForBackend(string(decision.Backend)),
     )
 
     // #120: multimodal request but no local vision model and no cloud VLM
@@ -384,6 +436,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         }
 
     case router.ClusterBackend:
+        // #868: master chat delegation — with default cluster.mode=master the
+        // master's /v1/chat/completions owns model-aware node selection and
+        // per-tenant quota; the gateway must not pre-select a node (double
+        // scheduling) and must not silently drop fields the master contract
+        // rejects (extra="forbid" → 422 upstream). Reject them here instead.
+        if s.cfg.Config.Cluster.MasterChatDelegation() {
+            if unknown := unsupportedChatFields(body); len(unknown) > 0 {
+                slog.Warn("rejecting chat fields unsupported by the master contract",
+                    "model", req.Model, "fields", strings.Join(unknown, ","))
+                writeTypedGatewayError(w, http.StatusBadRequest, "unsupported_chat_fields",
+                    "chat request fields not supported by cluster master contract: "+strings.Join(unknown, ", "))
+                return
+            }
+            slog.Info("forwarding chat to cluster master (master owns node selection)",
+                "model", req.Model, "reason", decision.Reason)
+            provider = adapter.NewMasterChatProvider(s.cfg.Config.Cluster.MasterChatAddress(), s.cfg.Config.Cluster.Master.SharedToken)
+            break
+        }
         if s.clusterDiscovery == nil || decision.NodeID == "" {
             slog.Warn("cluster backend selected but no discovery or nodeID, falling back to cloud",
                 "node_id", decision.NodeID,
@@ -475,7 +545,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         // #102/#159 slot lease would hold a second local-slot lease while
         // waiting and hide remote candidates behind local slots. The tier
         // wait is skipped here; RPM/TPM/KV admission upstream is untouched.
-        if s.router.LocalFairQueue() == nil {
+        if !s.router.LocalFairDispatchEnforced() {
             // #159: derive the 3-tier admission class. The bound tenant's Tier tag
             // wins (a tenant flagged "heavy" is admitted at heavy priority); else
             // a coarse heuristic from the request (streaming + a large-model hint
@@ -962,7 +1032,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         // conservatively (over-counts when cloud also fails, never
         // under-counts). Fail-closed / ceiling-reached → the local error
         // surfaces, same policy as non-stream.
-        if decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend {
+        if decision.Backend == router.LocalBackend {
             ov := s.overflowConfig(ctx)
             now := time.Now()
             if !ov.Enabled {
@@ -985,6 +1055,20 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     slog.Warn("cloud overflow refused for multimodal request: no cloud VLM configured (fail-closed), surfacing local stream error",
                         "backend", decision.Backend, "model", req.Model, "error", err,
                         "hint", "configure routing.multimodal.cloud_backend + cloud_model")
+                } else if !router.PrivacyCloudAllowed(ctx, config.GetSnapshot()) {
+                    // #906: same privacy re-check as the non-stream A4 path —
+                    // a local_only / tainted pin never leaves the allowed set,
+                    // even when the local stream-establish failed.
+                    slog.Warn("privacy pin excludes cloud, refusing stream overflow (fail-closed)",
+                        "backend", decision.Backend, "model", req.Model, "local_error", err)
+                    s.recordCloudOverflowEvent("privacy_blocked", string(decision.Backend), "", req.Model, 0)
+                    s.stampRouteInfo(ctx, req, decision, provider.Name())
+                    w.Header().Set("Content-Type", "application/json")
+                    w.Header().Set("Retry-After", "5")
+                    w.WriteHeader(http.StatusTooManyRequests)
+                    fmt.Fprintf(w, `{"error":{"message":"privacy constraints exclude cloud backends and the local backend failed, retry shortly","type":"rate_limit_error"}}`)
+                    s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "privacy_rejected")
+                    return
                 } else {
                     cloudDecision := &router.RouteDecision{Backend: router.CloudBackend, Reason: "overflow_stream"}
                     if mmDivert != nil {
@@ -1031,6 +1115,8 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     var cachedTokens int
     var lastChunkID string
     var terminalUsage streamTerminalUsage
+    // #915: local MLX delivers authoritative usage inline on the finish chunk.
+    terminalUsage.allowInlineFinal = isInlineFinalUsageProvider(provider, decision.Backend == router.LocalBackend)
     upstreamDone := false
 
     // F4 fix: idle watchdog + keepalive + timing summary, mirroring
@@ -1288,7 +1374,10 @@ streamDone:
             "chunks", chunkCount,
             "first_event_ttfb", firstTTFB,
             "last_event_idle", lastIdle,
-            "end_reason", endReason)
+            "end_reason", endReason,
+            "gen_ai.request.model", req.Model,
+            "gen_ai.system", observability.GenAISystemForBackend(string(decision.Backend)),
+            "gen_ai.response.finish_reasons", []string{endReason})
     }()
 
     // Plan §5.2: stamp TTFT/TPOT/chunk signals BEFORE the cancel/write_failed
@@ -1376,6 +1465,7 @@ streamDone:
     }
     observability.RecordDuration(string(decision.Backend), req.Model, duration)
     observability.RecordTokens("input", string(decision.Backend), budget.InputTokens)
+    observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "input", budget.InputTokens)
 
     // Update request log with model/channel/token details
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
@@ -1526,7 +1616,11 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // A4 cloud fallback below, and genuine upstream faults surface to the
     // client immediately. Cloud keeps the retry wrapper (headers arrive
     // before the first token; a cloud header timeout IS a transient fault).
-    if decision.Backend != router.LocalBackend && len(structuredSchema) == 0 {
+    // #868: master-delegated cluster chat is non-idempotent generation with a
+    // single upstream attempt — no RetryChat replay and no master-pool
+    // failover may re-send the prompt.
+    masterDelegated := decision.Backend == router.ClusterBackend && s.cfg.Config.Cluster.MasterChatDelegation()
+    if decision.Backend != router.LocalBackend && !masterDelegated && len(structuredSchema) == 0 {
         chatFn = middleware.RetryChat(s.cfg.Config.Routing.Retry, chatFn)
     }
     if len(structuredSchema) > 0 {
@@ -1668,7 +1762,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // surfaces, no cloud call); cost_ceiling caps the daily overflow spend
         // with an explicit error instead of a silent fallback to the broken
         // local backend; every overflow lands in fg_gateway_events.
-        if (decision.Backend == router.LocalBackend || decision.Backend == router.ClusterBackend) && len(structuredSchema) == 0 {
+        if decision.Backend == router.LocalBackend && len(structuredSchema) == 0 {
             if !slotFull {
                 s.recordCanaryTerminal(decision, req, true, err, "")
             }
@@ -1695,6 +1789,22 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                     slog.Warn("multimodal request cannot overflow to text-only cloud default (no cloud VLM configured), surfacing local error",
                         "backend", decision.Backend, "model", req.Model, "error", err,
                         "hint", "configure routing.multimodal.cloud_backend + cloud_model")
+                } else if !router.PrivacyCloudAllowed(ctx, config.GetSnapshot()) {
+                    // #906: re-check the #800 privacy allowed set before the
+                    // A4 local-failure fallback dispatches to cloud — the
+                    // initial decision was local, so enforcePrivacy never ran
+                    // on a cloud candidate and a local_only / tainted pin
+                    // would otherwise leak the request to public cloud.
+                    slog.Warn("privacy pin excludes cloud, refusing A4 overflow (fail-closed)",
+                        "backend", decision.Backend, "model", req.Model, "local_error", err)
+                    s.recordCloudOverflowEvent("privacy_blocked", string(decision.Backend), "", req.Model, 0)
+                    s.stampRouteInfo(ctx, req, decision, provider.Name())
+                    w.Header().Set("Content-Type", "application/json")
+                    w.Header().Set("Retry-After", "5")
+                    w.WriteHeader(http.StatusTooManyRequests)
+                    fmt.Fprintf(w, `{"error":{"message":"privacy constraints exclude cloud backends and the local backend failed, retry shortly","type":"rate_limit_error"}}`)
+                    s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "privacy_rejected")
+                    return
                 } else {
                     fallbackProvider := s.resolveCloudProvider(mmDivert, req, nil)
                     if fallbackProvider != nil {
@@ -1708,8 +1818,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                             observability.RecordRequest("cloud", req.Model, "success")
                             observability.RecordDuration("cloud", req.Model, duration.Seconds())
                             observability.RecordTokens("input", "cloud", budget.InputTokens)
+                            observability.RecordGenAITokens(observability.GenAISystemForBackend("cloud"), req.Model, "input", budget.InputTokens)
                             if fallbackResp.Usage.CompletionTokens > 0 {
                                 observability.RecordTokens("output", "cloud", fallbackResp.Usage.CompletionTokens)
+                                observability.RecordGenAITokens(observability.GenAISystemForBackend("cloud"), req.Model, "output", fallbackResp.Usage.CompletionTokens)
                             }
                             s.router.RecordSuccess("cloud")
 
@@ -1812,7 +1924,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     observability.RecordTokens("input", string(decision.Backend), budget.InputTokens)
     if resp.Usage.CompletionTokens > 0 {
         observability.RecordTokens("output", string(decision.Backend), resp.Usage.CompletionTokens)
+        observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "output", resp.Usage.CompletionTokens)
     }
+    observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "input", budget.InputTokens)
     s.recordOutcome(decision.Backend, decision.NodeID, true)
     s.recordCanaryTerminal(decision, req, true, nil, "")
     s.recordRoleLatency(config.ResolvedModel{Backend: provider.Name(), Bare: req.Model}, float64(duration)/float64(time.Millisecond))
@@ -1989,6 +2103,8 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         "backend", string(decision.Backend),
         "reason", decision.Reason,
         "input_tokens", budget.InputTokens,
+        "gen_ai.request.model", chatReq.Model,
+        "gen_ai.system", observability.GenAISystemForBackend(string(decision.Backend)),
     )
 
     var provider adapter.Provider

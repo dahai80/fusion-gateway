@@ -289,7 +289,8 @@ web_shell:
 - **会话签发** — `POST /api/v1/shell/session` 校验本地账号表(优先 bcrypt)或首启引导管理员;token 为 HMAC 签名,与管理员 JWT、API key 处于独立密钥空间;`tenant_id` claim 预留(单租户固定 `local`)。
 - **RBAC 账号存储** — 持久账号存储(`store.data_dir/shell_users.json`,仅 bcrypt),支撑 `/api/v1/shell/users` CRUD + 密码重置(需 admin 角色,保护最后一个可用管理员)与 `POST /api/v1/password`(自助改密,清除 `must_change_password`)。config 用户仅作种子数据:存储文件一旦存在即为唯一事实源。
 - **错误信封** — `/shell/{module}/` 代理失败一律返回 `{code, message, module_id, retryable}`(503 `backend_unavailable` / 404 `module_not_found`),宿主据此弹非阻塞 Toast 而非无限 Loading(A5)。
-- **健康轮询** — lifecycle 管理的 worker 轮询每个 manifest 的 `health` URL,探测结果汇入状态面。
+- **健康轮询**(#885)— lifecycle 管理的 worker 要求健康端点返回 2xx 及非空可识别载荷:大小写不敏感的 `ok`、JSON `status` 为 `ok|healthy|degraded`、无非空 status 的 `{"ok":true}`,或未显式 `ok:false` 的 `fusion-design-server` 服务载荷。空响应/纯空白、404/401、HTML、任意/错误 JSON、未知 service 身份、显式 unhealthy 及超过 64 KiB 的响应均判为 unreachable。后续心跳不会抹掉失败观测;只有心跳真实过期才允许清理陈旧注册。同源 `/shell/<id>/...` 健康路径按代理相同的静态优先 upstream/凭证规则直连模块,不依赖 shell 会话。
+- **静态部署权威性**(#885)— 对静态声明的模块 id,`web_shell.manifests[].entry` 与 `health` 和 `category`、`sort` 一样优先于动态注册值;仅动态注册的模块保留自身 entry。静态热加载不会丢弃仍存活动态注册的健康观测。fusion-design 上游健康端点/端口纠正由 dahai80/fusion-design#60 跟踪。
 - **Entry 来源白名单** — `entry` 来源不在 `entry_origin_allowlist` 内的注册直接 403 拒绝(A7)。网关托管的相对路径 entry(`/shell/<id>/`,PRD §5.1 生产约定)天然同源,无需来源校验直接接受;路径穿越(`..`)拒绝。核心端点只经网关访问:模块 `upstream` 指向网关,不要把引擎端口暴露给浏览器。
 - **iframe 会话 Cookie**(#220,F-1)— 会话签发同时下发 HttpOnly `fusion_shell_session` Cookie(SameSite=Strict,Max-Age = token TTL,TLS 下 Secure),`/shell/*` 在无 Authorization 头时回退校验 Cookie,iframe 导航请求由此通过鉴权。登出吊销 Cookie token 并清除。
 - **代理层模块级 RBAC**(#221,F-2/S-8)— `/shell/<module>/` 转发前再次校验会话的模块权限(`*` 通配);未授权模块直接 403 `module_forbidden`,不触达上游。菜单隐藏只是第一层。

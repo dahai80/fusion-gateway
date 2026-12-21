@@ -115,6 +115,57 @@ func TestServiceKey_RotateGrace(t *testing.T) {
     }
 }
 
+func TestServiceKey_CredentialMutationInvalidatesInFlightHealth(t *testing.T) {
+    for _, mutation := range []string{"ensure", "rotate", "revoke"} {
+        t.Run(mutation, func(t *testing.T) {
+            r := NewRegistry(nil, nil, time.Minute)
+            m := validManifest("fusion-demo")
+            m.Health = "http://127.0.0.1:19000/health"
+            if err := r.Upsert(m); err != nil {
+                t.Fatalf("upsert: %v", err)
+            }
+            r.mu.Lock()
+            r.healthGeneration[m.ID] = 1
+            r.mu.Unlock()
+            generation := r.List()[0].healthGeneration
+            var err error
+            switch mutation {
+            case "ensure":
+                _, _, _, err = r.EnsureServiceKey(m.ID)
+            case "rotate":
+                _, _, _, err = r.EnsureServiceKey(m.ID)
+                if err == nil {
+                    _, _, err = r.RotateServiceKey(m.ID, time.Hour)
+                }
+            case "revoke":
+                _, _, _, err = r.EnsureServiceKey(m.ID)
+                if err == nil {
+                    err = r.RevokeServiceKey(m.ID)
+                }
+            }
+            if err != nil {
+                t.Fatalf("mutate credential: %v", err)
+            }
+            if r.recordHealth(m.ID, true, generation) {
+                t.Fatal("old in-flight health result must not survive a credential change")
+            }
+            r.mu.Lock()
+            heartbeat := r.dynamic[m.ID].lastHeartbeat
+            r.mu.Unlock()
+            time.Sleep(time.Millisecond)
+            if r.recordHealth(m.ID, true, generation) {
+                t.Fatal("repeated stale health result was accepted")
+            }
+            r.mu.RLock()
+            after := r.dynamic[m.ID].lastHeartbeat
+            r.mu.RUnlock()
+            if !after.Equal(heartbeat) {
+                t.Fatalf("stale health result refreshed the credential-mutated registration: before=%v after=%v", heartbeat, after)
+            }
+        })
+    }
+}
+
 // #261 K1: revocation — key material cleared, auth refused, proxy sees the
 // revoked flag, re-registration (without api_key) does NOT resurrect the key.
 func TestServiceKey_Revoke(t *testing.T) {
