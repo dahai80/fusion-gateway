@@ -39,6 +39,7 @@ type Ledger struct {
     path     string
     // dirty + lastFlush implement the debounce: flush at most once per second.
     dirty     bool
+    degraded  bool
     lastFlush time.Time
 }
 
@@ -52,8 +53,20 @@ func NewLedger(dataDir string) *Ledger {
         l.path = filepath.Join(dataDir, "billing_balances.json")
         if b, err := os.ReadFile(l.path); err == nil {
             if err := json.Unmarshal(b, &l.balances); err != nil {
-                slog.Error("billing balances file unreadable, starting empty (billing plane degrades to no prepaid enforcement)",
-                    "path", l.path, "error", err)
+                // GW-009: the unreadable file used to be swallowed AND left in
+                // place — the next persist (a single TopUp) would overwrite it,
+                // destroying the only copy of the prepaid state. Quarantine it
+                // and surface the degraded state so operators can recover.
+                qpath := l.path + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000")
+                if qerr := os.Rename(l.path, qpath); qerr != nil {
+                    slog.Error("billing balances file unreadable AND quarantine rename failed — persist may overwrite the corrupt file",
+                        "path", l.path, "unmarshal_error", err, "rename_error", qerr)
+                } else {
+                    slog.Error("billing balances file unreadable, quarantined for recovery; ledger starts empty "+
+                        "(prepaid keys are NOT balance-enforced until the file is restored — set billing.fail_closed=true to reject instead)",
+                        "path", l.path, "quarantined_to", qpath, "error", err)
+                }
+                l.degraded = true
                 l.balances = make(map[string]*entry)
             } else {
                 slog.Info("billing balances loaded", "path", l.path, "keys", len(l.balances))
@@ -61,6 +74,17 @@ func NewLedger(dataDir string) *Ledger {
         }
     }
     return l
+}
+
+// Degraded reports whether the last load of the balances file failed. In
+// degraded state HasBalance is false for every key, so the billing plane
+// cannot distinguish prepaid keys from postpaid ones — the caller decides the
+// admission policy (billing.fail_closed).
+func (l *Ledger) Degraded() bool {
+    if l == nil {
+        return false
+    }
+    return l.degraded
 }
 
 // HasBalance reports whether the key is prepaid (has a ledger entry). Keys

@@ -46,6 +46,10 @@ func Test617_CaptchaDisableViaReload(t *testing.T) {
     mux := http.NewServeMux()
     s.registerShellRoutes(mux)
     s.registerAuthPortalRoutes(mux)
+    if s.authPortalWorker == nil {
+        t.Fatal("auth portal janitor not registered")
+    }
+    t.Cleanup(s.authPortalWorker.Stop)
 
     if enabled, code := getCaptcha617(t, mux, "/api/v1/shell/session/captcha"); code != 200 || !enabled {
         t.Fatalf("pre-reload shell captcha must be enabled, got %d enabled=%v", code, enabled)
@@ -81,6 +85,10 @@ func Test617_CaptchaEnableViaReload_BootOff(t *testing.T) {
     mux := http.NewServeMux()
     s.registerShellRoutes(mux)
     s.registerAuthPortalRoutes(mux)
+    if s.authPortalWorker == nil {
+        t.Fatal("auth portal janitor not registered")
+    }
+    t.Cleanup(s.authPortalWorker.Stop)
 
     if enabled, code := getCaptcha617(t, mux, "/auth/api/captcha"); code != 200 || enabled {
         t.Fatalf("boot-off captcha must answer disabled, got %d enabled=%v", code, enabled)

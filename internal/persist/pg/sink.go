@@ -26,6 +26,10 @@ type batchWriter interface {
     Close()
 }
 
+// A bounded payload transaction prevents retry backlog from turning a single
+// slow COPY into a permanent timeout. One oversized entry remains intact.
+const maxPersistPayloadBatchBytes = 4 << 20
+
 // Sink is the PostgreSQL persist.Sink.
 type Sink struct {
     cfg    config.PersistenceConfig
@@ -155,25 +159,17 @@ func (s *Sink) flushLoop(ctx context.Context) {
                 return
             }
         }
-        writeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-        err := s.writer.WriteBatch(writeCtx, batch)
-        cancel()
+        batchLen := len(batch)
+        pending, err := s.writePayloadSlices(ctx, batch, &backoff)
         if err != nil {
-            if backoff == 0 {
+            if !degraded {
                 // First failure of an outage: one structured event, not one
                 // per retry (plan §4.2 — 连续失败记 fg_gateway_events).
                 s.RecordEvent("error", "persist_degraded",
-                    map[string]any{"batch_len": len(batch), "error": err.Error()})
+                    map[string]any{"batch_len": batchLen, "error": err.Error()})
                 degraded = true
-                backoff = 500 * time.Millisecond
-            } else {
-                backoff *= 2
-                if backoff > 30*time.Second {
-                    backoff = 30 * time.Second
                 }
-            }
-            slog.Warn("pg persist batch write failed, will retry",
-                "error", err, "batch_len", len(batch), "backoff", backoff.String())
+            batch = pending
             // Keep draining the queue into the retrying batch, capped at
             // 2× BatchSize to bound memory during an outage.
             for len(batch) < s.cfg.Queue.BatchSize*2 {
@@ -187,16 +183,51 @@ func (s *Sink) flushLoop(ctx context.Context) {
         retryDone:
             continue
         }
-        backoff = 0
         if degraded {
-            s.RecordEvent("info", "persist_recovered", map[string]any{"batch_len": len(batch)})
-        }
-        s.written.Add(int64(len(batch)))
-        for i := 0; i < len(batch); i++ {
-            observability.RecordPersistWritten()
+            s.RecordEvent("info", "persist_recovered", map[string]any{"batch_len": batchLen})
         }
         batch = batch[:0]
     }
+}
+
+func (s *Sink) writePayloadSlices(ctx context.Context, batch []*persist.Entry, backoff *time.Duration) ([]*persist.Entry, error) {
+    pending := batch
+    for len(pending) > 0 {
+        write := pending[:persistPayloadBatchSize(pending)]
+        if err := s.writePayloadBatch(ctx, write, backoff); err != nil {
+            return pending, err
+        }
+        committed := len(batch) - len(pending) + len(write)
+        pending = pending[len(write):]
+        copy(batch, batch[committed:])
+        batch = batch[:len(batch)-committed]
+    }
+    return batch, nil
+}
+
+func (s *Sink) writePayloadBatch(ctx context.Context, write []*persist.Entry, backoff *time.Duration) error {
+    writeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+    err := s.writer.WriteBatch(writeCtx, write)
+    cancel()
+    if err == nil {
+        *backoff = 0
+        s.written.Add(int64(len(write)))
+        for i := 0; i < len(write); i++ {
+            observability.RecordPersistWritten()
+        }
+        return nil
+    }
+    if *backoff == 0 {
+        *backoff = 500 * time.Millisecond
+    } else {
+        *backoff *= 2
+        if *backoff > 30*time.Second {
+            *backoff = 30 * time.Second
+        }
+    }
+    slog.Warn("pg persist batch write failed, will retry",
+        "error", err, "batch_len", len(write), "backoff", backoff.String())
+    return err
 }
 
 // finalDrain is the shutdown path: merge the flusher's accumulated batch
@@ -218,16 +249,48 @@ write:
     if len(batch) == 0 {
         return
     }
-    ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-    defer cancel()
-    if err := s.writer.WriteBatch(ctx, batch); err != nil {
-        slog.Error("pg persist shutdown drain failed", "error", err, "batch_len", len(batch))
-    } else {
-        s.written.Add(int64(len(batch)))
-        for i := 0; i < len(batch); i++ {
-            observability.RecordPersistWritten()
+    if reconciler, ok := s.writer.(interface {
+        reconcileCommittedRows(context.Context, []*persist.Entry) ([]*persist.Entry, error)
+    }); ok {
+        reconcileCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+        pending, err := reconciler.reconcileCommittedRows(reconcileCtx, batch)
+        cancel()
+        if err != nil {
+            slog.Error("pg persist shutdown reconciliation failed", "error", err, "batch_len", len(batch))
+        } else {
+            batch = pending
         }
     }
+    if len(batch) == 0 {
+        return
+    }
+    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+    defer cancel()
+    written := 0
+    for len(batch) > 0 {
+        write := batch[:persistPayloadBatchSize(batch)]
+        if err := s.writer.WriteBatch(ctx, write); err != nil {
+            slog.Error("pg persist shutdown drain failed", "error", err, "batch_len", len(batch))
+            break
+        }
+        written += len(write)
+        batch = batch[len(write):]
+    }
+    s.written.Add(int64(written))
+    for i := 0; i < written; i++ {
+        observability.RecordPersistWritten()
+    }
+}
+
+func persistPayloadBatchSize(entries []*persist.Entry) int {
+    payloadBytes := 0
+    for i, entry := range entries {
+        if i > 0 && payloadBytes+len(entry.ReqBody)+len(entry.RespBody) > maxPersistPayloadBatchBytes {
+            return i
+        }
+        payloadBytes += len(entry.ReqBody) + len(entry.RespBody)
+    }
+    return len(entries)
 }
 
 // sweepLoop runs the partition manager: pre-create future daily partitions

@@ -11,6 +11,7 @@ import (
     "unicode/utf8"
 
     "github.com/jackc/pgx/v5"
+    "github.com/jackc/pgx/v5/pgconn"
     "github.com/jackc/pgx/v5/pgxpool"
     "github.com/google/uuid"
 
@@ -20,7 +21,7 @@ import (
 
 // copyWriter is the production batchWriter: pgx pool + CopyFrom batches.
 type copyWriter struct {
-    pool *pgxpool.Pool
+    pool persistPool
     cfg  config.PersistenceConfig
 }
 
@@ -263,6 +264,14 @@ func (w *copyWriter) Close() {
     w.pool.Close()
 }
 
+type persistPool interface {
+    Begin(context.Context) (pgx.Tx, error)
+    Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+    Query(context.Context, string, ...any) (pgx.Rows, error)
+    Ping(context.Context) error
+    Close()
+}
+
 // beginTxer is the pool seam txGuard needs; *pgxpool.Pool satisfies it.
 type beginTxer interface {
     Begin(context.Context) (pgx.Tx, error)
@@ -377,6 +386,7 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
         ts := e.Log.Timestamp
         if ts.IsZero() {
             ts = now
+            e.Log.Timestamp = ts
         }
         logRows = append(logRows, requestLogCopyRow(e, ts, id))
         if len(e.ReqBody) > 0 || len(e.RespBody) > 0 {
@@ -412,6 +422,9 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
             pgx.Identifier{"fg_request_payloads"},
             payloadCols,
             pgx.CopyFromRows(payloadRows)); err != nil {
+            if ctx.Err() != nil {
+                return fmt.Errorf("copy fg_request_payloads: %w", err)
+            }
             // #407: one data-error row fails the whole CopyFrom batch and the
             // flush loop would retry it forever. Isolate: copy the rows one at
             // a time, log and drop only the bad ones — the log rows and the
@@ -460,6 +473,51 @@ func (w *copyWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) e
         return fmt.Errorf("commit: %w", err)
     }
     return nil
+}
+
+type committedRequestLog struct {
+    id uuid.UUID
+    ts time.Time
+}
+
+func (w *copyWriter) reconcileCommittedRows(ctx context.Context, entries []*persist.Entry) ([]*persist.Entry, error) {
+    if len(entries) == 0 {
+        return entries, nil
+    }
+    ids := make([]uuid.UUID, 0, len(entries))
+    keys := make([]committedRequestLog, 0, len(entries))
+    for _, entry := range entries {
+        id := uuid.UUID(resolveRowID(entry))
+        ids = append(ids, id)
+        keys = append(keys, committedRequestLog{id: id, ts: postgresTimestamp(entry.Log.Timestamp)})
+    }
+    rows, err := w.pool.Query(ctx, `SELECT id, ts FROM fg_request_logs WHERE id = ANY($1)`, ids)
+    if err != nil {
+        return nil, fmt.Errorf("reconcile committed request logs: %w", err)
+    }
+    defer rows.Close()
+    committed := make(map[committedRequestLog]struct{}, len(entries))
+    for rows.Next() {
+        var key committedRequestLog
+        if err := rows.Scan(&key.id, &key.ts); err != nil {
+            return nil, fmt.Errorf("scan committed request log: %w", err)
+        }
+        committed[committedRequestLog{id: key.id, ts: postgresTimestamp(key.ts)}] = struct{}{}
+    }
+    if err := rows.Err(); err != nil {
+        return nil, fmt.Errorf("read committed request logs: %w", err)
+    }
+    pending := make([]*persist.Entry, 0, len(entries))
+    for i, entry := range entries {
+        if _, ok := committed[keys[i]]; ok {
+            continue
+        }
+        pending = append(pending, entry)
+    }
+    if skipped := len(entries) - len(pending); skipped > 0 {
+        slog.Info("pg persist shutdown skipped already committed request logs", "rows", skipped)
+    }
+    return pending, nil
 }
 
 // splitBody routes a captured body to its column pair: valid JSON goes to the
@@ -591,13 +649,25 @@ func hasSurrogateEscape(b []byte) bool {
     return false
 }
 
+// PostgreSQL timestamptz stores microseconds; compare its canonical instant,
+// not Go's location pointer, sub-microsecond fraction, or monotonic reading.
+func postgresTimestamp(ts time.Time) time.Time {
+    return ts.UTC().Truncate(time.Microsecond)
+}
+
 // resolveRowID picks the row uuid: Log.ID when it is a UUID (store-agnostic),
-// else RequestID (uuid-seeded by InitRequestLog), else a fresh uuid.
+// else RequestID (uuid-seeded by InitRequestLog), else a fresh uuid. The
+// fallback is stamped onto the persistence entry so retries keep one identity.
 func resolveRowID(e *persist.Entry) [16]byte {
-    for _, cand := range []string{e.Log.ID, e.Log.RequestID} {
-        if u, err := uuid.Parse(cand); err == nil {
-            return u
-        }
+    if u, err := uuid.Parse(e.Log.ID); err == nil {
+        return u
     }
-    return uuid.New()
+    if u, err := uuid.Parse(e.Log.RequestID); err == nil {
+        e.Log.ID = u.String()
+        return u
+    }
+    id := uuid.New()
+    e.Log.ID = id.String()
+    slog.Warn("pg persist request has no uuid identity; generated stable fallback", "log_id", e.Log.ID)
+    return id
 }

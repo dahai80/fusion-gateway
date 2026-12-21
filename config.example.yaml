@@ -368,8 +368,8 @@ routing:
         success_threshold: 3
     rate_limit:
         enabled: true
-        global_rpm: 1000                   # Global RPM cap across all keys
-        global_tpm: 10000000               # Global TPM cap across all keys
+        global_rpm: 1000                   # Global RPM cap shared by all keys (#876; enforced per gateway process, not cluster-wide)
+        global_tpm: 10000000               # Global TPM cap shared by all keys (#876; enforced per gateway process, not cluster-wide)
         key_enforcement: true              # Deny requests without key config when true
     retry:
         max_retries: 2                     # Max retry attempts for non-streaming
@@ -684,16 +684,16 @@ cluster:
     #       memory_gb: 128
     master:
         address: "http://127.0.0.1:9753"  # fusion-multi-node Master address
+        # FUSION_CLUSTER_TOKEN overrides this value on load and reload.
+        # Keep production tokens in the environment instead of YAML.
         shared_token: ""                   # authentication token
-        ignore_strategy: false             # #119 opt-out: true keeps the LOCAL
-                                           # load_balancer strategy authoritative for
-                                           # inference node selection even in master
-                                           # mode. Default false — the gateway honors
-                                           # the strategy the master owns
-                                           # (master.RoutingSummary.Strategy), so a
-                                           # strategy set in fusion-studio is the
-                                           # single source of truth. Fallback to
-                                           # load_balancer on fetch failure or opt-out.
+        ignore_strategy: false             # #119/#868: false delegates cluster chat
+                                           # directly to Master, which selects one
+                                           # worker node without gateway preselection.
+                                           # true keeps direct gateway node selection
+                                           # and the local load_balancer strategy.
+                                           # Master RoutingSummary.Strategy is used for
+                                           # direct-node fallback strategy sync.
     load_balancer: "least-connections"   # least-connections | hardware-aware | round-robin
                                            # In master mode this is the FALLBACK when
                                            # ignore_strategy=true or the master strategy
@@ -865,6 +865,15 @@ web_shell:
     #           password_bcrypt: "$2a$..."
     #           roles: [user]             # plain user role
     #           modules: [fusion-charactervoice]  # ONLY this module + public items
+    # Per-upstream outlier ejection (#896): N consecutive same-class proxy
+    # failures (connect_fail / timeout / server_error) of one module upstream
+    # eject it for cooldown_seconds and requests short-circuit to a 503
+    # backend_cooldown envelope without dialing. Streaks are per (upstream,
+    # class); any sub-500 response resets. Off by default.
+    # upstream_cooldown:
+    #     enabled: true
+    #     failure_threshold: 3             # consecutive same-class failures
+    #     cooldown_seconds: 60             # ejection window
     # #247: host the union-web shell SPA dist at the gateway root ("/", with
     # index.html fallback for deep links) — one port, one process, same-origin
     # cookie SSO. Point at the built fusion-web-shell apps/shell dist. Empty

@@ -552,32 +552,36 @@ func (d *Discovery) syncFromMaster() {
     for _, mn := range resp.Nodes {
         existingIDs[mn.NodeID] = true
 
+        // #868: a draining node is leaving rotation — the master still
+        // reports status=online while it drains, but routing to it extends
+        // the drain instead of converging. Only online AND not-draining
+        // nodes become healthy/selectable.
         state := NodeStateUnhealthy
-        if mn.Status == "online" {
+        if mn.Status == "online" && !mn.Draining {
             state = NodeStateHealthy
         }
 
         if node, ok := d.nodes[mn.NodeID]; ok {
             node.mu.Lock()
-            node.Address = mn.Address
-            node.GPU = mn.GPU
-            node.MemoryGB = mn.MemoryGB
+            node.Address = mn.URL()
+            node.GPU = mn.DeviceModel
+            node.MemoryGB = int(mn.TotalMemoryGB)
             node.state = state
             node.remoteMetrics = NodeRemoteMetrics{
-                MemoryUsedRatio: mn.MemoryUsed,
-                QueueDepth:      mn.QueueDepth,
+                MemoryUsedRatio: mn.MemoryUsedRatio(),
+                QueueDepth:      mn.ActiveTasks,
                 CollectedAt:     time.Now(),
             }
             node.mu.Unlock()
         } else {
             d.nodes[mn.NodeID] = &Node{
                 ID:       mn.NodeID,
-                Address:  mn.Address,
-                GPU:      mn.GPU,
-                MemoryGB: mn.MemoryGB,
+                Address:  mn.URL(),
+                GPU:      mn.DeviceModel,
+                MemoryGB: int(mn.TotalMemoryGB),
                 remoteMetrics: NodeRemoteMetrics{
-                    MemoryUsedRatio: mn.MemoryUsed,
-                    QueueDepth:      mn.QueueDepth,
+                    MemoryUsedRatio: mn.MemoryUsedRatio(),
+                    QueueDepth:      mn.ActiveTasks,
                     CollectedAt:     time.Now(),
                 },
             }
@@ -667,14 +671,14 @@ func (d *Discovery) syncMasterStrategy() {
     }
     if summary.Strategy == "" {
         slog.Warn("master routing summary returned empty strategy — keeping prior cached strategy, falling back to local if none cached",
-            "total_nodes", summary.TotalNodes)
+            "node_count", summary.NodeCount)
         return
     }
     // R3: store the strategy WITH its sync timestamp so resolveStrategy can
     // bound how long a cached strategy is trusted across failed syncs.
     d.masterStrategy.Store(masterStrategyEntry{strategy: summary.Strategy, cachedAt: time.Now()})
     slog.Info("cluster master strategy cached", "strategy", summary.Strategy,
-        "total_nodes", summary.TotalNodes, "avg_load", summary.AvgLoad)
+        "node_count", summary.NodeCount, "avg_score", summary.AvgScore)
 }
 
 // resolveStrategy returns the effective selection strategy for a SelectNode*
