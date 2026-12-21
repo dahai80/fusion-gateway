@@ -1,13 +1,16 @@
 import { useState } from "react";
-import { Button, Select, Switch, Typography, Input, Row, Col, Tooltip } from "antd";
+import { Button, Switch, Typography, Tooltip } from "antd";
+import { useLocation } from "react-router-dom";
 import {
     ComposedChart, Line, Bar, XAxis, YAxis, CartesianGrid,
     Tooltip as RTooltip, Legend, ResponsiveContainer, ReferenceLine,
 } from "recharts";
-import { PERIOD_OPTIONS, windowFor } from "./shared";
 import type { ResponseMeta } from "./contracts";
 import PanelBoundary from "./PanelBoundary";
 import useInsightsQuery from "./useInsightsQuery";
+import InvestigationBar, { DrilldownLink, latencyDrilldown } from "./InvestigationBar";
+import { viewInvestigationParams } from "./investigation";
+import { useInvestigationState } from "./useInvestigationState";
 
 const { Title } = Typography;
 
@@ -42,18 +45,11 @@ interface AnomalyMark {
     severity: string;
 }
 
-const granularityFor = (hours: number) => (hours <= 1 ? "minute" : hours <= 24 ? "hour" : "day");
-
 export default function Latency() {
     const [showAnomalies, setShowAnomalies] = useState(true);
-    const [period, setPeriod] = useState(24);
-    const [backend, setBackend] = useState("");
-    const [model, setModel] = useState("");
-    const [projectID, setProjectID] = useState("");
-    const params: Record<string, unknown> = { ...windowFor(period), granularity: granularityFor(period) };
-    if (backend) params.backend = backend;
-    if (model) params.model = model;
-    if (projectID) params.project_id = projectID;
+    const location = useLocation();
+    const investigationState = useInvestigationState(location.search);
+    const params = viewInvestigationParams(investigationState, "latency");
     const key = JSON.stringify(params);
     const { state, meta, refresh } = useInsightsQuery<LatencyResponse>({ path: "/insights/latency", params, key });
     const anomalyQuery = useInsightsQuery<AnomalyMark[]>({
@@ -77,18 +73,16 @@ export default function Latency() {
         <div>
             <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 16, gap: 8 }}>
                 <Title level={4} style={{ margin: 0 }}>Latency (TTFT / TPOT)</Title>
-                <Row gutter={8}>
-                    <Col><Input placeholder="backend" value={backend} onChange={(e) => setBackend(e.target.value)} style={{ width: 120 }} allowClear /></Col>
-                    <Col><Input placeholder="model" value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 140 }} allowClear /></Col>
-                    <Col><Input placeholder="project" value={projectID} onChange={(e) => setProjectID(e.target.value)} style={{ width: 120 }} allowClear /></Col>
-                    <Col><Tooltip title="Overlay detected anomalies on the latency timeline"><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>anomalies <Switch size="small" checked={showAnomalies} onChange={setShowAnomalies} /></span></Tooltip></Col>
-                    <Col><Select value={period} onChange={setPeriod} style={{ width: 120 }} options={PERIOD_OPTIONS} /></Col>
-                </Row>
+                <Tooltip title="Overlay detected anomalies on the latency timeline"><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>anomalies <Switch size="small" checked={showAnomalies} onChange={setShowAnomalies} /></span></Tooltip>
             </div>
+            <InvestigationBar />
             <PanelBoundary state={{ ...state, status: data && series.length === 0 && (state.status === "current" || state.status === "partial") ? "empty" : state.status }} meta={meta} metric="duration_p95_ms" title="Generation latency evidence">
                 {(response) => (
                     <>
                         {response.meta.coverage.latest_persisted_at && <Typography.Text type="secondary">Persisted through {response.meta.coverage.latest_persisted_at}</Typography.Text>}
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, margin: "12px 0" }}>
+                            {response.series.map((bucket) => <DrilldownLink key={bucket.bucket} {...latencyDrilldown(investigationState, bucket)} />)}
+                        </div>
                         <ResponsiveContainer width="100%" height={320}><ComposedChart data={response.series}>
                             <CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="bucket" /><YAxis unit="ms" /><RTooltip /><Legend />
                             <Line type="monotone" dataKey="p50_ms" name="Duration p50" stroke="CHART.primary" dot={false} connectNulls={false} />

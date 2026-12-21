@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
-import { Card, Spin, Select, Switch, Typography, Input, InputNumber, Row, Col, Alert, Table, Tag, Tooltip } from "antd";
+import { Card, Spin, Switch, Typography, InputNumber, Row, Col, Alert, Table, Tag, Tooltip } from "antd";
+import { useLocation } from "react-router-dom";
 import {
     BarChart,
     Bar,
@@ -10,7 +11,10 @@ import {
     ResponsiveContainer,
 } from "recharts";
 import client from "../../api/client";
-import { isUnavailable, UnavailableAlert, PERIOD_OPTIONS, windowFor } from "./shared";
+import { isUnavailable, UnavailableAlert } from "./shared";
+import InvestigationBar, { DrilldownLink } from "./InvestigationBar";
+import { investigationQueryParams } from "./investigation";
+import { useInvestigationState } from "./useInvestigationState";
 
 const { Title } = Typography;
 
@@ -51,17 +55,16 @@ export default function Compare() {
     const [loading, setLoading] = useState(true);
     const [unavailable, setUnavailable] = useState(false);
     const [data, setData] = useState<CompareResponse | null>(null);
-    const [period, setPeriod] = useState(168);
-    const [projectID, setProjectID] = useState("");
     const [overlap, setOverlap] = useState(false);
     const [inputMin, setInputMin] = useState<number | null>(null);
     const [inputMax, setInputMax] = useState<number | null>(null);
+    const location = useLocation();
+    const state = useInvestigationState(location.search);
 
     useEffect(() => {
         let cancelled = false;
         setLoading(true);
-        const params: Record<string, unknown> = windowFor(period);
-        if (projectID) params.project_id = projectID;
+        const params: Record<string, unknown> = investigationQueryParams(state);
         if (overlap) params.overlap = "true";
         if (inputMin) params.input_min = inputMin;
         if (inputMax) params.input_max = inputMax;
@@ -82,7 +85,7 @@ export default function Compare() {
         return () => {
             cancelled = true;
         };
-    }, [period, projectID, overlap, inputMin, inputMax]);
+    }, [state, overlap, inputMin, inputMax]);
 
     if (unavailable) return <UnavailableAlert />;
 
@@ -116,15 +119,6 @@ export default function Compare() {
                 <Title level={4} style={{ margin: 0 }}>Provider Comparison</Title>
                 <Row gutter={8}>
                     <Col>
-                        <Input
-                            placeholder="project"
-                            value={projectID}
-                            onChange={(e) => setProjectID(e.target.value)}
-                            style={{ width: 140 }}
-                            allowClear
-                        />
-                    </Col>
-                    <Col>
                         <Tooltip title="Fair comparison (AC5): keep only hourly buckets where every backend/model group has traffic — providers are compared over shared load, not each one's own peak hours.">
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                                 overlap <Switch size="small" checked={overlap} onChange={setOverlap} />
@@ -139,16 +133,9 @@ export default function Compare() {
                             </span>
                         </Tooltip>
                     </Col>
-                    <Col>
-                        <Select
-                            value={period}
-                            onChange={setPeriod}
-                            style={{ width: 120 }}
-                            options={PERIOD_OPTIONS}
-                        />
-                    </Col>
                 </Row>
             </div>
+            <InvestigationBar />
             {loading ? (
                 <div style={{ textAlign: "center", padding: 80 }}>
                     <Spin size="large" />
@@ -185,6 +172,11 @@ export default function Compare() {
                                     ),
                                 },
                                 { title: "Model", dataIndex: "model" },
+                                {
+                                    title: "Evidence",
+                                    key: "evidence",
+                                    render: (_v: unknown, row: DisplayRow) => <DrilldownLink route="/admin/insights/explorer" state={{ ...state, backend: row.backend, backend_type: row.backend_type, model: row.model }} evidenceLabel="Inspect group" />,
+                                },
                                 { title: "Requests", dataIndex: "requests", sorter: numSorter("requests"), render: (v: number) => v.toLocaleString() },
                                 { title: "Success %", dataIndex: "success_rate", sorter: numSorter("success_rate"), render: (v: number) => v.toFixed(2) },
                                 { title: "TTFT p50", dataIndex: "ttft_p50_ms", sorter: numSorter("ttft_p50_ms"), render: (v: number) => `${Math.round(v)} ms` },

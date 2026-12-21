@@ -1,8 +1,11 @@
 import { useState, useCallback, useEffect } from "react";
-import { Card, Typography, Input, Row, Col, Table, Tag, Button, Select, Form, Modal, Tooltip, theme } from "antd";
-import { useSearchParams } from "react-router-dom";
+import { Card, Typography, Input, Row, Col, Table, Tag, Button, Form, Modal, Tooltip, theme } from "antd";
+import { useSearchParams, useLocation } from "react-router-dom";
 import client from "../../api/client";
-import { isUnavailable, UnavailableAlert, windowFor } from "./shared";
+import { isUnavailable, UnavailableAlert } from "./shared";
+import InvestigationBar from "./InvestigationBar";
+import { investigationSearchQuery } from "./investigation";
+import { useInvestigationState } from "./useInvestigationState";
 
 const { Title } = Typography;
 
@@ -91,41 +94,32 @@ export default function Explorer() {
     const [replayBusy, setReplayBusy] = useState<string | null>(null);
     const [replayResult, setReplayResult] = useState<ReplayResult | null>(null);
     const [searchParams] = useSearchParams();
+    const location = useLocation();
     const [form] = Form.useForm();
+    const investigation = useInvestigationState(location.search);
+    const serializedInvestigation = JSON.stringify(investigation);
 
-    // AC18 evidence jump links: Optimize findings link here with ?model=...
-    // (and optional backend/period); prefill the form and auto-search once.
     useEffect(() => {
-        const prefill: Record<string, unknown> = { period: 24 };
-        for (const key of ["q", "endpoint", "backend", "model", "project_id", "api_key_name"]) {
-            const v = searchParams.get(key);
-            if (v) prefill[key] = v;
-        }
-        const period = Number(searchParams.get("period"));
-        if (period > 0) prefill.period = period;
-        form.setFieldsValue(prefill);
+        form.setFieldsValue({
+            q: searchParams.get("q") || "",
+            api_key_name: searchParams.get("api_key_name") || "",
+            status_code: Number(searchParams.get("status_code")) || 0,
+            min_duration_ms: Number(searchParams.get("min_duration_ms")) || 0,
+        });
         runSearch(1);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [searchParams]);
+    }, [serializedInvestigation, searchParams.get("q"), searchParams.get("api_key_name"), searchParams.get("status_code"), searchParams.get("min_duration_ms")]);
 
     const runSearch = useCallback(async (pageNum = 1) => {
         setLoading(true);
         const v = form.getFieldsValue();
-        const body: Record<string, unknown> = {
-            ...windowFor(v.period || 24),
-            q: v.q || "",
-            endpoint: v.endpoint || "",
-            backend: v.backend || "",
-            model: v.model || "",
-            project_id: v.project_id || "",
-            api_key_name: v.api_key_name || "",
+        const body = {
+            ...investigationSearchQuery(investigation, pageNum),
+            q: v.q || searchParams.get("q") || "",
+            api_key_name: v.api_key_name || searchParams.get("api_key_name") || "",
             status_code: v.status_code || 0,
             min_duration_ms: v.min_duration_ms || 0,
-            limit: PAGE_SIZE,
-            offset: (pageNum - 1) * PAGE_SIZE,
         };
-        if (v.is_stream !== undefined && v.is_stream !== null) body.is_stream = v.is_stream;
-        if (v.is_success !== undefined && v.is_success !== null) body.is_success = v.is_success;
         try {
             const res = await client.post("/insights/logs/search", body);
             setRows(res.data.rows || []);
@@ -138,7 +132,7 @@ export default function Explorer() {
         } finally {
             setLoading(false);
         }
-    }, [form]);
+    }, [form, investigation, searchParams]);
 
     const expandRow = async (record: SearchRow) => {
         if (expanded[record.id] !== undefined) return;
@@ -173,37 +167,17 @@ export default function Explorer() {
     return (
         <div>
             <Title level={4} style={{ marginBottom: 16 }}>Log Explorer</Title>
+            <InvestigationBar />
             <Card style={{ marginBottom: 16 }}>
                 <Form
                     form={form}
                     layout="vertical"
                     onFinish={() => runSearch(1)}
-                    initialValues={{ period: 24 }}
                 >
                     <Row gutter={12}>
                         <Col span={4}>
                             <Form.Item name="q" label="Search">
                                 <Input placeholder="model / error / request id" allowClear />
-                            </Form.Item>
-                        </Col>
-                        <Col span={3}>
-                            <Form.Item name="endpoint" label="Endpoint">
-                                <Input placeholder="/v1/chat/..." allowClear />
-                            </Form.Item>
-                        </Col>
-                        <Col span={3}>
-                            <Form.Item name="backend" label="Backend">
-                                <Input allowClear />
-                            </Form.Item>
-                        </Col>
-                        <Col span={3}>
-                            <Form.Item name="model" label="Model">
-                                <Input allowClear />
-                            </Form.Item>
-                        </Col>
-                        <Col span={3}>
-                            <Form.Item name="project_id" label="Project">
-                                <Input allowClear />
                             </Form.Item>
                         </Col>
                         <Col span={3}>
@@ -223,40 +197,6 @@ export default function Explorer() {
                         </Col>
                     </Row>
                     <Row gutter={12}>
-                        <Col span={4}>
-                            <Form.Item name="is_stream" label="Stream">
-                                <Select
-                                    allowClear
-                                    options={[
-                                        { label: "stream", value: true },
-                                        { label: "non-stream", value: false },
-                                    ]}
-                                />
-                            </Form.Item>
-                        </Col>
-                        <Col span={4}>
-                            <Form.Item name="is_success" label="Success">
-                                <Select
-                                    allowClear
-                                    options={[
-                                        { label: "success", value: true },
-                                        { label: "failed", value: false },
-                                    ]}
-                                />
-                            </Form.Item>
-                        </Col>
-                        <Col span={4}>
-                            <Form.Item name="period" label="Window">
-                                <Select
-                                    options={[
-                                        { label: "24 Hours", value: 24 },
-                                        { label: "3 Days", value: 72 },
-                                        { label: "7 Days", value: 168 },
-                                        { label: "30 Days", value: 720 },
-                                    ]}
-                                />
-                            </Form.Item>
-                        </Col>
                         <Col span={4} style={{ display: "flex", alignItems: "flex-end", paddingBottom: 24 }}>
                             <Button type="primary" htmlType="submit" loading={loading}>
                                 Search

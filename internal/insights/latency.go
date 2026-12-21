@@ -68,9 +68,9 @@ func (s *Service) Latency(ctx context.Context, fromStr, toStr, gran, backend, mo
 	rows, err := s.pool.Query(ctx, `
         SELECT (date_trunc($1, ts AT TIME ZONE $7) AT TIME ZONE $7) AS bucket,
                count(*) AS requests,
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL AND ttft_ms > 0),
-               percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL AND ttft_ms > 0),
-               percentile_cont(0.99) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL AND ttft_ms > 0),
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE is_stream AND ttft_ms IS NOT NULL AND ttft_ms > 0),
+               percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE is_stream AND ttft_ms IS NOT NULL AND ttft_ms > 0),
+               percentile_cont(0.99) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE is_stream AND ttft_ms IS NOT NULL AND ttft_ms > 0),
                percentile_cont(0.5) WITHIN GROUP (ORDER BY tpot_ms) FILTER (WHERE tpot_ms IS NOT NULL AND tpot_ms > 0),
                percentile_cont(0.95) WITHIN GROUP (ORDER BY tpot_ms) FILTER (WHERE tpot_ms IS NOT NULL AND tpot_ms > 0),
                percentile_cont(0.99) WITHIN GROUP (ORDER BY tpot_ms) FILTER (WHERE tpot_ms IS NOT NULL AND tpot_ms > 0),
@@ -80,7 +80,7 @@ func (s *Service) Latency(ctx context.Context, fromStr, toStr, gran, backend, mo
                avg(duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0),
                count(*) FILTER (WHERE NOT is_success),
                count(duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0),
-               count(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL AND ttft_ms > 0),
+               count(ttft_ms) FILTER (WHERE is_stream AND ttft_ms IS NOT NULL AND ttft_ms > 0),
                count(tpot_ms) FILTER (WHERE tpot_ms IS NOT NULL AND tpot_ms > 0)
         FROM fg_request_logs
         WHERE ts >= $2 AND ts < $3`+filter+`
@@ -141,7 +141,7 @@ func (s *Service) Latency(ctx context.Context, fromStr, toStr, gran, backend, mo
 		metrics[name] = latencyMetric(PopulationGeneration, "ms", denominator, durationSamples)
 	}
 	for _, name := range []string{"ttft_p50_ms", "ttft_p95_ms", "ttft_p99_ms"} {
-		metrics[name] = latencyMetric(PopulationGenerationWithTTFT, "ms", denominator, ttftSamples)
+		metrics[name] = latencyMetric(PopulationStreamingGeneration, "ms", ttftSamples, ttftSamples)
 	}
 	for _, name := range []string{"tpot_p50_ms", "tpot_p95_ms", "tpot_p99_ms"} {
 		metrics[name] = latencyMetric(PopulationGeneration, "ms/token", denominator, tpotSamples)

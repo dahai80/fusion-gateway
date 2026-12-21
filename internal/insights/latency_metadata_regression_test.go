@@ -38,10 +38,14 @@ func TestSQL_LatencyPercentilePopulationSamplesAndExclusions(t *testing.T) {
 		meta, exists := response.Meta.Metrics[metric]
 		require.True(t, exists, metric)
 		if strings.HasPrefix(metric, "ttft_") {
-			require.Equal(t, "generation_with_ttft", meta.Population, metric)
-		} else {
-			require.Equal(t, "generation", meta.Population, metric)
+			require.Equal(t, PopulationStreamingGeneration, Population(meta.Population), metric)
+			require.Zero(t, meta.Denominator, metric)
+			require.Zero(t, meta.SampleCount, metric)
+			require.Zero(t, meta.ExcludedCount, metric)
+			require.Equal(t, ProvenanceNotCollected, meta.Provenance, metric)
+			continue
 		}
+		require.Equal(t, "generation", meta.Population, metric)
 		require.Equal(t, int64(6), meta.Denominator)
 		require.Equal(t, int64(5), meta.SampleCount)
 		require.Equal(t, int64(1), meta.ExcludedCount)
@@ -68,6 +72,24 @@ func TestSQL_LatencyFiltersApplyToPercentilePopulationAndCoverage(t *testing.T) 
 	require.Zero(t, response.Meta.Metrics["duration_p50_ms"].Denominator)
 	require.Zero(t, response.Meta.Metrics["duration_p50_ms"].SampleCount)
 	require.Equal(t, ProvenanceNotCollected, response.Meta.Metrics["duration_p50_ms"].Provenance)
+}
+
+func TestSQL_LatencyTTFTExcludesNonStreamingGeneration(t *testing.T) {
+	ctx, pool, service := newIsolatedInsightsDB(t)
+	ts := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	for index, stream := range []bool{false, true} {
+		_, err := pool.Exec(ctx, `INSERT INTO fg_request_logs (ts, id, request_id, endpoint, request_type, model, backend, backend_type, status_code, is_success, is_stream, ttft_ms, duration_ms)
+			VALUES ($1, $2, $3, '/v1/chat/completions', 'chat', 'model', 'backend', 'local', 200, true, $4, 25, 100)`,
+			ts.Add(time.Duration(index)*time.Minute), fmt.Sprintf("20000000-0000-0000-0000-00000000000%d", index), fmt.Sprintf("stream-%v", stream), stream)
+		require.NoError(t, err)
+	}
+	response, err := service.Latency(ctx, ts.Format(time.RFC3339), ts.Add(time.Hour).Format(time.RFC3339), "hour", "", "", "", "UTC")
+	require.NoError(t, err)
+	require.Len(t, response.Series, 1)
+	require.Equal(t, int64(2), response.Series[0].Requests)
+	require.Equal(t, int64(1), response.Series[0].TTFTSamples)
+	require.Equal(t, PopulationStreamingGeneration, Population(response.Meta.Metrics["ttft_p50_ms"].Population))
+	require.Equal(t, int64(1), response.Meta.Metrics["ttft_p50_ms"].Denominator)
 }
 
 func TestSQL_LatencyEmptyPercentilesRemainNull(t *testing.T) {

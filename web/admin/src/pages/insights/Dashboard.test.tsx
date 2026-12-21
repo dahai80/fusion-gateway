@@ -1,4 +1,5 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Dashboard from "./Dashboard";
 import client from "../../api/client";
@@ -32,14 +33,14 @@ afterEach(cleanup);
 
 describe("Dashboard source contracts", () => {
     it("keeps successful overview data when an independent source rejects", async () => {
-        render(<Dashboard />);
+        render(<MemoryRouter initialEntries={["/admin/"]}><Dashboard /></MemoryRouter>);
         await waitFor(() => expect(screen.getByText("Total Tokens")).toBeInTheDocument());
         expect(screen.getByText("error source failed")).toBeInTheDocument();
         expect(screen.queryByText(/Insights data is not available/)).not.toBeInTheDocument();
     });
 
     it("does not turn uncollected percentiles into zero milliseconds", async () => {
-        render(<Dashboard />);
+        render(<MemoryRouter initialEntries={["/admin/"]}><Dashboard /></MemoryRouter>);
         await waitFor(() => expect(screen.getByText("Duration p95")).toBeInTheDocument());
         const latencyCards = [
             screen.getByText("Duration p95").closest(".ant-card"),
@@ -65,7 +66,7 @@ describe("Dashboard source contracts", () => {
             } });
             return Promise.resolve({ data: { spend: [], summary: [] } });
         });
-        render(<Dashboard />);
+        render(<MemoryRouter initialEntries={["/admin/"]}><Dashboard /></MemoryRouter>);
         await waitFor(() => expect(screen.getByText("Recorded settlement cost (USD)")).toBeInTheDocument());
         expect(screen.getByText("Current-price estimate (USD)")).toBeInTheDocument();
         expect(document.body.textContent).toContain("12.5000");

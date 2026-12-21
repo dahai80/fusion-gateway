@@ -3,8 +3,10 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -44,9 +46,18 @@ func (h *Handler) handleInsightsLatency(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := r.URL.Query()
+	investigation, unsupported, err := investigationFromValues(q, insights.PopulationGeneration)
+	if err != nil {
+		slog.Warn("invalid latency investigation", "error", err)
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(unsupported) > 0 {
+		slog.Info("latency investigation contains Explorer-only filters", "filters", strings.Join(unsupported, ","))
+	}
 	resp, err := h.insights.Latency(r.Context(),
-		q.Get("from"), q.Get("to"), q.Get("granularity"),
-		q.Get("backend"), q.Get("model"), q.Get("project_id"))
+		investigation.Window.From, investigation.Window.To, investigation.Window.Granularity,
+		investigation.Filters.Backend, investigation.Filters.Model, investigation.Filters.ProjectID, investigation.Window.Timezone)
 	if err != nil {
 		slog.Warn("insights latency query failed", "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -65,8 +76,17 @@ func (h *Handler) handleInsightsTimeline(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	q := r.URL.Query()
+	investigation, unsupported, err := investigationFromValues(q, insights.PopulationAllRequests)
+	if err != nil {
+		slog.Warn("invalid timeline investigation", "error", err)
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(unsupported) > 0 {
+		slog.Info("timeline investigation contains request-only filters", "filters", strings.Join(unsupported, ","))
+	}
 	resp, err := h.insights.Timeline(r.Context(),
-		q.Get("from"), q.Get("to"), q.Get("granularity"))
+		investigation.Window.From, investigation.Window.To, investigation.Window.Granularity, investigation.Window.Timezone)
 	if err != nil {
 		slog.Warn("insights timeline query failed", "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -217,6 +237,110 @@ func (h *Handler) handleInsightsCompare(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func investigationFromValues(query url.Values, population insights.Population) (insights.Investigation, []string, error) {
+	optionalBool := func(name string) (*bool, error) {
+		raw := query.Get(name)
+		if raw == "" {
+			return nil, nil
+		}
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: %w", name, err)
+		}
+		return &value, nil
+	}
+	isStream, err := optionalBool("is_stream")
+	if err != nil {
+		return insights.Investigation{}, nil, err
+	}
+	isSuccess, err := optionalBool("is_success")
+	if err != nil {
+		return insights.Investigation{}, nil, err
+	}
+	investigation, err := insights.ParseInvestigation(insights.Investigation{
+		Window: insights.InvestigationWindow{
+			From: query.Get("from"), To: query.Get("to"), Timezone: query.Get("timezone"), Granularity: query.Get("granularity"),
+		},
+		Population: population,
+		Filters: insights.InvestigationFilters{
+			ProjectID: query.Get("project_id"), Backend: query.Get("backend"), BackendType: query.Get("backend_type"),
+			Model: query.Get("model"), Endpoint: query.Get("endpoint"), Scenario: query.Get("scenario"),
+			IsStream: isStream, IsSuccess: isSuccess,
+		},
+		AggregationVersion: "v1",
+	}, time.Now())
+	if err != nil {
+		return insights.Investigation{}, nil, err
+	}
+	unsupported := map[string]bool{}
+	for _, name := range strings.Split(query.Get("unsupported_filters"), ",") {
+		if name != "" {
+			unsupported[name] = true
+		}
+	}
+	for _, name := range []string{"is_stream", "is_success"} {
+		if unsupported[name] {
+			switch name {
+			case "is_stream":
+				investigation.Filters.IsStream = nil
+			case "is_success":
+				investigation.Filters.IsSuccess = nil
+			}
+		}
+	}
+	declared := make([]string, 0, len(unsupported))
+	for _, name := range []string{"project_id", "backend", "backend_type", "model", "endpoint", "scenario", "is_stream", "is_success"} {
+		if unsupported[name] {
+			declared = append(declared, name)
+		}
+	}
+	return investigation, declared, nil
+}
+
+func investigationSearchQuery(raw map[string]any) (insights.SearchQuery, error) {
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return insights.SearchQuery{}, fmt.Errorf("invalid investigation search: %w", err)
+	}
+	var sq insights.SearchQuery
+	if err := json.Unmarshal(encoded, &sq); err != nil {
+		return insights.SearchQuery{}, fmt.Errorf("invalid investigation search: %w", err)
+	}
+	investigation, err := insights.ParseInvestigation(insights.Investigation{
+		Window: insights.InvestigationWindow{
+			From: sq.From, To: sq.To, Timezone: sq.Timezone, Granularity: sq.Granularity,
+		},
+		Population: sq.Population,
+		Filters: insights.InvestigationFilters{
+			ProjectID: sq.ProjectID, Backend: sq.Backend, BackendType: sq.BackendType,
+			Model: sq.Model, Endpoint: sq.Endpoint, Scenario: sq.Scenario,
+			IsStream: sq.IsStream, IsSuccess: sq.IsSuccess,
+		},
+	}, time.Now())
+	if err != nil {
+		return insights.SearchQuery{}, err
+	}
+	if investigation.Population != insights.PopulationAllRequests && investigation.Filters.Endpoint != "" && !isGenerationEndpoint(investigation.Filters.Endpoint) {
+		return insights.SearchQuery{}, fmt.Errorf("endpoint %q is outside the %s population", investigation.Filters.Endpoint, investigation.Population)
+	}
+	if investigation.Population == insights.PopulationStreamingGeneration && investigation.Filters.IsStream != nil && !*investigation.Filters.IsStream {
+		return insights.SearchQuery{}, fmt.Errorf("streaming_generation requires is_stream=true or no stream filter")
+	}
+	if investigation.Population == insights.PopulationGenerationWithTTFT && investigation.Filters.IsSuccess != nil && !*investigation.Filters.IsSuccess {
+		return insights.SearchQuery{}, fmt.Errorf("generation_with_ttft supports successful requests only")
+	}
+	return sq, nil
+}
+
+func isGenerationEndpoint(endpoint string) bool {
+	switch endpoint {
+	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/messages", "/v1/rerank":
+		return true
+	default:
+		return strings.HasPrefix(endpoint, "/v1/images/") || strings.HasPrefix(endpoint, "/v1/audio/")
+	}
+}
+
 // handleInsightsLogSearch — POST /admin/api/insights/logs/search
 // Explorer DSL (plan §8): POST because the filter set is too rich for query
 // params.
@@ -225,9 +349,14 @@ func (h *Handler) handleInsightsLogSearch(w http.ResponseWriter, r *http.Request
 		h.insightsUnavailable(w)
 		return
 	}
-	var sq insights.SearchQuery
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&sq); err != nil {
+	var raw map[string]any
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&raw); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid search body: "+err.Error())
+		return
+	}
+	sq, err := investigationSearchQuery(raw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	resp, err := h.insights.Search(r.Context(), sq)

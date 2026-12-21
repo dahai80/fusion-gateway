@@ -23,10 +23,12 @@ import {
     ClockCircleOutlined,
     DatabaseOutlined,
 } from "@ant-design/icons";
-import { PERIOD_OPTIONS, windowFor } from "./shared";
+import { useLocation } from "react-router-dom";
 import type { ResponseMeta } from "./contracts";
 import PanelBoundary from "./PanelBoundary";
 import useInsightsQuery from "./useInsightsQuery";
+import InvestigationBar from "./InvestigationBar";
+import { useInvestigationState } from "./useInvestigationState";
 import {
     estimatedCostMetric, millisecondMetric, optionalTotal, recordedCostMetric,
     type CurrentPriceEstimate, type RecordedCost,
@@ -144,6 +146,8 @@ interface RescuedCounts {
 // day beyond (keeps the trend chart at a readable bucket count).
 const granularityFor = (hours: number) => (hours <= 1 ? "minute" : hours <= 24 ? "hour" : "day");
 
+const hoursFor = (from: string, to: string) => Math.max(1, (new Date(to).getTime() - new Date(from).getTime()) / 3600_000);
+
 const fmtTokens = (n: number) => {
     if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
     if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -158,25 +162,27 @@ const promptCacheRate = (t: OverviewTotals | undefined) =>
 export default function Dashboard() {
     const { token } = theme.useToken();
     const [groupBy, setGroupBy] = useState("model");
-    const [period, setPeriod] = useState(24);
-    const win = windowFor(period);
+    const location = useLocation();
+    const investigation = useInvestigationState(location.search);
+    const win = { from: investigation.from, to: investigation.to };
+    const granularity = investigation.granularity || granularityFor(hoursFor(investigation.from, investigation.to));
     const overviewQuery = useInsightsQuery<OverviewResponse>({
-        path: "/insights/overview", params: { ...win, granularity: granularityFor(period) }, key: `overview-${period}`,
+        path: "/insights/overview", params: { ...win, granularity }, key: `overview-${win.from}-${win.to}-${granularity}`,
     });
     const spendQuery = useInsightsQuery<SpendRow[]>({
-        path: "/insights/spend", params: { ...win, limit: 10 }, key: `spend-${period}`,
+        path: "/insights/spend", params: { ...win, limit: 10 }, key: `spend-${win.from}-${win.to}`,
         select: (body) => (body.spend || []) as SpendRow[],
     });
     const errorsQuery = useInsightsQuery<ErrorRow[]>({
-        path: "/insights/errors", params: { ...win, limit: 10 }, key: `errors-${period}`,
+        path: "/insights/errors", params: { ...win, limit: 10 }, key: `errors-${win.from}-${win.to}`,
         select: (body) => (body.errors || []) as ErrorRow[],
     });
     const summaryQuery = useInsightsQuery<SummaryRow[]>({
-        path: "/insights/summary", params: { ...win, group_by: groupBy, limit: 10 }, key: `summary-${period}-${groupBy}`,
+        path: "/insights/summary", params: { ...win, group_by: groupBy, limit: 10 }, key: `summary-${win.from}-${win.to}-${groupBy}`,
         select: (body) => (body.summary || []) as SummaryRow[],
     });
     const rescuedQuery = useInsightsQuery<RescuedCounts>({
-        path: "/insights/rescued", params: win, key: `rescued-${period}`,
+        path: "/insights/rescued", params: win, key: `rescued-${win.from}-${win.to}`,
     });
     const data = overviewQuery.state.data;
     const totals = data?.totals;
@@ -222,7 +228,6 @@ export default function Dashboard() {
         <div>
             <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 16, gap: 8 }}>
                 <Title level={4} style={{ margin: 0 }}>Dashboard</Title>
-                <Select value={period} onChange={setPeriod} style={{ width: 120 }} options={PERIOD_OPTIONS} />
                 <Button onClick={() => {
                     overviewQuery.refresh();
                     spendQuery.refresh();
@@ -231,6 +236,10 @@ export default function Dashboard() {
                     rescuedQuery.refresh();
                 }}>Refresh</Button>
             </div>
+            <InvestigationBar />
+            <Typography.Text type="secondary" style={{ display: "block", marginBottom: 16 }}>
+                Dashboard aggregates use the exact shared window. Request-level filters are Explorer-only; gateway cache counters and rescued events are not request-filtered.
+            </Typography.Text>
             {rescuedQuery.state.error && <Alert type="error" showIcon message={rescuedQuery.state.error} style={{ marginBottom: 16 }} />}
             <PanelBoundary state={overviewQuery.state} meta={overviewQuery.meta} metric="duration_p95_ms" title="Overview evidence">
                 {() => (

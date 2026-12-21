@@ -11,8 +11,11 @@ import {
     Legend,
     ResponsiveContainer,
 } from "recharts";
+import { useLocation } from "react-router-dom";
 import client from "../../api/client";
-import { isUnavailable, UnavailableAlert, PERIOD_OPTIONS, windowFor } from "./shared";
+import { isUnavailable, UnavailableAlert } from "./shared";
+import InvestigationBar from "./InvestigationBar";
+import { useInvestigationState } from "./useInvestigationState";
 
 const { Title } = Typography;
 
@@ -51,16 +54,18 @@ export default function Anomalies() {
     const [kind, setKind] = useState("");
     const [muteTarget, setMuteTarget] = useState<Anomaly | null>(null);
     const [muteDays, setMuteDays] = useState(7);
-    const [timelinePeriod, setTimelinePeriod] = useState(24);
     const [timeline, setTimeline] = useState<TimelineBucket[]>([]);
     const [timelineLoading, setTimelineLoading] = useState(true);
+    const location = useLocation();
+    const investigation = useInvestigationState(location.search);
 
     useEffect(() => {
         let cancelled = false;
         setTimelineLoading(true);
-        const granularity = timelinePeriod > 72 ? "day" : "hour";
+        const hours = Math.max(1, (new Date(investigation.to).getTime() - new Date(investigation.from).getTime()) / 3600_000);
+        const granularity = investigation.granularity || (hours > 72 ? "day" : "hour");
         client.get("/insights/timeline", {
-            params: { ...windowFor(timelinePeriod), granularity },
+            params: { from: investigation.from, to: investigation.to, granularity, timezone: investigation.timezone },
         })
             .then((res) => {
                 if (!cancelled) setTimeline((res.data.series || []) as TimelineBucket[]);
@@ -74,7 +79,7 @@ export default function Anomalies() {
         return () => {
             cancelled = true;
         };
-    }, [timelinePeriod]);
+    }, [investigation]);
 
     const fetchAnomalies = useCallback(async () => {
         setLoading(true);
@@ -145,16 +150,9 @@ export default function Anomalies() {
                     />
                 </div>
             </div>
+            <InvestigationBar />
             <Card
                 title="Timeline — requests / errors / breaker events / memory"
-                extra={
-                    <Select
-                        value={timelinePeriod}
-                        onChange={setTimelinePeriod}
-                        style={{ width: 120 }}
-                        options={PERIOD_OPTIONS}
-                    />
-                }
                 style={{ marginBottom: 24 }}
             >
                 {timelineLoading ? (

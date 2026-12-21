@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Button, Card, Select, Typography, Tooltip } from "antd";
+import { Button, Card, Typography, Tooltip } from "antd";
+import { useLocation } from "react-router-dom";
 import {
     ComposedChart,
     Line,
@@ -10,7 +10,9 @@ import {
     Legend,
     ResponsiveContainer,
 } from "recharts";
-import { PERIOD_OPTIONS, windowFor } from "./shared";
+import InvestigationBar, { DrilldownLink, capacityRequestDrilldown } from "./InvestigationBar";
+import { viewInvestigationParams } from "./investigation";
+import { useInvestigationState } from "./useInvestigationState";
 import type { ResponseMeta } from "./contracts";
 import PanelBoundary from "./PanelBoundary";
 import useInsightsQuery from "./useInsightsQuery";
@@ -61,27 +63,30 @@ export const heatmapCounts = (buckets: LatencyBucket[]): Map<string, number> => 
     return counts;
 };
 
+export const heatmapDays = (buckets: LatencyBucket[], investigationTo: string): string[] => {
+    const lastBucket = buckets.length > 0 ? buckets[buckets.length - 1].bucket : investigationTo;
+    const lastDay = new Date(lastBucket).getTime();
+    return Array.from({ length: DAYS }, (_, index) => new Date(lastDay - (DAYS - 1 - index) * 24 * 3600 * 1000).toISOString().slice(0, 10));
+};
+
 export default function Capacity() {
-    const [period, setPeriod] = useState(168);
-    const hours = Math.min(period, DAYS * HOURS);
+    const location = useLocation();
+    const investigationState = useInvestigationState(location.search);
+    const latencyParams = viewInvestigationParams(investigationState, "capacityHeatmap");
+    const hardwareParams = { from: investigationState.from, to: investigationState.to, limit: 10000 };
     const latencyQuery = useInsightsQuery<LatencyResponse>({
         path: "/insights/latency",
-        params: { ...windowFor(hours), granularity: "hour" },
-        key: `capacity-latency-${hours}`,
+        params: latencyParams,
+        key: JSON.stringify(latencyParams),
     });
     const hardwareQuery = useInsightsQuery<HWResponse>({
         path: "/insights/hw-samples",
-        params: { ...windowFor(period), limit: 10000 },
-        key: `capacity-hardware-${period}`,
+        params: hardwareParams,
+        key: JSON.stringify(hardwareParams),
     });
-    const counts = heatmapCounts(latencyQuery.state.data?.series || []);
-    const days: string[] = [];
     const buckets = latencyQuery.state.data?.series || [];
-    const lastBucket = buckets.length > 0 ? buckets[buckets.length - 1].bucket : undefined;
-    const lastDay = lastBucket ? new Date(lastBucket).getTime() : Date.now();
-    for (let d = DAYS - 1; d >= 0; d--) {
-        days.push(new Date(lastDay - d * 24 * 3600 * 1000).toISOString().slice(0, 10));
-    }
+    const counts = heatmapCounts(buckets);
+    const days = heatmapDays(buckets, investigationState.to);
     const maxCell = Math.max(0, ...Array.from(counts.values()));
     const hwData = (hardwareQuery.state.data?.samples || []).map((sample) => ({
         ...sample,
@@ -95,9 +100,11 @@ export default function Capacity() {
         <div>
             <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 16 }}>
                 <Title level={4} style={{ margin: 0 }}>Capacity</Title>
-                <Select value={period} onChange={setPeriod} style={{ width: 120 }} options={PERIOD_OPTIONS} />
                 <Button onClick={() => { latencyQuery.refresh(); hardwareQuery.refresh(); }}>Refresh</Button>
             </div>
+            <InvestigationBar />
+            <Typography.Text type="secondary">Heatmap is fixed to UTC hourly generation buckets over seven days. Hardware samples use the exact shared window and are not request-filtered.</Typography.Text>
+            <div style={{ margin: "12px 0" }}><DrilldownLink {...capacityRequestDrilldown(investigationState)} /></div>
             <PanelBoundary state={latencyQuery.state} meta={latencyQuery.meta} title="Request Volume Heatmap (24h × 7d)">
                 {() => (
                     <Card title="Request Volume Heatmap (24h × 7d)" style={{ marginBottom: 24 }}>

@@ -5,6 +5,7 @@ afterEach(cleanup);
 import PanelBoundary from "./PanelBoundary";
 import { initialPanelState, startQuery, succeedQuery, failQuery } from "./panelState";
 import type { ResponseMeta } from "./contracts";
+import type { PanelState } from "./panelState";
 
 const meta: ResponseMeta = {
     generated_at: "2026-12-21T12:00:00Z",
@@ -29,7 +30,9 @@ describe("PanelBoundary", () => {
         const current = stateWithData<number>([42]);
         const started = startQuery(current, "b");
         const stale = failQuery(started, started.requestID, "request failed");
-        render(<PanelBoundary state={stale}>{(data) => <span>{data[0]} ms</span>}</PanelBoundary>);
+        if (stale.data === null) throw new Error("stale panel must retain previous data");
+        const staleWithData: PanelState<number[]> & { data: number[] } = { ...stale, data: stale.data };
+        render(<PanelBoundary state={staleWithData}>{(data) => <span>{data[0]} ms</span>}</PanelBoundary>);
         expect(screen.getByText("42 ms")).toBeInTheDocument();
         expect(screen.getByText("Stale")).toBeInTheDocument();
     });
