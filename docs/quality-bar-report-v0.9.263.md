@@ -3,7 +3,7 @@ doc_id: fusion-gateway/quality-bar-report
 product: fusion-gateway
 class: core
 entry: service
-doc_type: report
+doc_type: guide
 title: { zh: "质量门槛证据报告", en: "Quality Bar Evidence Report" }
 audience: engineer
 status: draft
