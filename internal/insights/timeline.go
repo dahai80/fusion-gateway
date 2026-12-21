@@ -6,6 +6,7 @@ package insights
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"time"
 )
@@ -32,7 +33,7 @@ type TimelineResponse struct {
 // counts every fg_request_logs row (probes included) — the timeline is traffic
 // volume, not generation latency. Three targeted queries instead of one
 // FULL OUTER JOIN: each is independently cheap and the merge is a map union.
-func (s *Service) Timeline(ctx context.Context, fromStr, toStr, gran string) (*TimelineResponse, error) {
+func (s *Service) Timeline(ctx context.Context, fromStr, toStr, gran string, timezones ...string) (*TimelineResponse, error) {
 	from, to, err := windowBounds(fromStr, toStr)
 	if err != nil {
 		return nil, err
@@ -41,8 +42,18 @@ func (s *Service) Timeline(ctx context.Context, fromStr, toStr, gran string) (*T
 	if err != nil {
 		return nil, err
 	}
+	timezone := "UTC"
+	if len(timezones) > 1 {
+		return nil, fmt.Errorf("at most one timezone is supported")
+	}
+	if len(timezones) == 1 && timezones[0] != "" {
+		timezone = timezones[0]
+	}
+	if _, err := bucketLocation(timezone); err != nil {
+		return nil, err
+	}
 
-	const bucketFmt = `to_char(date_trunc($1, ts), 'YYYY-MM-DD"T"HH24:MI:SS')`
+	const bucketFmt = `date_trunc($1, ts AT TIME ZONE $4) AT TIME ZONE $4`
 
 	buckets := map[string]*TimelineBucket{}
 	merge := func() func(bucket string, b *TimelineBucket) {
@@ -68,13 +79,19 @@ func (s *Service) Timeline(ctx context.Context, fromStr, toStr, gran string) (*T
         SELECT `+bucketFmt+`, count(*), count(*) FILTER (WHERE NOT is_success)
         FROM fg_request_logs
         WHERE ts >= $2 AND ts < $3
-        GROUP BY 1`, unit, from, to)
+        GROUP BY 1`, unit, from, to, timezone)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var b TimelineBucket
-		if err := rows.Scan(&b.Bucket, &b.Requests, &b.Errors); err != nil {
+		var bucket time.Time
+		if err := rows.Scan(&bucket, &b.Requests, &b.Errors); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		b.Bucket, err = bucketTimestamp(bucket, timezone)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -91,13 +108,19 @@ func (s *Service) Timeline(ctx context.Context, fromStr, toStr, gran string) (*T
         SELECT `+bucketFmt+`, count(*)
         FROM fg_gateway_events
         WHERE ts >= $2 AND ts < $3 AND event LIKE 'breaker%'
-        GROUP BY 1`, unit, from, to)
+        GROUP BY 1`, unit, from, to, timezone)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var b TimelineBucket
-		if err := rows.Scan(&b.Bucket, &b.BreakerEvents); err != nil {
+		var bucket time.Time
+		if err := rows.Scan(&bucket, &b.BreakerEvents); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		b.Bucket, err = bucketTimestamp(bucket, timezone)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -115,13 +138,19 @@ func (s *Service) Timeline(ctx context.Context, fromStr, toStr, gran string) (*T
         SELECT `+bucketFmt+`, avg(sys_mem_ratio), avg(mlx_mem_ratio)
         FROM fg_hw_samples
         WHERE ts >= $2 AND ts < $3 AND NOT collection_error
-        GROUP BY 1`, unit, from, to)
+        GROUP BY 1`, unit, from, to, timezone)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var b TimelineBucket
-		if err := rows.Scan(&b.Bucket, &b.SysMemRatio, &b.MlxMemRatio); err != nil {
+		var bucket time.Time
+		if err := rows.Scan(&bucket, &b.SysMemRatio, &b.MlxMemRatio); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		b.Bucket, err = bucketTimestamp(bucket, timezone)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}

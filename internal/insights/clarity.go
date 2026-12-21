@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 )
 
 // ErrorRow is one endpoint × status × message group of failures.
@@ -47,8 +48,7 @@ func (s *Service) ErrorBreakdown(ctx context.Context, fromStr, toStr, scope stri
 		return nil, fmt.Errorf("error breakdown window: %w", err)
 	}
 	rows, err := s.pool.Query(ctx, `
-        SELECT endpoint, status_code, coalesce(error_message, ''), count(*),
-               to_char(max(ts), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+        SELECT endpoint, status_code, coalesce(error_message, ''), count(*), max(ts)
         FROM fg_request_logs
         WHERE NOT is_success AND ts >= $1 AND ts < $2`+scopeClause(scope)+`
         GROUP BY 1, 2, 3
@@ -61,9 +61,11 @@ func (s *Service) ErrorBreakdown(ctx context.Context, fromStr, toStr, scope stri
 	out := []ErrorRow{}
 	for rows.Next() {
 		var r ErrorRow
-		if err := rows.Scan(&r.Endpoint, &r.StatusCode, &r.ErrorMessage, &r.Count, &r.LastSeen); err != nil {
+		var lastSeen time.Time
+		if err := rows.Scan(&r.Endpoint, &r.StatusCode, &r.ErrorMessage, &r.Count, &lastSeen); err != nil {
 			return nil, fmt.Errorf("error breakdown scan: %w", err)
 		}
+		r.LastSeen = lastSeen.Format(time.RFC3339Nano)
 		out = append(out, r)
 	}
 	return out, rows.Err()

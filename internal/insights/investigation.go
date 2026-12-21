@@ -50,6 +50,90 @@ type Investigation struct {
 	AggregationVersion string               `json:"aggregation_version"`
 }
 
+func ParseInvestigation(raw Investigation, now time.Time) (Investigation, error) {
+	window := raw.Window
+	now = now.UTC().Truncate(time.Millisecond)
+	if window.Period != "" {
+		var duration time.Duration
+		switch window.Period {
+		case "24h":
+			duration = 24 * time.Hour
+		case "7d":
+			duration = 7 * 24 * time.Hour
+		case "30d":
+			duration = 30 * 24 * time.Hour
+		default:
+			return raw, fmt.Errorf("invalid period %q (24h|7d|30d)", window.Period)
+		}
+		window.From = now.Add(-duration).Format(time.RFC3339)
+		window.To = now.Format(time.RFC3339)
+		window.Period = ""
+	}
+	if window.From == "" || window.To == "" {
+		return raw, fmt.Errorf("absolute from and to are required")
+	}
+	from, err := time.Parse(time.RFC3339, window.From)
+	if err != nil {
+		return raw, fmt.Errorf("invalid investigation from: %w", err)
+	}
+	to, err := time.Parse(time.RFC3339, window.To)
+	if err != nil {
+		return raw, fmt.Errorf("invalid investigation to: %w", err)
+	}
+	if !to.After(from) {
+		return raw, fmt.Errorf("investigation to must be after from")
+	}
+	if to.Sub(from) > 31*24*time.Hour {
+		return raw, fmt.Errorf("investigation window exceeds 31 days")
+	}
+	if window.Timezone == "" {
+		window.Timezone = "UTC"
+	}
+	if _, err := bucketLocation(window.Timezone); err != nil {
+		return raw, err
+	}
+	unit, err := granularity(window.Granularity)
+	if err != nil {
+		return raw, err
+	}
+	window.Granularity = unit
+	if _, err := populationFilter(raw.Population); err != nil {
+		return raw, err
+	}
+	if raw.Population == "" {
+		raw.Population = PopulationAllRequests
+	}
+	window.From = from.UTC().Format(time.RFC3339)
+	window.To = to.UTC().Format(time.RFC3339)
+	raw.Window = window
+	return raw, nil
+}
+
+func bucketLocation(timezone string) (*time.Location, error) {
+	if len(timezone) == 6 && (timezone[0] == '+' || timezone[0] == '-') &&
+		timezone[3] == ':' {
+		parsed, err := time.Parse("-07:00", timezone)
+		if err != nil {
+			return nil, fmt.Errorf("invalid fixed-offset timezone %q", timezone)
+		}
+		_, offset := parsed.Zone()
+		return time.FixedZone(timezone, offset), nil
+	}
+	location, err := time.LoadLocation(timezone)
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", timezone, err)
+	}
+	return location, nil
+}
+
+func bucketTimestamp(bucket time.Time, timezone string) (string, error) {
+	location, err := bucketLocation(timezone)
+	if err != nil {
+		return "", err
+	}
+	return bucket.In(location).Format(time.RFC3339Nano), nil
+}
+
 type SourceStatus struct {
 	Name          string     `json:"name"`
 	Status        string     `json:"status"`

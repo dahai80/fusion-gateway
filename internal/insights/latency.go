@@ -2,6 +2,7 @@ package insights
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -31,13 +32,23 @@ type LatencyResponse struct {
 }
 
 // Latency runs the TTFT/TPOT percentile aggregation over the window.
-func (s *Service) Latency(ctx context.Context, fromStr, toStr, gran, backend, model, projectID string) (*LatencyResponse, error) {
+func (s *Service) Latency(ctx context.Context, fromStr, toStr, gran, backend, model, projectID string, timezones ...string) (*LatencyResponse, error) {
 	from, to, err := windowBounds(fromStr, toStr)
 	if err != nil {
 		return nil, err
 	}
 	unit, err := granularity(gran)
 	if err != nil {
+		return nil, err
+	}
+	timezone := "UTC"
+	if len(timezones) > 1 {
+		return nil, fmt.Errorf("at most one timezone is supported")
+	}
+	if len(timezones) == 1 && timezones[0] != "" {
+		timezone = timezones[0]
+	}
+	if _, err := bucketLocation(timezone); err != nil {
 		return nil, err
 	}
 	// Generation rows only: every generation path stamps ttft_ms, and the Go
@@ -50,7 +61,7 @@ func (s *Service) Latency(ctx context.Context, fromStr, toStr, gran, backend, mo
 	// Latency chart y-axis into the hundreds of seconds. Non-stream traffic
 	// still counts toward requests/errors/avg_duration.
 	rows, err := s.pool.Query(ctx, `
-        SELECT to_char(date_trunc($1, ts), 'YYYY-MM-DD"T"HH24:MI:SS') AS bucket,
+        SELECT (date_trunc($1, ts AT TIME ZONE $7) AT TIME ZONE $7) AS bucket,
                count(*) AS requests,
                COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE is_stream), 0),
                COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE is_stream), 0),
@@ -67,7 +78,7 @@ func (s *Service) Latency(ctx context.Context, fromStr, toStr, gran, backend, mo
           AND ($5 = '' OR model = $5)
           AND ($6 = '' OR project_id = $6)
         GROUP BY 1
-        ORDER BY 1`, unit, from, to, backend, model, projectID)
+        ORDER BY 1`, unit, from, to, backend, model, projectID, timezone)
 	if err != nil {
 		return nil, err
 	}
@@ -84,9 +95,14 @@ func (s *Service) Latency(ctx context.Context, fromStr, toStr, gran, backend, mo
 	}
 	for rows.Next() {
 		var b LatencyBucket
-		if err := rows.Scan(&b.Bucket, &b.Requests, &b.TTFTP50MS, &b.TTFTP95MS,
+		var bucket time.Time
+		if err := rows.Scan(&bucket, &b.Requests, &b.TTFTP50MS, &b.TTFTP95MS,
 			&b.TTFTP99MS, &b.TPOTP50MS, &b.TPOTP95MS, &b.TPOTP99MS,
 			&b.AvgDuration, &b.ErrorCount); err != nil {
+			return nil, err
+		}
+		b.Bucket, err = bucketTimestamp(bucket, timezone)
+		if err != nil {
 			return nil, err
 		}
 		resp.Series = append(resp.Series, b)

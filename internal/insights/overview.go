@@ -5,6 +5,7 @@ package insights
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"time"
 )
@@ -92,13 +93,23 @@ type OverviewResponse struct {
 // as Timeline, no mega-JOIN. The scope parameter filters the request-log
 // aggregates: "llm" (default) excludes non-LLM traffic, "all" keeps every
 // row. Gateway-cache deltas are counters, not request rows — never scoped.
-func (s *Service) Overview(ctx context.Context, fromStr, toStr, gran, scope string) (*OverviewResponse, error) {
+func (s *Service) Overview(ctx context.Context, fromStr, toStr, gran, scope string, timezones ...string) (*OverviewResponse, error) {
 	from, to, err := windowBounds(fromStr, toStr)
 	if err != nil {
 		return nil, err
 	}
 	unit, err := granularity(gran)
 	if err != nil {
+		return nil, err
+	}
+	timezone := "UTC"
+	if len(timezones) > 1 {
+		return nil, fmt.Errorf("at most one timezone is supported")
+	}
+	if len(timezones) == 1 && timezones[0] != "" {
+		timezone = timezones[0]
+	}
+	if _, err := bucketLocation(timezone); err != nil {
 		return nil, err
 	}
 	resp := &OverviewResponse{
@@ -199,7 +210,7 @@ func (s *Service) Overview(ctx context.Context, fromStr, toStr, gran, scope stri
 	}
 
 	// Trend series.
-	const bucketFmt = `to_char(date_trunc($1, ts), 'YYYY-MM-DD"T"HH24:MI:SS')`
+	const bucketFmt = `date_trunc($1, ts AT TIME ZONE $4) AT TIME ZONE $4`
 	rows, err = s.pool.Query(ctx, `
         SELECT `+bucketFmt+`, count(*),
                count(*) FILTER (WHERE NOT is_success),
@@ -208,14 +219,20 @@ func (s *Service) Overview(ctx context.Context, fromStr, toStr, gran, scope stri
                coalesce(sum(cached_tokens), 0)
         FROM fg_request_logs
         WHERE ts >= $2 AND ts < $3`+scoped+`
-        GROUP BY 1`, unit, from, to)
+        GROUP BY 1`, unit, from, to, timezone)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var b OverviewBucket
-		if err := rows.Scan(&b.Bucket, &b.Requests, &b.Errors,
+		var bucket time.Time
+		if err := rows.Scan(&bucket, &b.Requests, &b.Errors,
 			&b.InputTokens, &b.OutputTokens, &b.CachedTokens); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		b.Bucket, err = bucketTimestamp(bucket, timezone)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
