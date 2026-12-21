@@ -94,6 +94,29 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     liveCtx, liveCancel := context.WithCancel(liveCtx)
     defer liveCancel()
 
+    // GW-005: the request-ctx decoupling that buys client-disconnect
+    // tolerance also swallowed the two ADMINISTRATIVE termination signals —
+    // the R9 per-request duration ceiling and the agent-task cancel func
+    // (both cancel the request ctx, which liveCtx ignores by design). Relay
+    // only those into liveCtx: a clock-based ceiling keeps the pump bounded,
+    // and re-registering the task id against liveCancel lets the cancel
+    // endpoint abort a resumable generation. Client disconnects still do not
+    // reach liveCtx — the pump keeps buffering for resume.
+    deadlineCtx, cancelDeadline := s.streamDeadline(liveCtx)
+    defer cancelDeadline()
+    liveCtx = deadlineCtx
+    if taskID := taskIDFromContext(ctx); taskID != "" && s.taskRegistry != nil {
+        taskOwner := ""
+        if kc := middleware.GetAuthKeyConfig(ctx); kc != nil {
+            taskOwner = kc.Name
+        }
+        // Overwrites the dispatch-time entry (registered against the request
+        // ctx child): from here on, the cancel endpoint must abort the
+        // decoupled pump, not the HTTP handler. The dispatch defer's
+        // Release(taskID) stays idempotent over this entry.
+        s.taskRegistry.Register(taskID, taskOwner, liveCancel)
+    }
+
     // A1 (audit): record the authenticated principal as the buffer owner so
     // the replay endpoint can enforce same-principal replay.
     owner := ""
