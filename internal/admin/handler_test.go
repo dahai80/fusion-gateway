@@ -13,12 +13,14 @@ import (
     "path/filepath"
     "sort"
     "strings"
+    "sync"
     "testing"
     "time"
 
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/store"
     "github.com/golang-jwt/jwt/v5"
+    "golang.org/x/crypto/bcrypt"
     "gopkg.in/yaml.v3"
 )
 
@@ -308,10 +310,18 @@ func (m *mockStore) GetCostSummaryAll() (*store.CostSummary, error) {
     return nil, nil
 }
 
+var testAdminPasswordHash = sync.OnceValue(func() string {
+    hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
+    if err != nil {
+        panic(err)
+    }
+    return string(hash)
+})
+
 func newTestAuth(t *testing.T) *AdminAuth {
     t.Helper()
     auth, err := NewAdminAuth("test-secret-that-is-at-least-32-characters-long", map[string]string{
-        "admin": "password123",
+        "admin": testAdminPasswordHash(),
     })
     if err != nil {
         t.Fatalf("failed to create test auth: %v", err)

@@ -324,6 +324,10 @@ func (p *OpenAICompatibleProvider) Images(ctx context.Context, req *ImageRequest
     return &imgResp, nil
 }
 
+func ParseSSEStream(ctx context.Context, body io.Reader, ch chan<- StreamChunk) {
+	parseSSEStream(ctx, body, ch)
+}
+
 func parseSSEStream(ctx context.Context, body io.Reader, ch chan<- StreamChunk) {
     // F1 fix: proper SSE line-by-line parsing — json.Decoder.Decode() fails on "data: " prefix
     buf := make([]byte, 4096)
@@ -355,10 +359,10 @@ func parseSSEStream(ctx context.Context, body io.Reader, ch chan<- StreamChunk) 
             if line == "" || strings.HasPrefix(line, ":") {
                 continue
             }
-            if !strings.HasPrefix(line, "data: ") {
+            if !strings.HasPrefix(line, "data:") {
                 continue
             }
-            data := strings.TrimPrefix(line, "data: ")
+            data := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
             if data == "[DONE]" {
                 // #363 F3: forward an explicit terminal sentinel so the
                 // stream handler can distinguish "closed after [DONE]"

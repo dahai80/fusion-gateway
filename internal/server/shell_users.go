@@ -131,7 +131,7 @@ func (s *Server) handleShellUserCreate(w http.ResponseWriter, r *http.Request) {
         shell.WriteEnvelope(w, http.StatusConflict, "user_exists", fmt.Sprintf("user %q already exists", req.Username), "", false)
         return
     }
-    hash, err := hashShellPassword(req.Password)
+    hash, err := shellPasswordHasher(req.Password)
     if err != nil {
         slog.Error("shell user create hash failed", "username", req.Username, "error", err)
         shell.WriteEnvelope(w, http.StatusInternalServerError, "user_create_failed", "failed to hash password", "", true)
@@ -254,7 +254,7 @@ func (s *Server) handleShellUserPasswordReset(w http.ResponseWriter, r *http.Req
         shell.WriteEnvelope(w, http.StatusInternalServerError, "user_reset_failed", "failed to generate temp password", "", true)
         return
     }
-    hash, err := hashShellPassword(temp)
+    hash, err := shellPasswordHasher(temp)
     if err != nil {
         slog.Error("shell password reset hash failed", "id", id, "error", err)
         shell.WriteEnvelope(w, http.StatusInternalServerError, "user_reset_failed", "failed to hash temp password", "", true)
@@ -290,7 +290,7 @@ func (s *Server) handleShellPasswordChange(w http.ResponseWriter, r *http.Reques
         shell.WriteEnvelope(w, http.StatusBadRequest, "invalid_request", "password must be at least 8 characters", "", false)
         return
     }
-    hash, err := hashShellPassword(req.Password)
+    hash, err := shellPasswordHasher(req.Password)
     if err != nil {
         slog.Error("shell password change hash failed", "user", claims.Sub, "error", err)
         shell.WriteEnvelope(w, http.StatusInternalServerError, "password_change_failed", "failed to hash password", "", true)

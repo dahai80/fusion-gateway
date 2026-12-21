@@ -74,6 +74,13 @@ Request/response body (`PUT`, and the `policy` member of `GET`):
   (`data_dir/model_policy_audit.json`).
 - `GET`/`PUT` responses carry `"tenant"` — the tenant the change applies
   to, so cross-tenant mistakes are visible at the wire.
+- `GET` responses carry `"policy_source"` ∈ `tenant` | `global`. When the
+  queried tenant has no explicit policy the GET mirrors enforcement and
+  returns the global (`""`) namespace policy with `policy_source: "global"`
+  (#890). The shell `GET /api/v1/shell/model-policy` surface applies the
+  same fallback before resolving module/user preferences so the Composer
+  never sees an empty `default_model` merely because the tenant namespace
+  is unset.
 - The admin-JWT / shell-session bridges run BEFORE the auth middleware
   chain (#499): a Bearer admin JWT reaches APIKeyAuth as an already-set
   `Principal{AuthMethod:"admin-jwt"}` and hits the auth short-circuit,

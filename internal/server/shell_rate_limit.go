@@ -9,6 +9,7 @@ import (
 
 	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
+	"github.com/fusion-gateway/fusion-gateway/internal/middleware"
 )
 
 // Issue #586: the shell chat plane enforced the tenant model policy but had
@@ -121,17 +122,18 @@ func (s *Server) enforceShellRateLimit(w http.ResponseWriter, r *http.Request, s
 	}
 	key := claims.Sub + "@" + tenant
 
-	if !s.rateLimiter.AllowRPM("shell:"+key, rl.RPM) {
+	reservation := middleware.NewAdmissionReservation()
+	if !s.rateLimiter.ReserveRPM(reservation, "shell:"+key, rl.RPM) {
 		slog.Warn("shell chat rate limited (RPM)", "user", claims.Sub, "tenant", tenant, "rpm", rl.RPM, "path", r.URL.Path)
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("X-RateLimit-Remaining", "0")
 		http.Error(w, `{"error":{"message":"Shell chat rate limit exceeded (RPM)","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
 		return false
 	}
-	if rl.TPM > 0 && inputTokens > 0 && !s.rateLimiter.AllowTPM("shell:"+key, rl.TPM, inputTokens) {
+	if !s.rateLimiter.ReserveTPM(reservation, "shell:"+key, rl.TPM, inputTokens) {
 		// Mirror the key plane's B12 rule: a TPM rejection must not also burn
-		// the RPM slot AllowRPM just took.
-		s.rateLimiter.RollbackRPM("shell:"+key, rl.RPM)
+		// the RPM slot, or a concurrent request's newer RPM reservation.
+		s.rateLimiter.RollbackReservation(reservation)
 		slog.Warn("shell chat rate limited (TPM)", "user", claims.Sub, "tenant", tenant, "tpm", rl.TPM, "tokens", inputTokens, "path", r.URL.Path)
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("X-RateLimit-Remaining", "0")

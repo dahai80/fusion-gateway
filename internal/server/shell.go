@@ -156,39 +156,7 @@ func (s *Server) setupShell() {
 			slog.Error("shell manifest store load failed — continuing memory-only", "path", path, "error", err)
 		}
 	}
-	s.shellProxy = shell.NewProxy(func(moduleID string) (string, string) {
-		// #232: static config wins the UPSTREAM (override); a dynamic
-		// manifest carrying its own upstream is the fallback so
-		// self-registering modules are proxied without a config edit +
-		// restart. Both paths keep the same entry-origin allowlist (checked
-		// at registration) and api_key injection semantics.
-		//
-		// #294: the CREDENTIAL prefers the dynamic registration when it
-		// points at the same upstream as the static entry — the fm- key the
-		// gateway issued (and the module validates) is kept fresh on the
-		// registry entry across rotations, while a hardcoded static api_key
-		// goes stale and produces module-side 401 API_KEY_INVALID. When the
-		// upstreams differ (#256 engine-vs-bridge split) the static api_key
-		// stays — it authenticates the static upstream, not the module's
-		// self-registered one.
-		dynUp, dynKey, dynOK := s.shellRegistry.UpstreamFor(moduleID)
-		if m, ok := s.cfg.Config.Shell.Modules[moduleID]; ok && m.Upstream != "" {
-			if dynOK && dynKey != "" && sameShellUpstream(dynUp, m.Upstream) {
-				if m.APIKey != "" && m.APIKey != dynKey {
-					if shellCredentialDivergeLog.Allow(moduleID) {
-						slog.Warn("shell proxy: static api_key diverges from dynamic registration credential; dynamic wins (remove the stale static entry or leave it as fallback)",
-							"module", moduleID)
-					}
-				}
-				return m.Upstream, dynKey
-			}
-			return m.Upstream, m.APIKey
-		}
-		if dynOK {
-			return dynUp, dynKey
-		}
-		return "", ""
-	})
+	s.shellProxy = shell.NewProxy(s.resolveShellUpstream)
 	// #256: ext endpoints a self-registered manifest declares
 	// (searchProviders/notifications) route to that registration's own
 	// upstream when static config pins the module elsewhere (engine vs web
@@ -223,6 +191,22 @@ func (s *Server) setupShell() {
 	// module proxy hop (fusion-site#83) — the upstream auth gate can trust
 	// the caller without the session cookie, which is stripped (#222).
 	s.shellProxy.SetIdentityInjector(s.shellIdentityHeaders)
+	// #896: per-upstream outlier ejection for the shell proxy plane. Opt-in
+	// (web_shell.upstream_cooldown.enabled); defaults clamp in config.Validate.
+	if cfg.Shell.UpstreamCooldown.Enabled {
+		s.shellProxy.SetUpstreamCooldown(shell.NewUpstreamCooldown(cfg.Shell.UpstreamCooldown))
+		slog.Info("shell proxy upstream cooldown enabled",
+			"failure_threshold", cfg.Shell.UpstreamCooldown.FailureThreshold,
+			"cooldown_seconds", cfg.Shell.UpstreamCooldown.CooldownSeconds)
+	}
+	// #908: per-upstream adaptive concurrency (Gradient2) for the shell
+	// proxy plane. Opt-in; defaults clamp in config.Validate.
+	if cfg.Shell.AdaptiveConcurrency.Enabled {
+		s.shellProxy.SetAdaptiveLimit(shell.NewAdaptiveLimit(cfg.Shell.AdaptiveConcurrency))
+		slog.Info("shell proxy adaptive concurrency enabled",
+			"floor", cfg.Shell.AdaptiveConcurrency.Floor,
+			"ceiling", cfg.Shell.AdaptiveConcurrency.Ceiling)
+	}
 	slog.Info("shell subsystem initialized",
 		"static_manifests", len(cfg.Shell.Manifests),
 		"modules", len(cfg.Shell.Modules),
@@ -314,7 +298,7 @@ func (s *Server) setupShellUsers(cfg *config.Config) {
 		// password logged once. The plaintext lives only in memory (the log
 		// already carries it) so operators can complete the first login.
 		username, password := shell.GenerateBootstrapAdmin()
-		hash, err := hashShellPassword(password)
+		hash, err := shellPasswordHasher(password)
 		if err != nil {
 			slog.Error("shell bootstrap admin hash failed — session login unavailable", "error", err)
 			return
@@ -337,7 +321,7 @@ func (s *Server) setupShellUsers(cfg *config.Config) {
 	for _, u := range cfg.Shell.Session.Users {
 		hash := u.PasswordBcrypt
 		if hash == "" && u.Password != "" {
-			h, err := hashShellPassword(u.Password)
+			h, err := shellPasswordHasher(u.Password)
 			if err != nil {
 				slog.Error("shell config user hash failed — user skipped", "username", u.Username, "error", err)
 				continue
@@ -602,6 +586,8 @@ const maxShellBody = 1 << 20 // 1 MiB
 // issuance and cleared at logout, so iframe navigation requests (which
 // cannot attach an Authorization header) authenticate on /shell/*.
 const shellSessionCookieName = "fusion_shell_session"
+
+var shellPasswordHasher = hashShellPassword
 
 func hashShellPassword(password string) (string, error) {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -1235,6 +1221,27 @@ var shellCredentialDivergeLog = logthrottle.New(5 * time.Minute)
 // module): keep-alive re-registers arrive every ~15s per source, and the
 // suppressed-count carries the churn volume without flooding the log.
 var rotateGateLog = logthrottle.New(5 * time.Minute)
+
+func (s *Server) resolveShellUpstream(moduleID string) (string, string) {
+    dynUp, dynKey, dynOK := s.shellRegistry.UpstreamFor(moduleID)
+    snap := s.snapshot()
+    if m, ok := snap.Config.Shell.Modules[moduleID]; ok && m.Upstream != "" {
+        if dynOK && dynKey != "" && sameShellUpstream(dynUp, m.Upstream) {
+            if m.APIKey != "" && m.APIKey != dynKey {
+                if shellCredentialDivergeLog.Allow(moduleID) {
+                    slog.Warn("shell proxy: static api_key diverges from dynamic registration credential; dynamic wins (remove the stale static entry or leave it as fallback)",
+                        "module", moduleID)
+                }
+            }
+            return m.Upstream, dynKey
+        }
+        return m.Upstream, m.APIKey
+    }
+    if dynOK {
+        return dynUp, dynKey
+    }
+    return "", ""
+}
 
 // sameShellUpstream compares two module upstream URLs ignoring a trailing
 // slash so the #294 dynamic-credential preference is not defeated by

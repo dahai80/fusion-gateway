@@ -3,6 +3,7 @@ package router
 import (
     "context"
     "errors"
+    "strings"
     "sync"
     "testing"
     "time"
@@ -261,8 +262,25 @@ func TestFairTenantAcrossReplicasReceivesOneConfiguredShare(t *testing.T) {
     }
 }
 
+type recordingDispatchFairLedger struct {
+    fairMemoryLedger
+    mu sync.Mutex
+    selected []string
+}
+
+func (l *recordingDispatchFairLedger) dispatchFairTenant(ctx context.Context, candidates []fairDispatchCandidate) (fairDispatchResult, error) {
+    selected, err := l.fairMemoryLedger.dispatchFairTenant(ctx, candidates)
+    if err == nil {
+        l.mu.Lock()
+        l.selected = append(l.selected, selected.Tenant)
+        l.mu.Unlock()
+    }
+    return selected, err
+}
+
 func TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare(t *testing.T) {
-    queue := newFairQueue(fairQueueOptions{MaxConcurrent: 1, MaxQueue: 128, MaxPerTenant: 64, QueueTimeout: 5 * time.Second, Mode: "enforced"}, newFairMemoryLedger())
+    ledger := &recordingDispatchFairLedger{fairMemoryLedger: *newFairMemoryLedger()}
+    queue := newFairQueue(fairQueueOptions{MaxConcurrent: 1, MaxQueue: 128, MaxPerTenant: 64, QueueTimeout: 5 * time.Second, Mode: "enforced"}, ledger)
     t.Cleanup(func() { _ = queue.Close() })
     occupier, err := queue.Acquire(t.Context(), "occupier", 1, 0)
     if err != nil {
@@ -292,14 +310,23 @@ func TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare(t *testing.T) 
     }
     waitForFairWaiters(t, queue, 120)
     occupier.Release()
-    counts := map[string]int{}
     for range 80 {
         result := <-results
         if result.err != nil {
             t.Fatal(result.err)
         }
-        counts[result.tenant]++
     }
+    ledger.mu.Lock()
+    selectedCount := len(ledger.selected)
+    if selectedCount < 81 {
+        ledger.mu.Unlock()
+        t.Fatalf("recorded dispatch selections = %d, want at least 80", selectedCount)
+    }
+    counts := map[string]int{}
+    for _, tenant := range ledger.selected[1:81] {
+        counts[strings.TrimPrefix(tenant, "tenant:")]++
+    }
+    ledger.mu.Unlock()
     if counts["gold"] != 60 || counts["standard"] != 20 {
         t.Fatalf("backlogged weighted service gold:standard = %d:%d, want 60:20", counts["gold"], counts["standard"])
     }
@@ -310,8 +337,8 @@ func TestFairQueueConcurrentWeightedTenantsReceiveConfiguredShare(t *testing.T) 
         }
     }
     workers.Wait()
-    gold := queue.ledger.(*fairMemoryLedger).tokens("gold")
-    standard := queue.ledger.(*fairMemoryLedger).tokens("standard")
+    gold := ledger.tokens("gold")
+    standard := ledger.tokens("standard")
     if gold+standard != 1200 {
         t.Fatalf("charged work = %d, want 1200 conserved tokens", gold+standard)
     }
@@ -345,6 +372,39 @@ func TestFairQueueCommittedAccountingFailureRejectsAndReleasesSlot(t *testing.T)
     }
     if queue.WaiterCount() != 0 || queue.Occupied() != 0 {
         t.Fatalf("failed commit retained state: waiters=%d occupied=%d", queue.WaiterCount(), queue.Occupied())
+    }
+}
+
+func TestFairSharedWaiterCancellationCleansSharedState(t *testing.T) {
+    server := miniredis.RunT(t)
+    queue := newFairQueue(fairQueueOptions{MaxConcurrent: 1, MaxQueue: 8, MaxPerTenant: 8, QueueTimeout: 5 * time.Second, Mode: "enforced"}, newFairRedisLedger(newTestFairRedisClient(t, server), "test:871:cancel-clean", 16))
+    t.Cleanup(func() { _ = queue.Close() })
+    occupier, err := queue.Acquire(context.Background(), "occupier", 1, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer occupier.Release()
+    ctx, cancel := context.WithCancel(context.Background())
+    result := make(chan error, 1)
+    go func() {
+        lease, acquireErr := queue.Acquire(ctx, "waiter", 1, 10)
+        if acquireErr == nil {
+            lease.Release()
+        }
+        result <- acquireErr
+    }()
+    waitForFairWaiters(t, queue, 1)
+    cancel()
+    select {
+    case err := <-result:
+        if !errors.Is(err, context.Canceled) {
+            t.Fatalf("cancelled waiter error = %v, want context.Canceled", err)
+        }
+    case <-time.After(2 * time.Second):
+        t.Fatal("cancelled shared waiter stranded")
+    }
+    if queue.WaiterCount() != 0 || queue.Occupied() != 1 {
+        t.Fatalf("cancelled waiter left shared queue state: waiters=%d occupied=%d", queue.WaiterCount(), queue.Occupied())
     }
 }
 
