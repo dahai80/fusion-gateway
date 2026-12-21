@@ -15,6 +15,7 @@ import (
     "time"
 
     "github.com/fusion-gateway/fusion-gateway/internal/config"
+    "github.com/fusion-gateway/fusion-gateway/internal/httpx"
 )
 
 type AnthropicMessage struct {
@@ -273,10 +274,10 @@ func NewAnthropicProvider(name string, backendCfg config.BackendConfig) *Anthrop
     streamTransport, ok := baseTransport.(*http.Transport)
     if !ok {
         slog.Warn("TransportForBackend not *http.Transport, stream client cannot set ResponseHeaderTimeout", "backend", backendCfg.BaseURL)
-        streamTransport = &http.Transport{ResponseHeaderTimeout: timeout, Proxy: http.ProxyFromEnvironment}
+        streamTransport = &http.Transport{ResponseHeaderTimeout: httpx.ResolveResponseHeaderTimeout(backendCfg), Proxy: http.ProxyFromEnvironment}
     } else {
         streamTransport = streamTransport.Clone()
-        streamTransport.ResponseHeaderTimeout = timeout
+        streamTransport.ResponseHeaderTimeout = httpx.ResolveResponseHeaderTimeout(backendCfg)
     }
     return &AnthropicProvider{
         name:             name,

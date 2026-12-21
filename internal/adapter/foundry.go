@@ -51,7 +51,7 @@ func NewFoundryProvider(name string, backendCfg config.BackendConfig) *FoundryPr
 	// a dead upstream fails fast at TTFB. Non-stream Messages stays bounded.
 	// Mirrors openai_compatible.go.
 	baseTransport := TransportForBackend(backendCfg)
-	streamTransport := cloneStreamTransportForBackend(baseTransport, timeout, backendCfg.BaseURL)
+	streamTransport := cloneStreamTransportForBackend(baseTransport, backendCfg, backendCfg.BaseURL)
 	return &FoundryProvider{
 		name:             name,
 		baseURL:          backendCfg.BaseURL,

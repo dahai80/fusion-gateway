@@ -29,7 +29,7 @@ func NewOpenRouterProvider(name string, backendCfg config.BackendConfig) *OpenRo
     // a dead upstream fails fast at TTFB. Non-stream stays bounded. Mirrors
     // openai_compatible.go.
     baseTransport := TransportForBackend(backendCfg)
-    streamTransport := cloneStreamTransportForBackend(baseTransport, timeout, backendCfg.BaseURL)
+    streamTransport := cloneStreamTransportForBackend(baseTransport, backendCfg, backendCfg.BaseURL)
     return &OpenRouterProvider{name: name, baseURL: normalizeVersionedBaseURL(backendCfg.BaseURL, "/v1"), apiKey: backendCfg.APIKey,
         httpClient: &http.Client{Timeout: timeout, Transport: baseTransport},
         streamHTTPClient: &http.Client{Timeout: 0, Transport: streamTransport}}

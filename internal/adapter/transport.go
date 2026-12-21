@@ -14,7 +14,6 @@ import (
     "io"
     "log/slog"
     "net/http"
-    "time"
 
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/httpx"
@@ -63,13 +62,18 @@ func TransportForBackend(cfg config.BackendConfig) http.RoundTripper {
 // fast at TTFB. The clone preserves RR11 MaxConnsPerHost + R5 dial/TLS.
 // Mirrors the inline block in openai_compatible.go / fusion_mlx.go /
 // anthropic.go; shared here by the 6 R3-gap providers.
-func cloneStreamTransportForBackend(baseTransport http.RoundTripper, timeout time.Duration, backendLabel string) http.RoundTripper {
+func cloneStreamTransportForBackend(baseTransport http.RoundTripper, cfg config.BackendConfig, backendLabel string) http.RoundTripper {
+    // GW-007: carry the factory-resolved header timeout, not the overall
+    // backend timeout — an explicit response_header_timeout must stay live
+    // on the stream half, and unset local/cloud values must match the
+    // non-stream half's semantics.
+    headerTimeout := httpx.ResolveResponseHeaderTimeout(cfg)
     streamTransport, ok := baseTransport.(*http.Transport)
     if !ok {
         slog.Warn("TransportForBackend not *http.Transport, stream client cannot set ResponseHeaderTimeout", "backend", backendLabel)
-        return &http.Transport{ResponseHeaderTimeout: timeout, Proxy: http.ProxyFromEnvironment}
+        return &http.Transport{ResponseHeaderTimeout: headerTimeout, Proxy: http.ProxyFromEnvironment}
     }
     streamTransport = streamTransport.Clone()
-    streamTransport.ResponseHeaderTimeout = timeout
+    streamTransport.ResponseHeaderTimeout = headerTimeout
     return streamTransport
 }
