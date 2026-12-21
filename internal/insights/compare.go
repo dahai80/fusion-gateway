@@ -8,27 +8,27 @@ import (
 )
 
 type CompareRow struct {
-	Backend           string              `json:"backend"`
-	BackendType       string              `json:"backend_type"`
-	Model             string              `json:"model"`
-	Requests          int64               `json:"requests"`
-	SuccessRate       float64             `json:"success_rate"`
-	TTFTP50MS         *float64            `json:"ttft_p50_ms"`
-	TTFTP95MS         *float64            `json:"ttft_p95_ms"`
-	TPOTP50MS         *float64            `json:"tpot_p50_ms"`
-	TPOTP95MS         *float64            `json:"tpot_p95_ms"`
-	TokensPerSec      *float64            `json:"avg_tokens_per_sec"`
-	TTFTSamples       int64               `json:"ttft_samples"`
-	TPOTSamples       int64               `json:"tpot_samples"`
-	ThroughputSamples int64               `json:"throughput_samples"`
-	AvgInputTok       float64             `json:"avg_input_tokens"`
-	AvgOutputTok      float64             `json:"avg_output_tokens"`
-	InputTokenMin     int64               `json:"input_token_min"`
-	InputTokenMax     int64               `json:"input_token_max"`
-	OutputTokenMin    int64               `json:"output_token_min"`
-	OutputTokenMax    int64               `json:"output_token_max"`
-	CostTotal         *float64            `json:"cost_total"`
-	RecordedCost      RecordedCostSummary `json:"recorded_cost"`
+	Backend              string               `json:"backend"`
+	BackendType          string               `json:"backend_type"`
+	Model                string               `json:"model"`
+	Requests             int64                `json:"requests"`
+	SuccessRate          float64              `json:"success_rate"`
+	TTFTP50MS            *float64             `json:"ttft_p50_ms"`
+	TTFTP95MS            *float64             `json:"ttft_p95_ms"`
+	TPOTP50MS            *float64             `json:"tpot_p50_ms"`
+	TPOTP95MS            *float64             `json:"tpot_p95_ms"`
+	TokensPerSec         *float64             `json:"avg_tokens_per_sec"`
+	TTFTSamples          int64                `json:"ttft_samples"`
+	TPOTSamples          int64                `json:"tpot_samples"`
+	ThroughputSamples    int64                `json:"throughput_samples"`
+	AvgInputTok          float64              `json:"avg_input_tokens"`
+	AvgOutputTok         float64              `json:"avg_output_tokens"`
+	InputTokenMin        int64                `json:"input_token_min"`
+	InputTokenMax        int64                `json:"input_token_max"`
+	OutputTokenMin       int64                `json:"output_token_min"`
+	OutputTokenMax       int64                `json:"output_token_max"`
+	RecordedCost         RecordedCostSummary  `json:"recorded_cost"`
+	CurrentPriceEstimate CurrentPriceEstimate `json:"current_price_estimate"`
 }
 
 type BreakerTripCount struct {
@@ -119,6 +119,9 @@ func (s *Service) compareAggregate(ctx context.Context, from, to time.Time,
             count(tpot_ms) FILTER (WHERE tpot_ms > 0),
             count(tokens_per_sec) FILTER (WHERE tokens_per_sec > 0),
             COALESCE(avg(input_tokens), 0), COALESCE(avg(output_tokens), 0),
+            COALESCE(sum(input_tokens) FILTER (WHERE input_tokens IS NOT NULL AND output_tokens IS NOT NULL), 0),
+            COALESCE(sum(output_tokens) FILTER (WHERE input_tokens IS NOT NULL AND output_tokens IS NOT NULL), 0),
+            count(*) FILTER (WHERE input_tokens IS NULL OR output_tokens IS NULL),
             min(input_tokens), max(input_tokens), min(output_tokens), max(output_tokens),
             sum(cost) FILTER (WHERE cost IS NOT NULL),
             count(cost), count(*) - count(cost)
@@ -131,21 +134,42 @@ func (s *Service) compareAggregate(ctx context.Context, from, to time.Time,
 	}
 	defer rows.Close()
 	result := &compareAggregateResult{rows: []CompareRow{}, excludedRows: parentCount - eligibleCount}
+	table := s.pricingTable()
 	for rows.Next() {
 		var row CompareRow
 		var knownCost *float64
+		var inputTokens, outputTokens int64
+		var missingTokenRows int64
 		if err := rows.Scan(&row.Backend, &row.BackendType, &row.Model, &row.Requests,
 			&row.SuccessRate, &row.TTFTP50MS, &row.TTFTP95MS, &row.TPOTP50MS, &row.TPOTP95MS,
 			&row.TokensPerSec, &row.TTFTSamples, &row.TPOTSamples, &row.ThroughputSamples,
-			&row.AvgInputTok, &row.AvgOutputTok, &row.InputTokenMin, &row.InputTokenMax,
+			&row.AvgInputTok, &row.AvgOutputTok, &inputTokens, &outputTokens, &missingTokenRows,
+			&row.InputTokenMin, &row.InputTokenMax,
 			&row.OutputTokenMin, &row.OutputTokenMax, &knownCost, &row.RecordedCost.KnownRows,
 			&row.RecordedCost.UnknownRows); err != nil {
 			return nil, err
 		}
-		row.CostTotal = knownCost
 		row.RecordedCost.Total = knownCost
 		row.RecordedCost.RequestDenominator = row.Requests
 		row.RecordedCost.Provenance = ProvenanceMeasured
+		if row.RecordedCost.KnownRows == 0 {
+			row.RecordedCost.Provenance = ProvenanceNotCollected
+		}
+		row.CurrentPriceEstimate = newCurrentPriceEstimate(table)
+		completeTokenRows := row.Requests - missingTokenRows
+		if completeTokenRows > 0 {
+			row.CurrentPriceEstimate.add(table, row.Model, &inputTokens, &outputTokens, completeTokenRows)
+		} else {
+			if _, ok := priceFor(table, row.Model); !ok {
+				row.CurrentPriceEstimate.UnmatchedRows = completeTokenRows
+			}
+		}
+		row.CurrentPriceEstimate.MissingTokenRows += missingTokenRows
+		if missingTokenRows > 0 {
+			if _, ok := priceFor(table, row.Model); !ok {
+				row.CurrentPriceEstimate.UnmatchedRows += missingTokenRows
+			}
+		}
 		result.rows = append(result.rows, row)
 	}
 	return result, rows.Err()
