@@ -1405,6 +1405,17 @@ streamDone:
             errorClass = "client_canceled"
         }
         s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, outputTokens, true, errorClass)
+        // GW-002: the client is gone but the upstream work happened — meter
+        // the observed usage (exact when a usage frame arrived, estimated
+        // from observed deltas otherwise) so partial generation still counts
+        // against quotas, task budgets, and prepaid wallets. Same sink as the
+        // clean path; the request log keeps the real exit reason.
+        if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+            logEntry.Model = req.Model
+            logEntry.OutputTokens = outputTokens
+            logEntry.TotalTokens = budget.InputTokens + outputTokens
+        }
+        s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
         // #568: client gone mid-stream — no Record* will pair with the probe
         // reservation taken at dispatch; release it so recovery is not starved.
         if decision.Backend == router.LocalBackend {
