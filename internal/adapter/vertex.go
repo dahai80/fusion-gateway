@@ -78,7 +78,7 @@ func NewVertexProvider(name string, backendCfg config.BackendConfig) *VertexProv
 	// tokenClient is orthogonal (OAuth2 exchange, short) — unchanged. Mirrors
 	// openai_compatible.go.
 	baseTransport := TransportForBackend(backendCfg)
-	streamTransport := cloneStreamTransportForBackend(baseTransport, timeout, backendCfg.BaseURL)
+	streamTransport := cloneStreamTransportForBackend(baseTransport, backendCfg, backendCfg.BaseURL)
 	return &VertexProvider{
 		name:             name,
 		project:          project,

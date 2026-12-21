@@ -75,7 +75,7 @@ func NewBedrockProvider(name string, backendCfg config.BackendConfig) *BedrockPr
 	// a dead upstream fails fast at TTFB. Non-stream Messages stays bounded.
 	// Mirrors openai_compatible.go.
 	baseTransport := TransportForBackend(backendCfg)
-	streamTransport := cloneStreamTransportForBackend(baseTransport, timeout, backendCfg.BaseURL)
+	streamTransport := cloneStreamTransportForBackend(baseTransport, backendCfg, backendCfg.BaseURL)
 	return &BedrockProvider{
 		name:           name,
 		region:         region,
