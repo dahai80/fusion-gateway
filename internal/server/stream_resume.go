@@ -174,7 +174,7 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     var lastChunkAt time.Time
     chunkCount := 0
     outputTokens := 0
-    var terminalUsage streamTerminalUsage
+    terminalUsage := streamTerminalUsage{allowMLXInline: decision.Backend == router.LocalBackend && adapter.IsFusionMLXStreamProvider(provider)}
     endReason := "ch_closed_no_done"
     clientGone := false
     // #847: track finish_reason like the plain stream path so settleFairOutput

@@ -5,6 +5,7 @@ import (
     "context"
     "encoding/json"
     "log/slog"
+	"reflect"
     "strings"
 
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
@@ -14,6 +15,8 @@ type streamTerminalUsage struct {
     finished bool
     ambiguous bool
     candidate json.RawMessage
+	allowMLXInline  bool
+	candidateInline bool
 }
 
 func streamChatWithUsage(ctx context.Context, provider adapter.Provider, req *adapter.ChatRequest, enabled, local bool) (<-chan adapter.StreamChunk, error) {
@@ -35,10 +38,12 @@ func (u *streamTerminalUsage) observe(chunk adapter.StreamChunk) bool {
         u.ambiguous = true
         return false
     }
-    if chunk.Usage == nil || len(chunk.Choices) != 0 {
+	inline := len(chunk.Choices) != 0
+	if chunk.Usage == nil || inline {
         if len(u.candidate) != 0 {
             u.ambiguous = true
         }
+		finishedHere := false
         for _, choice := range chunk.Choices {
             if choice.FinishReason == nil || *choice.FinishReason == "" {
                 continue
@@ -46,14 +51,17 @@ func (u *streamTerminalUsage) observe(chunk adapter.StreamChunk) bool {
             switch *choice.FinishReason {
             case "stop", "length", "tool_calls", "function_call", "content_filter":
                 u.finished = true
+				finishedHere = true
             default:
                 u.ambiguous = true
             }
         }
+		if !u.allowMLXInline || chunk.Usage == nil || !finishedHere || len(chunk.Choices) != 1 {
         return false
     }
+	}
     if !u.finished || len(chunk.Raw) == 0 {
-        return true
+		return !inline
     }
 
     var frame struct {
@@ -62,12 +70,17 @@ func (u *streamTerminalUsage) observe(chunk adapter.StreamChunk) bool {
             Prompt *int `json:"prompt_tokens"`
             Completion *int `json:"completion_tokens"`
             Total *int `json:"total_tokens"`
+			Provenance json.RawMessage `json:"provenance"`
             Details struct {
                 Reasoning *int `json:"reasoning_tokens"`
             } `json:"completion_tokens_details"`
         } `json:"usage"`
     }
-    if err := json.Unmarshal(chunk.Raw, &frame); err != nil || frame.Choices == nil || len(*frame.Choices) != 0 ||
+	err := json.Unmarshal(chunk.Raw, &frame)
+	if inline && err == nil && string(frame.Usage.Provenance) != `"final"` {
+		return false
+	}
+	if err != nil || frame.Choices == nil || len(*frame.Choices) != len(chunk.Choices) ||
         frame.Usage.Prompt == nil || frame.Usage.Completion == nil || frame.Usage.Total == nil ||
         *frame.Usage.Prompt < 0 || *frame.Usage.Completion < 0 || *frame.Usage.Total < *frame.Usage.Prompt ||
         *frame.Usage.Total-*frame.Usage.Prompt != *frame.Usage.Completion ||
@@ -75,13 +88,55 @@ func (u *streamTerminalUsage) observe(chunk adapter.StreamChunk) bool {
         (frame.Usage.Details.Reasoning != nil && (*frame.Usage.Details.Reasoning < 0 || *frame.Usage.Details.Reasoning > *frame.Usage.Completion)) ||
         !uniqueStreamUsageKeys(json.NewDecoder(bytes.NewReader(chunk.Raw))) {
         u.ambiguous = true
-        return true
+		return !inline
     }
-    if len(u.candidate) != 0 && !bytes.Equal(u.candidate, chunk.Raw) {
+	candidate := chunk.Raw
+	if inline {
+		// #915: MLX puts final usage on the finish chunk. Keep the finish
+		// choice live and emit its validated usage in a separate terminal frame.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(chunk.Raw, &fields); err != nil {
         u.ambiguous = true
+			return false
     }
-    u.candidate = chunk.Raw
-    return true
+		fields["choices"] = json.RawMessage("[]")
+		candidate, err = json.Marshal(fields)
+		if err != nil {
+			u.ambiguous = true
+			return false
+		}
+		slog.Debug("captured final usage from MLX finish chunk")
+	}
+	if len(u.candidate) != 0 && !bytes.Equal(u.candidate, candidate) {
+		// Prefer an original usage-only frame when both layouts report the
+		// same accounting fields. Never resolve conflicting counters by choice.
+		if !u.candidateInline || inline || !equalStreamUsageObjects(u.candidate, candidate) {
+			u.ambiguous = true
+		}
+	}
+	u.candidate = candidate
+	u.candidateInline = inline
+	return !inline
+}
+
+func equalStreamUsageObjects(first, second []byte) bool {
+	type counters struct {
+		Prompt            int `json:"prompt_tokens"`
+		Completion        int `json:"completion_tokens"`
+		Total             int `json:"total_tokens"`
+		PromptDetails     any `json:"prompt_tokens_details"`
+		CompletionDetails any `json:"completion_tokens_details"`
+	}
+	decode := func(raw []byte) (counters, error) {
+		var frame struct{ Usage counters }
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		err := decoder.Decode(&frame)
+		return frame.Usage, err
+	}
+	a, errA := decode(first)
+	b, errB := decode(second)
+	return errA == nil && errB == nil && reflect.DeepEqual(a, b)
 }
 
 // Reject duplicate keys: Go may merge duplicate JSON objects while a client
