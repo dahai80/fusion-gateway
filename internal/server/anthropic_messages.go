@@ -806,6 +806,13 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         if logEntry == nil {
             return
         }
+        // GW-003: the committed SSE status stays 200 on every exit path —
+        // stamp the handler-observed terminal outcome so the request log /
+        // identity planes do not report canceled, write-failed, stalled, or
+        // truncated streams as success. "clean" is the only success outcome.
+        if endReason != "clean" {
+            logEntry.TerminalOutcome = endReason
+        }
         // #430: Anthropic input_tokens EXCLUDES cache_creation/cache_read;
         // log the full prompt (sum of all three) so the Dashboard
         // cached/input ratio stays <= 1.
