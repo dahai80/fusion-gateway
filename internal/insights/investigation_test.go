@@ -61,6 +61,13 @@ func TestParseInvestigationRejectsAmbiguousAndOversizedInput(t *testing.T) {
 	require.Equal(t, "-08:00", parsed.Window.Timezone)
 }
 
+func TestParseInvestigationRejectsPeriodWithExplicitBounds(t *testing.T) {
+	_, err := ParseInvestigation(Investigation{Window: InvestigationWindow{
+		Period: "24h", From: "2026-12-20T12:00:00Z", To: "2026-12-21T12:00:00Z",
+	}}, time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
+	require.Error(t, err)
+}
+
 func TestParseInvestigationRelativePresetResolvesOnce(t *testing.T) {
 	raw := Investigation{Window: InvestigationWindow{
 		Period: "24h", Timezone: "UTC", Granularity: "hour",

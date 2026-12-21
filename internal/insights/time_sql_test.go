@@ -32,7 +32,7 @@ func TestSQL_BucketPreservesInstantAcrossNamedTimezone(t *testing.T) {
 	require.Equal(t, "2026-03-08T01:00:00-08:00", response.Series[0].Bucket)
 }
 
-func TestErrorLastSeenHasRealOffset(t *testing.T) {
+func TestErrorLastSeenIsNormalizedToUTC(t *testing.T) {
 	ctx, pool, service := newIsolatedInsightsDB(t)
 	lastSeen := time.Date(2026, 12, 21, 1, 2, 3, 456000000, time.FixedZone("test", 8*60*60))
 	_, err := pool.Exec(ctx, `
@@ -49,5 +49,6 @@ func TestErrorLastSeenHasRealOffset(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, parsed.Equal(lastSeen))
 	_, offset := parsed.Zone()
-	require.NotZero(t, offset)
+	require.Zero(t, offset)
+	require.Equal(t, "2026-12-20T17:02:03.456Z", rows[0].LastSeen)
 }

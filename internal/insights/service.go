@@ -24,7 +24,8 @@ type Service struct {
 	reportDir string
 	// pricing holds the atomic read-time pricing snapshot (#564), swapped by
 	// SetPricing on startup and config hot reload.
-	pricing atomic.Pointer[pricingSnapshot]
+	pricing          atomic.Pointer[pricingSnapshot]
+	persistenceStats atomic.Pointer[PersistenceStats]
 }
 
 // New connects a read pool with a statement-level timeout (plan §8 guard:

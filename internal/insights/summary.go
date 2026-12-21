@@ -42,7 +42,7 @@ type SummaryRow struct {
 	TotalTokens          int64                `json:"total_tokens"`
 	RecordedCost         RecordedCostSummary  `json:"recorded_cost"`
 	CurrentPriceEstimate CurrentPriceEstimate `json:"current_price_estimate"`
-	DurationP95Ms        float64              `json:"duration_p95_ms"`
+	DurationP95Ms        *float64             `json:"duration_p95_ms"`
 }
 
 // Summary aggregates the window grouped by one whitelisted dimension,
@@ -88,7 +88,7 @@ func (s *Service) Summary(ctx context.Context, fromStr, toStr, dimension, scope 
 	// ordered-set aggregate — no window form, so it cannot ride the
 	// (dimension, model) group-by).
 	p95Rows, err := s.pool.Query(ctx, `
-        SELECT `+col+`, coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0), 0)
+        SELECT `+col+`, percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0)
         FROM fg_request_logs
         WHERE ts >= $1 AND ts < $2`+scopeClause(scope)+`
         GROUP BY 1`, from, to)
@@ -96,10 +96,10 @@ func (s *Service) Summary(ctx context.Context, fromStr, toStr, dimension, scope 
 		return nil, fmt.Errorf("summary p95 query: %w", err)
 	}
 	defer p95Rows.Close()
-	p95By := map[string]float64{}
+	p95By := map[string]*float64{}
 	for p95Rows.Next() {
 		var name string
-		var p95 float64
+		var p95 *float64
 		if err := p95Rows.Scan(&name, &p95); err != nil {
 			return nil, fmt.Errorf("summary p95 scan: %w", err)
 		}

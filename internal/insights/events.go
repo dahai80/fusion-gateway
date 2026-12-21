@@ -18,6 +18,18 @@ type GatewayEvent struct {
 	Detail json.RawMessage `json:"detail,omitempty"`
 }
 
+type EventsResponse struct {
+	Events []GatewayEvent `json:"events"`
+	Total  int            `json:"total"`
+	Meta   ResponseMeta   `json:"meta"`
+}
+
+type HWSamplesResponse struct {
+	Samples []HWSampleRow `json:"samples"`
+	Total   int           `json:"total"`
+	Meta    ResponseMeta  `json:"meta"`
+}
+
 // Events lists the structured gateway event stream, newest first. level and
 // event are exact-match optional filters; limit defaults to 100, caps at 1000.
 func (s *Service) Events(ctx context.Context, level, event string, limit int) ([]GatewayEvent, error) {
@@ -60,6 +72,23 @@ func (s *Service) Events(ctx context.Context, level, event string, limit int) ([
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func (s *Service) EventsResponse(ctx context.Context, level, event string, limit int) (*EventsResponse, error) {
+	rows, err := s.Events(ctx, level, event, limit)
+	if err != nil {
+		return nil, err
+	}
+	var earliest, latest *time.Time
+	if len(rows) > 0 {
+		first, last := rows[len(rows)-1].TS, rows[0].TS
+		earliest, latest = &first, &last
+	}
+	from, to := time.Now().UTC().Add(-24*time.Hour), time.Now().UTC()
+	if earliest != nil && latest != nil {
+		from, to = *earliest, *latest
+	}
+	return &EventsResponse{Events: rows, Total: len(rows), Meta: s.responseMeta(investigationFor(from, to, "UTC", "", PopulationAllRequests, InvestigationFilters{}), int64(len(rows)), earliest, latest, latest, eventSourceStatuses(int64(len(rows))))}, nil
 }
 
 // HWSampleRow is one fg_hw_samples row (dashboard HW overlay, plan §14).
@@ -108,4 +137,20 @@ func (s *Service) HWSamples(ctx context.Context, fromStr, toStr string, limit in
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Service) HWSamplesResponse(ctx context.Context, fromStr, toStr string, limit int) (*HWSamplesResponse, error) {
+	from, to, err := windowBounds(fromStr, toStr)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.HWSamples(ctx, fromStr, toStr, limit)
+	if err != nil {
+		return nil, err
+	}
+	var earliest, latest *time.Time
+	if len(rows) > 0 {
+		earliest, latest = &rows[0].TS, &rows[len(rows)-1].TS
+	}
+	return &HWSamplesResponse{Samples: rows, Total: len(rows), Meta: s.responseMeta(investigationFor(from, to, "UTC", "", PopulationAllRequests, InvestigationFilters{}), int64(len(rows)), earliest, latest, latest, hardwareSourceStatuses(int64(len(rows))))}, nil
 }

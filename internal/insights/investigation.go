@@ -54,6 +54,9 @@ func ParseInvestigation(raw Investigation, now time.Time) (Investigation, error)
 	window := raw.Window
 	now = now.UTC().Truncate(time.Millisecond)
 	if window.Period != "" {
+		if window.From != "" || window.To != "" {
+			return raw, fmt.Errorf("period and absolute bounds are mutually exclusive")
+		}
 		var duration time.Duration
 		switch window.Period {
 		case "24h":
@@ -157,6 +160,7 @@ type Coverage struct {
 
 type MetricMeta struct {
 	Unit          string           `json:"unit"`
+	Population    string           `json:"population"`
 	Denominator   int64            `json:"denominator"`
 	SampleCount   int64            `json:"sample_count"`
 	ExcludedCount int64            `json:"excluded_count"`

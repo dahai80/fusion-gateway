@@ -27,6 +27,7 @@ type TimelineResponse struct {
 	To          string           `json:"to"`
 	Granularity string           `json:"granularity"`
 	Series      []TimelineBucket `json:"series"`
+	Meta        ResponseMeta     `json:"meta"`
 }
 
 // Timeline merges the four tracks per date_trunc bucket. Unlike Latency it
@@ -166,10 +167,20 @@ func (s *Service) Timeline(ctx context.Context, fromStr, toStr, gran string, tim
 		series = append(series, *b)
 	}
 	sort.Slice(series, func(i, j int) bool { return series[i].Bucket < series[j].Bucket })
-	return &TimelineResponse{
+	var requestCount, hardwareCount int64
+	var earliest, latest, hardwareLatest *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT count(*), min(ts), max(ts), (SELECT count(*) FROM fg_hw_samples WHERE ts >= $1 AND ts < $2), (SELECT max(ts) FROM fg_hw_samples WHERE ts >= $1 AND ts < $2) FROM fg_request_logs WHERE ts >= $1 AND ts < $2`, from, to).Scan(&requestCount, &earliest, &latest, &hardwareCount, &hardwareLatest); err != nil {
+		return nil, err
+	}
+	response := &TimelineResponse{
 		From:        from.Format(time.RFC3339),
 		To:          to.Format(time.RFC3339),
 		Granularity: unit,
 		Series:      series,
-	}, nil
+	}
+	response.Meta = s.responseMeta(investigationFor(from, to, timezone, unit, PopulationAllRequests, InvestigationFilters{}), requestCount, earliest, latest, latest, sourceStatuses(requestCount, hardwareCount))
+	if hardwareLatest != nil && (response.Meta.Coverage.LatestPersistedAt == nil || hardwareLatest.After(*response.Meta.Coverage.LatestPersistedAt)) {
+		response.Meta.Coverage.LatestPersistedAt = hardwareLatest
+	}
+	return response, nil
 }

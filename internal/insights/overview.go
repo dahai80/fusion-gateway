@@ -32,12 +32,12 @@ type OverviewTotals struct {
 // OverviewLatency carries the window's duration/TTFT percentiles (ms).
 // Rows without a measured value are excluded per metric.
 type OverviewLatency struct {
-	DurationP50 float64 `json:"duration_p50_ms"`
-	DurationP95 float64 `json:"duration_p95_ms"`
-	DurationP99 float64 `json:"duration_p99_ms"`
-	TTFTP50     float64 `json:"ttft_p50_ms"`
-	TTFTP95     float64 `json:"ttft_p95_ms"`
-	TTFTP99     float64 `json:"ttft_p99_ms"`
+	DurationP50 *float64 `json:"duration_p50_ms"`
+	DurationP95 *float64 `json:"duration_p95_ms"`
+	DurationP99 *float64 `json:"duration_p99_ms"`
+	TTFTP50     *float64 `json:"ttft_p50_ms"`
+	TTFTP95     *float64 `json:"ttft_p95_ms"`
+	TTFTP99     *float64 `json:"ttft_p99_ms"`
 }
 
 // OverviewCache is one gateway cache's per-window hit/miss delta. The stored
@@ -86,6 +86,7 @@ type OverviewResponse struct {
 	TopModels     []OverviewModel  `json:"top_models"`
 	TopBackends   []OverviewModel  `json:"top_backends"`
 	Series        []OverviewBucket `json:"series"`
+	Meta          ResponseMeta     `json:"meta"`
 }
 
 // Overview aggregates the window in five targeted queries (totals+latency,
@@ -131,12 +132,12 @@ func (s *Service) Overview(ctx context.Context, fromStr, toStr, gran, scope stri
                coalesce(sum(cached_tokens), 0),
                coalesce(sum(total_tokens), 0),
                coalesce(sum(local_savings), 0),
-               coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0), 0),
-               coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0), 0),
-               coalesce(percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0), 0),
-               coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0), 0),
-               coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0), 0),
-               coalesce(percentile_cont(0.99) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0), 0)
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0),
+               percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0),
+               percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms > 0),
+               percentile_cont(0.5) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0),
+               percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0),
+               percentile_cont(0.99) WITHIN GROUP (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0)
         FROM fg_request_logs
         WHERE ts >= $1 AND ts < $2`+scoped, from, to)
 	if err := row.Scan(&resp.Totals.Requests, &resp.Totals.Successes, &resp.Totals.Errors,
@@ -243,6 +244,15 @@ func (s *Service) Overview(ctx context.Context, fromStr, toStr, gran, scope stri
 		return nil, err
 	}
 	sort.Slice(resp.Series, func(i, j int) bool { return resp.Series[i].Bucket < resp.Series[j].Bucket })
+	population := PopulationGeneration
+	if scopeLabel(scope) == "all" {
+		population = PopulationAllRequests
+	}
+	var earliest, latest *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT min(ts), max(ts) FROM fg_request_logs WHERE ts >= $1 AND ts < $2`+scoped, from, to).Scan(&earliest, &latest); err != nil {
+		return nil, err
+	}
+	resp.Meta = s.responseMeta(investigationFor(from, to, timezone, unit, population, InvestigationFilters{}), resp.Totals.Requests, earliest, latest, latest, sourceStatuses(resp.Totals.Requests))
 	return resp, nil
 }
 

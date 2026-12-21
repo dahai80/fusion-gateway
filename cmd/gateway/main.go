@@ -45,6 +45,29 @@ var (
 	commit  = "unknown"
 )
 
+type persistenceStatsReader interface {
+	Stats() (int64, int64, int64)
+}
+
+type sinkPersistenceStats struct {
+	readStats func() (int64, int64, int64)
+}
+
+func newSinkPersistenceStats(sink *pg.Sink) sinkPersistenceStats {
+	if sink == nil {
+		return sinkPersistenceStats{}
+	}
+	return sinkPersistenceStats{readStats: sink.Stats}
+}
+
+func (a sinkPersistenceStats) SnapshotPersistence() insights.PersistenceSnapshot {
+	if a.readStats == nil {
+		return insights.PersistenceSnapshot{}
+	}
+	enqueued, written, dropped := a.readStats()
+	return insights.PersistenceSnapshot{Enqueued: enqueued, Written: written, Dropped: dropped}
+}
+
 // versionString (#582) is the one canonical binary identity string, used by
 // the --version flag and the startup log line. Deploy scripts assert it
 // against the artifact they just built so a path mismatch (bin/gateway vs
@@ -575,6 +598,7 @@ func run(configPath string) error {
 			return fmt.Errorf("insights service init failed: %w", err)
 		}
 		srv.SetInsightsService(insightsSvc)
+		insightsSvc.SetPersistenceStats(newSinkPersistenceStats(sink))
 		// #564: read-time pricing for the insights aggregations, hot-reload
 		// aware (557 lesson: startup-built config features need a reload path).
 		insightsSvc.SetPricing(mergedPricingTable(snap.Config.Pricing))

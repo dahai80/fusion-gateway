@@ -65,7 +65,7 @@ func (s *Service) ErrorBreakdown(ctx context.Context, fromStr, toStr, scope stri
 		if err := rows.Scan(&r.Endpoint, &r.StatusCode, &r.ErrorMessage, &r.Count, &lastSeen); err != nil {
 			return nil, fmt.Errorf("error breakdown scan: %w", err)
 		}
-		r.LastSeen = lastSeen.Format(time.RFC3339Nano)
+		r.LastSeen = lastSeen.UTC().Format(time.RFC3339Nano)
 		out = append(out, r)
 	}
 	return out, rows.Err()

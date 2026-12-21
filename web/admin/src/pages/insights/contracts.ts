@@ -54,6 +54,7 @@ export interface Coverage {
 
 export interface MetricMeta {
     unit: string;
+    population: Population;
     denominator: number;
     sample_count: number;
     excluded_count: number;
