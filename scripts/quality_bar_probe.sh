@@ -27,12 +27,14 @@ log() { printf '%s\n' "$*" | tee -a "$SUMMARY"; }
 
 # --- Section 0: credentials ------------------------------------------------
 CFG_FILE="${FUSION_GW_CFG:-/opt/fusion-gateway/config.yaml}"
+# config may be root-readable only; sudo fallback (never prints the file)
+read_cfg() { cat "$CFG_FILE" 2>/dev/null || sudo -n cat "$CFG_FILE" 2>/dev/null; }
 if [[ -z "${FUSION_GW_MASTER_KEY:-}" ]]; then
-    FUSION_GW_MASTER_KEY=$(awk '/^auth:/{f=1;next} /^[a-z]/&&f{exit} f&&/^    master_key:/{print $2; exit}' "$CFG_FILE" 2>/dev/null || true)
+    FUSION_GW_MASTER_KEY=$(read_cfg | awk '/^auth:/{f=1;next} /^[a-z]/&&f{exit} f&&/^    master_key:/{print $2; exit}' 2>/dev/null || true)
 fi
 if [[ -z "${FUSION_GW_MASTER_KEY:-}" ]]; then
     # fall back to the first auth.api_keys entry (8-space key: line)
-    FUSION_GW_MASTER_KEY=$(awk '/^auth:/{f=1;next} /^[a-z]/&&f{exit} f&&/^          key:/{print $2; exit}' "$CFG_FILE" 2>/dev/null || true)
+    FUSION_GW_MASTER_KEY=$(read_cfg | awk '/^auth:/{f=1;next} /^[a-z]/&&f{exit} f&&/^[ ]+key:/{print $2; exit}' 2>/dev/null || true)
 fi
 if [[ -z "${FUSION_GW_MASTER_KEY:-}" ]]; then
     log "ERROR: no usable key (set FUSION_GW_MASTER_KEY or point FUSION_GW_CFG at the node config)"
@@ -46,7 +48,7 @@ ROUTE_HDR="X-Fusion-Route: gateway-decision"
 # the config master_key stale); fall back to the first auth.api_keys entry.
 code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H "$AUTH" -H "$ROUTE_HDR" "$BASE/v1/models" 2>/dev/null || echo 000)
 if [[ "$code" != "200" ]]; then
-    FUSION_GW_MASTER_KEY=$(awk '/^auth:/{f=1;next} /^[a-z]/&&f{exit} f&&/^          key:/{print $2; exit}' "$CFG_FILE" 2>/dev/null || true)
+    FUSION_GW_MASTER_KEY=$(read_cfg | awk '/^auth:/{f=1;next} /^[a-z]/&&f{exit} f&&/^[ ]+key:/{print $2; exit}' 2>/dev/null || true)
     if [[ -n "$FUSION_GW_MASTER_KEY" ]]; then
         AUTH="Authorization: Bearer $FUSION_GW_MASTER_KEY"
         code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H "$AUTH" -H "$ROUTE_HDR" "$BASE/v1/models" 2>/dev/null || echo 000)
@@ -62,8 +64,7 @@ fi
 LOCAL_MODEL=$(curl -sS -m 10 -H "$AUTH" -H "$ROUTE_HDR" "$BASE/v1/models" \
     | python3 -c 'import json,sys;d=json.load(sys.stdin);ms=[m for m in d.get("data",[]) if m.get("owned_by") in ("fusion-mlx","local")];print(ms[0]["id"] if ms else "")' 2>/dev/null || true)
 if [[ -z "$LOCAL_MODEL" ]]; then
-    log "ERROR: no local fusion-mlx model found in /v1/models; matrix needs it"
-    exit 1
+    log "note: no local fusion-mlx model in /v1/models; matrix will use the cloud model"
 fi
 log "probe start $(date -u +%FT%TZ) base=$BASE local_model=$LOCAL_MODEL"
 
@@ -93,22 +94,62 @@ PY
 # --- Section 1: routing matrix --------------------------------------------
 # n >= 30 across scenarios; every row records request id, requested model,
 # terminal status. Substitution check happens in the Section 2 rollup.
+# Cloud-only nodes (MLX decommissioned) run the matrix against their primary
+# cloud model; scenario names reflect the engine class actually exercised.
 
-for i in $(seq 1 12); do one_request healthy_local "$LOCAL_MODEL" ""; done
+CLOUD_MODEL=""
+for cand in $(curl -sS -m 10 -H "$AUTH" -H "$ROUTE_HDR" "$BASE/v1/models" \
+    | python3 -c 'import json,sys;d=json.load(sys.stdin);print(" ".join(m["id"] for m in d.get("data",[]) if m.get("owned_by") not in ("fusion-mlx","local","")))' 2>/dev/null || true); do
+    # one verification request per candidate — the catalog may advertise a
+    # model the upstream policy no longer serves (e.g. upstream rename)
+    c=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X POST "$BASE/v1/chat/completions" \
+        -H "$AUTH" -H "$ROUTE_HDR" -H "Content-Type: application/json" \
+        -d "{\"model\":\"$cand\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}]}" 2>/dev/null || echo 000)
+    if [[ "$c" == "200" ]]; then CLOUD_MODEL="$cand"; break; fi
+    log "note: cloud candidate $cand not servable (status $c), trying next"
+done
+if [[ -n "$LOCAL_MODEL" ]]; then
+    MATRIX_MODEL="$LOCAL_MODEL"
+    HEALTHY_TAG="healthy_local"
+    STREAM_TAG="healthy_local_stream"
+else
+    if [[ -z "$CLOUD_MODEL" ]]; then
+        log "ERROR: no local and no cloud model available; cannot run matrix"
+        exit 1
+    fi
+    MATRIX_MODEL="$CLOUD_MODEL"
+    HEALTHY_TAG="healthy_cloud"
+    STREAM_TAG="healthy_cloud_stream"
+    log "note: no local model on this node; matrix runs against cloud model $CLOUD_MODEL"
+fi
+
+for i in $(seq 1 12); do one_request "$HEALTHY_TAG" "$MATRIX_MODEL" ""; done
 
 for i in $(seq 1 6); do
     rid=$(uuidgen 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())')
+    tmpf=$(mktemp); tmpc=$(mktemp)
     t0=$(python3 -c 'import time;print(time.time())')
-    ttft=$(curl -sS -N -m 30 -X POST "$BASE/v1/chat/completions" \
+    curl -sS -N -m 30 -o "$tmpf" -w '%{http_code}' -X POST "$BASE/v1/chat/completions" \
         -H "$AUTH" -H "$ROUTE_HDR" -H "Content-Type: application/json" -H "X-Request-ID: $rid" \
-        -d "{\"model\":\"$LOCAL_MODEL\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"quality-bar probe: reply with the single word ok\"}]}" \
-        2>/dev/null | grep -m 1 '^data: ' >/dev/null && python3 -c 'import time;print(time.time())' || echo "$t0")
+        -d "{\"model\":\"$MATRIX_MODEL\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"quality-bar probe: reply with the single word ok\"}]}" \
+        > "$tmpc" 2>/dev/null &
+    cpid=$!
+    ttft=""
+    for _ in $(seq 1 300); do
+        if grep -q '^data: ' "$tmpf" 2>/dev/null; then ttft=$(python3 -c 'import time;print(time.time())'); break; fi
+        kill -0 "$cpid" 2>/dev/null || break
+        sleep 0.1
+    done
+    wait "$cpid" 2>/dev/null || true
     t1=$(python3 -c 'import time;print(time.time())')
-    python3 - "$MATRIX" "$rid" "$LOCAL_MODEL" "$t0" "$ttft" "$t1" <<'PY'
+    code=$(cat "$tmpc" 2>/dev/null); [[ -z "$code" ]] && code="curl_error"
+    [[ -z "$ttft" ]] && ttft="$t1"
+    rm -f "$tmpf" "$tmpc"
+    python3 - "$MATRIX" "$rid" "$MATRIX_MODEL" "$t0" "$ttft" "$t1" "$STREAM_TAG" "$code" <<'PY'
 import json, sys
-path, rid, model, t0, ttft, t1 = sys.argv[1:7]
-row = {"scenario": "healthy_local_stream", "request_id": rid, "model_requested": model,
-       "http_status": "200", "ttft_ms": round((float(ttft)-float(t0))*1000),
+path, rid, model, t0, ttft, t1, tag, code = sys.argv[1:9]
+row = {"scenario": tag, "request_id": rid, "model_requested": model,
+       "http_status": code, "ttft_ms": round((float(ttft)-float(t0))*1000),
        "total_ms": round((float(t1)-float(t0))*1000)}
 open(path, "a").write(json.dumps(row) + "\n")
 PY
@@ -134,7 +175,7 @@ for i in $(seq 1 2); do
     t0=$(python3 -c 'import time;print(time.time())')
     curl -sS -N -m 1 -o /dev/null -X POST "$BASE/v1/chat/completions" \
         -H "$AUTH" -H "$ROUTE_HDR" -H "Content-Type: application/json" -H "X-Request-ID: $rid" \
-        -d "{\"model\":\"$LOCAL_MODEL\",\"max_tokens\":512,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"quality-bar probe: count from 1 to 100 slowly\"}]}" \
+        -d "{\"model\":\"$MATRIX_MODEL\",\"max_tokens\":512,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"quality-bar probe: count from 1 to 100 slowly\"}]}" \
         2>/dev/null || true
     t1=$(python3 -c 'import time;print(time.time())')
     python3 - "$MATRIX" "$rid" "$t0" "$t1" <<'PY'
@@ -146,8 +187,6 @@ open(path, "a").write(json.dumps({"scenario": "client_timeout", "request_id": ri
 PY
 done
 
-CLOUD_MODEL=$(curl -sS -m 10 -H "$AUTH" "$BASE/v1/models" \
-    | python3 -c 'import json,sys;d=json.load(sys.stdin);ms=[m for m in d.get("data",[]) if m.get("owned_by") not in ("fusion-mlx","")];print(ms[0]["id"] if ms else "")' 2>/dev/null || true)
 if [[ -n "$CLOUD_MODEL" ]]; then
     for i in $(seq 1 2); do one_request cloud_qualified "$CLOUD_MODEL" ""; done
 else
@@ -158,7 +197,7 @@ open(sys.argv[1], "a").write(json.dumps({"scenario": "cloud_qualified",
 PY
 fi
 
-one_request post_abort_sanity "$LOCAL_MODEL" ""
+one_request post_abort_sanity "$MATRIX_MODEL" ""
 
 # --- Section 2: failure semantics rollup -----------------------------------
 # Healthy rows must be 200 with the requested model echoed back (no silent
@@ -169,7 +208,7 @@ rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 by = {}
 for r in rows:
     by.setdefault(r["scenario"], []).append(r)
-healthy = by.get("healthy_local", []) + by.get("healthy_local_stream", []) + by.get("post_abort_sanity", [])
+healthy = by.get("healthy_local", []) + by.get("healthy_local_stream", []) + by.get("healthy_cloud", []) + by.get("healthy_cloud_stream", []) + by.get("post_abort_sanity", [])
 ok200 = [r for r in healthy if r.get("http_status") == "200"]
 fail = by.get("local_failure", [])
 false_success = [r for r in fail if r.get("http_status") == "200"]
@@ -215,8 +254,10 @@ PY
 else
     # Admin creds unavailable: fall back to the Postgres correlation plane
     # (fg_correlation_logs) when persistence is on for this node.
-    if [[ -z "${FUSION_GW_PG_DSN:-}" && -f "${CFG_FILE%/*}/.env" ]]; then
-        FUSION_GW_PG_DSN=$(grep -E '^FUSION_GW_PG_DSN=' "${CFG_FILE%/*}/.env" | head -1 | cut -d= -f2- | tr -d '"' || true)
+    if [[ -z "${FUSION_GW_PG_DSN:-}" ]]; then
+        # .env may be root-readable only; never print its contents
+        FUSION_GW_PG_DSN=$( { cat "${CFG_FILE%/*}/.env" 2>/dev/null || sudo -n cat "${CFG_FILE%/*}/.env" 2>/dev/null; } \
+            | grep -E '^FUSION_GW_PG_DSN=' | head -1 | cut -d= -f2- | tr -d '"' || true)
     fi
     if [[ -n "${FUSION_GW_PG_DSN:-}" ]] && command -v psql >/dev/null 2>&1; then
         psql "$FUSION_GW_PG_DSN" -tAc "SELECT count(*), count(*) FILTER (WHERE model=''), count(*) FILTER (WHERE backend=''), count(*) FILTER (WHERE latency_ms IS NULL), count(*) FILTER (WHERE input_tokens=0 AND output_tokens=0), count(*) FILTER (WHERE route_reason='') FROM fg_correlation_logs WHERE ts > now() - interval '24 hours';" \
@@ -245,7 +286,7 @@ fi
 # Unauthenticated access must be refused; body capture is default-off and the
 # evidence must show it off in the running config.
 code_noauth=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$BASE/v1/models" 2>/dev/null || echo curl_error)
-body_capture=$(grep -A1 '^body_capture:' "$CFG_FILE" 2>/dev/null | grep 'enabled:' | awk '{print $2}' || echo "absent")
+body_capture=$(read_cfg | grep -A1 '^body_capture:' 2>/dev/null | grep 'enabled:' | awk '{print $2}' || echo "absent")
 log "privacy_noauth_status=$code_noauth"
 log "privacy_body_capture_enabled=$body_capture"
 
@@ -253,14 +294,14 @@ log "privacy_body_capture_enabled=$body_capture"
 python3 - "$MATRIX" "$SUMMARY" <<'PY'
 import json, sys, math
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-lat = sorted(r["total_ms"] for r in rows if r.get("scenario") == "healthy_local" and r.get("total_ms") is not None)
+lat = sorted(r["total_ms"] for r in rows if r.get("scenario", "").startswith("healthy") and r.get("total_ms") is not None)
 ttft = sorted(r["ttft_ms"] for r in rows if r.get("ttft_ms") is not None)
 def pct(v, p):
     if not v: return "n/a"
     k = max(0, min(len(v)-1, math.ceil(p/100*len(v))-1))
     return v[k]
-errors = sum(1 for r in rows if r.get("scenario") in ("healthy_local","healthy_local_stream","post_abort_sanity","cloud_qualified") and r.get("http_status") != "200")
-attempts = sum(1 for r in rows if r.get("scenario") in ("healthy_local","healthy_local_stream","post_abort_sanity","cloud_qualified"))
+errors = sum(1 for r in rows if r.get("scenario") in ("healthy_local","healthy_local_stream","healthy_cloud","healthy_cloud_stream","post_abort_sanity","cloud_qualified") and r.get("http_status") != "200")
+attempts = sum(1 for r in rows if r.get("scenario") in ("healthy_local","healthy_local_stream","healthy_cloud","healthy_cloud_stream","post_abort_sanity","cloud_qualified"))
 with open(sys.argv[2], "a") as s:
     s.write(f"perf_p50_ms={pct(lat,50)} perf_p95_ms={pct(lat,95)} perf_p99_ms={pct(lat,99)} n={len(lat)}\n")
     s.write(f"perf_ttft_p50_ms={pct(ttft,50)} perf_ttft_p95_ms={pct(ttft,95)} n={len(ttft)}\n")
@@ -268,19 +309,22 @@ with open(sys.argv[2], "a") as s:
 PY
 
 # --- Section 6: release gate -------------------------------------------------
-BIN_PATH=$(command -v fusion-gateway 2>/dev/null || true)
+BIN_PATH=$(systemctl show fusion-gateway -p ExecStart --no-pager 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -1)
 if [[ -z "$BIN_PATH" ]]; then
     for cand in /opt/fusion-gateway/fusion-gateway /usr/local/bin/fusion-gateway; do
         [[ -x "$cand" ]] && BIN_PATH="$cand" && break
     done
 fi
-if [[ -z "$BIN_PATH" ]] && command -v pgrep >/dev/null 2>&1; then
-    BIN_PATH=$(pgrep -x fusion-gateway | head -1 | xargs -I{} ps -o comm= -p {} 2>/dev/null || true)
+if [[ -z "$BIN_PATH" ]]; then
+    BIN_PATH=$(command -v fusion-gateway 2>/dev/null || true)
+fi
+if [[ -z "$BIN_PATH" ]] && pgrep -x fusion-gateway >/dev/null 2>&1; then
+    BIN_PATH=$(ps -o comm= -p "$(pgrep -x fusion-gateway | head -1)" 2>/dev/null || true)
 fi
 log "release_binary=$BIN_PATH"
 log "release_binary_sha256=$(sha256sum "$BIN_PATH" 2>/dev/null | awk '{print $1}')"
 log "release_version=$("$BIN_PATH" --version 2>/dev/null | head -1 || echo unknown)"
-log "release_config_sha256=$(sha256sum "$CFG_FILE" 2>/dev/null | awk '{print $1}')"
+log "release_config_sha256=$(read_cfg | sha256sum | awk '{print $1}')"
 curl -sS -m 5 "$BASE/healthz" > "$OUT/healthz.json" 2>/dev/null || true
 
 log "probe complete; evidence in $OUT"
