@@ -1115,6 +1115,8 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     var cachedTokens int
     var lastChunkID string
     var terminalUsage streamTerminalUsage
+    // #915: local MLX delivers authoritative usage inline on the finish chunk.
+    terminalUsage.allowInlineFinal = isInlineFinalUsageProvider(provider, decision.Backend == router.LocalBackend)
     upstreamDone := false
 
     // F4 fix: idle watchdog + keepalive + timing summary, mirroring

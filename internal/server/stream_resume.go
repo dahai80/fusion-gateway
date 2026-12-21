@@ -175,6 +175,8 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     chunkCount := 0
     outputTokens := 0
     var terminalUsage streamTerminalUsage
+    // #915: local MLX delivers authoritative usage inline on the finish chunk.
+    terminalUsage.allowInlineFinal = isInlineFinalUsageProvider(provider, decision.Backend == router.LocalBackend)
     endReason := "ch_closed_no_done"
     clientGone := false
     // #847: track finish_reason like the plain stream path so settleFairOutput
