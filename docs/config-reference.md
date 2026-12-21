@@ -41,6 +41,27 @@ source_of_truth:
 | `usage_alerts` / `mcp` / `browser` / `web_shell` / `service_routes` / `auth_portal` / `try_quota` | 用量告警、MCP、浏览器调度、web-shell、服务路由、认证门户、试用配额 |
 | `accounting` | #844 精确用量结算日志（`attempt_journal.enabled`，默认关）：结算先 fsync JSONL 再发布到成本台账，崩溃后重启重放 pending 记录；无终止帧的流记零计费 partial，等待权威对账（上游阻塞：fusion-mlx#1985） |
 
+## Shell adaptive concurrency (`web_shell.adaptive_concurrency`, #908)
+
+Per-upstream Gradient2 adaptive concurrency for the shell upstream proxy. Default off.
+
+```yaml
+web_shell:
+    adaptive_concurrency:
+        enabled: true
+        floor: 4
+        ceiling: 32
+```
+
+- `enabled` (default `false`): when on, each upstream host gets an independent limit that grows when latency is at/below the recent minimum and shrinks multiplicatively on queueing/latency spikes.
+- `floor` (default `1`): minimum in-flight cap per upstream.
+- `ceiling` (default `64`): maximum in-flight cap per upstream.
+- Exceeding the current limit returns `429` with `Retry-After` instead of queuing inside the gateway, so shell clients can retry against another upstream.
+
+## Privacy-blocked cloud overflow (#906)
+
+When privacy policy pins a request to local-only (`local_only` from an authenticated caller, or taint from a trusted caller), every late local→cloud switch — overflow cooldown pre-divert, non-stream local-failure overflow, stream-establish overflow — re-checks `router.PrivacyCloudAllowed` before dialing cloud. Blocked switches return `429` with `Retry-After: 5` and emit a `cloud_overflow` event with `reason: privacy_blocked`. Cloud is never dialed in this case; requests queue locally per established semantics.
+
 ## Empty-model default health (#857)
 
 For an empty request model only, `routing.default_model` is resolved against `models.aliases` and `models.supply`. A cloud sibling with a successful content/tool-call response and accepted terminal finish in the last 15 minutes outranks an unverified configured default. Recent evidence is in-memory and expires; no evidence preserves the configured default. An arbitrary unverified sibling is never selected, and a cloud default never switches to a local provider. If every available eligible sibling recently failed, resolution returns HTTP 503 with error code `default_model_unavailable`. Explicit model selections remain fail-visible and never use this fallback.
