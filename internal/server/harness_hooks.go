@@ -125,16 +125,22 @@ func (s *Server) emitHarnessPost(ctx context.Context, provider, model string, pr
         durationMS = max(time.Since(start).Milliseconds(), 0)
     }
     task := s.trustedHarnessTask(ctx)
+    _, tenantID, _ := harnessIdentity(ctx)
     event := harness.PostLLMEvent{
         RequestID: requestID, Provider: provider, Model: model,
         MeteredTokens: int64(max(promptTokens-cachedTokens, 0) + completionTokens),
         RawTokens: int64(promptTokens + completionTokens), CachedTokens: int64(cachedTokens),
+        // #902 (RFC-012): explicit split + tenant for the Harness ledger.
+        PromptTokens: int64(max(promptTokens-cachedTokens, 0)), CompletionTokens: int64(completionTokens),
+        TenantID: tenantID,
         GenerationDurationMS: durationMS, Abort: abort, Error: errorClass,
-        TraceContext: harness.TraceContext{WorkItemID: task.WorkItemID, DispatchID: task.AttemptID},
+        TraceContext: harness.TraceContext{
+            WorkItemID: task.WorkItemID, DispatchID: task.AttemptID,
+            BrainMode: task.BrainMode, AgentName: task.AgentName,
+        },
     }
     if !s.harness.PostLLM(event) {
         slog.Warn("harness post_llm event not queued", "request_id", requestID, "abort", abort, "error", errorClass)
     }
-    _, tenantID, _ := harnessIdentity(ctx)
     s.harness.RecordUsage(harness.Usage{RequestID: requestID, TenantID: tenantID, SessionID: task.WorkItemID, MeteredTokens: event.MeteredTokens})
 }

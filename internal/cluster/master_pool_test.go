@@ -73,7 +73,7 @@ func (s *masterAPIShim) RoutingSummary(ctx context.Context) (*MasterRoutingSumma
     if err := s.fake.call(); err != nil {
         return nil, err
     }
-    return &MasterRoutingSummary{Strategy: "least_conn", TotalNodes: 1}, nil
+    return &MasterRoutingSummary{Strategy: "least_conn", NodeCount: 1}, nil
 }
 func (s *masterAPIShim) HealthCheck(ctx context.Context) error {
     return s.fake.call()

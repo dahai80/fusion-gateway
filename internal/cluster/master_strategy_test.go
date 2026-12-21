@@ -20,7 +20,7 @@ import (
     "testing"
     "time"
 
-    "github.com/fusion-gateway/fusion-gateway/internal/config"
+	"github.com/fusion-gateway/fusion-gateway/internal/config"
 )
 
 // masterStrategyServer builds an httptest master serving /api/nodes (two
@@ -29,56 +29,67 @@ import (
 // nodes serve the test model — the discriminator is the selection strategy,
 // not model availability).
 func masterStrategyServer(t *testing.T, strategy string) *httptest.Server {
-    t.Helper()
-    var srv *httptest.Server
-    srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        switch r.URL.Path {
-        case "/api/nodes":
-            resp := MasterNodesResponse{
-                Total:  2,
-                Online: 2,
-                Nodes: []MasterNodeInfo{
-                    {NodeID: "hw-node", Address: srv.URL, GPU: "M2Ultra", MemoryGB: 64, Status: "online"},
-                    {NodeID: "lc-node", Address: srv.URL, GPU: "M2", MemoryGB: 8, Status: "online"},
-                },
-            }
-            _ = json.NewEncoder(w).Encode(resp)
-        case "/api/routing/summary":
-            _ = json.NewEncoder(w).Encode(MasterRoutingSummary{
-                Strategy:   strategy,
-                TotalNodes: 2,
-                AvgLoad:    0.1,
-            })
-        case "/v1/models":
-            _ = json.NewEncoder(w).Encode([]map[string]string{{"id": "served-model"}})
-        default:
-            http.NotFound(w, r)
-        }
-    }))
-    return srv
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/nodes":
+			resp := MasterNodesResponse{
+				Total:  2,
+				Online: 2,
+				Nodes: []MasterNodeInfo{
+					func() MasterNodeInfo {
+						node := masterTestNode(t, "hw-node", srv.URL)
+						node.DeviceModel = "M2Ultra"
+						node.TotalMemoryGB = 64
+						node.AvailableMemoryGB = 64
+						return node
+					}(),
+					func() MasterNodeInfo {
+						node := masterTestNode(t, "lc-node", srv.URL)
+						node.TotalMemoryGB = 8
+						node.AvailableMemoryGB = 8
+						return node
+					}(),
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case "/api/routing/summary":
+			_ = json.NewEncoder(w).Encode(MasterRoutingSummary{
+				Strategy:  strategy,
+				NodeCount: 2,
+				AvgScore:  0.1,
+			})
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "served-model"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return srv
 }
 
 // setInFlight sets a node's in-flight counter for the least-connections
 // discriminator (hw-node busy → lc-node wins on least-connections).
 func setInFlight(d *Discovery, nodeID string, n int64) {
-    node, ok := d.GetNode(nodeID)
-    if !ok {
-        return
-    }
-    node.inFlight.Store(n)
+	node, ok := d.GetNode(nodeID)
+	if !ok {
+		return
+	}
+	node.inFlight.Store(n)
 }
 
 // waitForMasterStrategy polls until the cached master strategy matches want or
 // times out (the sync runs on a goroutine). Returns false on timeout.
 func waitForMasterStrategy(d *Discovery, want string, timeout time.Duration) bool {
-    deadline := time.Now().Add(timeout)
-    for time.Now().Before(deadline) {
-        if entry, ok := d.masterStrategy.Load().(masterStrategyEntry); ok && entry.strategy == want {
-            return true
-        }
-        time.Sleep(10 * time.Millisecond)
-    }
-    return false
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if entry, ok := d.masterStrategy.Load().(masterStrategyEntry); ok && entry.strategy == want {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
 }
 
 // TestMasterStrategy_HonoredOverLocal: master reports strategy=hardware-aware;
@@ -88,34 +99,34 @@ func waitForMasterStrategy(d *Discovery, want string, timeout time.Duration) boo
 // Guard: if resolveStrategy did not override, the caller's "least-connections"
 // would win and pick lc-node (in-flight 0).
 func TestMasterStrategy_HonoredOverLocal(t *testing.T) {
-    srv := masterStrategyServer(t, "hardware-aware")
-    defer srv.Close()
+	srv := masterStrategyServer(t, "hardware-aware")
+	defer srv.Close()
 
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeMaster,
-        Master:              config.ClusterMasterConfig{Address: srv.URL},
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-    }
-    d := NewDiscovery(cfg)
-    d.Start(context.Background())
-    defer d.Stop()
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeMaster,
+		Master:              config.ClusterMasterConfig{Address: srv.URL},
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+	}
+	d := NewDiscovery(cfg)
+	d.Start(context.Background())
+	defer d.Stop()
 
-    if !waitForMasterStrategy(d, "hardware-aware", 2*time.Second) {
-        t.Fatal("master strategy hardware-aware not cached in time (syncMasterStrategy did not run?)")
-    }
-    // Make hw-node busy so least-connections would skip it (in-flight 5); the
-    // hardware-aware strategy should still pick it (highest MemoryGB 64).
-    setInFlight(d, "hw-node", 5)
+	if !waitForMasterStrategy(d, "hardware-aware", 2*time.Second) {
+		t.Fatal("master strategy hardware-aware not cached in time (syncMasterStrategy did not run?)")
+	}
+	// Make hw-node busy so least-connections would skip it (in-flight 5); the
+	// hardware-aware strategy should still pick it (highest MemoryGB 64).
+	setInFlight(d, "hw-node", 5)
 
-    selected, err := d.SelectNodeByModel("least-connections", "served-model", 0)
-    if err != nil {
-        t.Fatalf("expected a node, got error: %v", err)
-    }
-    if selected.ID != "hw-node" {
-        t.Fatalf("master strategy hardware-aware must pick hw-node (MemoryGB 64), got %s — resolveStrategy did not override the local least-connections strategy", selected.ID)
-    }
+	selected, err := d.SelectNodeByModel("least-connections", "served-model", 0)
+	if err != nil {
+		t.Fatalf("expected a node, got error: %v", err)
+	}
+	if selected.ID != "hw-node" {
+		t.Fatalf("master strategy hardware-aware must pick hw-node (MemoryGB 64), got %s — resolveStrategy did not override the local least-connections strategy", selected.ID)
+	}
 }
 
 // TestMasterStrategy_FetchFail_FallsBackToLocal: master /api/routing/summary
@@ -124,49 +135,59 @@ func TestMasterStrategy_HonoredOverLocal(t *testing.T) {
 // Guard: if the fetch-fail path errored instead of falling back, routing would
 // stall on a transient master blip.
 func TestMasterStrategy_FetchFail_FallsBackToLocal(t *testing.T) {
-    var srv *httptest.Server
-    srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        switch r.URL.Path {
-        case "/api/nodes":
-            resp := MasterNodesResponse{
-                Total: 2, Online: 2,
-                Nodes: []MasterNodeInfo{
-                    {NodeID: "hw-node", Address: srv.URL, MemoryGB: 64, Status: "online"},
-                    {NodeID: "lc-node", Address: srv.URL, MemoryGB: 8, Status: "online"},
-                },
-            }
-            _ = json.NewEncoder(w).Encode(resp)
-        case "/api/routing/summary":
-            http.Error(w, `{"error":"master internal error"}`, http.StatusInternalServerError)
-        case "/v1/models":
-            _ = json.NewEncoder(w).Encode([]map[string]string{{"id": "served-model"}})
-        default:
-            http.NotFound(w, r)
-        }
-    }))
-    defer srv.Close()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/nodes":
+			resp := MasterNodesResponse{
+				Total: 2, Online: 2,
+				Nodes: []MasterNodeInfo{
+					func() MasterNodeInfo {
+						node := masterTestNode(t, "hw-node", srv.URL)
+						node.TotalMemoryGB = 64
+						node.AvailableMemoryGB = 64
+						return node
+					}(),
+					func() MasterNodeInfo {
+						node := masterTestNode(t, "lc-node", srv.URL)
+						node.TotalMemoryGB = 8
+						node.AvailableMemoryGB = 8
+						return node
+					}(),
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case "/api/routing/summary":
+			http.Error(w, `{"error":"master internal error"}`, http.StatusInternalServerError)
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "served-model"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
 
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeMaster,
-        Master:              config.ClusterMasterConfig{Address: srv.URL},
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-    }
-    d := NewDiscovery(cfg)
-    d.Start(context.Background())
-    defer d.Stop()
-    time.Sleep(300 * time.Millisecond) // let the failed sync run
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeMaster,
+		Master:              config.ClusterMasterConfig{Address: srv.URL},
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+	}
+	d := NewDiscovery(cfg)
+	d.Start(context.Background())
+	defer d.Stop()
+	time.Sleep(300 * time.Millisecond) // let the failed sync run
 
-    setInFlight(d, "hw-node", 5)
-    // No cached strategy → falls back to local least-connections → lc-node.
-    selected, err := d.SelectNodeByModel("least-connections", "served-model", 0)
-    if err != nil {
-        t.Fatalf("fetch-fail must fall back to local strategy, not error: %v", err)
-    }
-    if selected.ID != "lc-node" {
-        t.Fatalf("local least-connections fallback must pick lc-node (in-flight 0), got %s", selected.ID)
-    }
+	setInFlight(d, "hw-node", 5)
+	// No cached strategy → falls back to local least-connections → lc-node.
+	selected, err := d.SelectNodeByModel("least-connections", "served-model", 0)
+	if err != nil {
+		t.Fatalf("fetch-fail must fall back to local strategy, not error: %v", err)
+	}
+	if selected.ID != "lc-node" {
+		t.Fatalf("local least-connections fallback must pick lc-node (in-flight 0), got %s", selected.ID)
+	}
 }
 
 // TestMasterStrategy_IgnoreStrategyOptOut: master reports hardware-aware, but
@@ -175,33 +196,33 @@ func TestMasterStrategy_FetchFail_FallsBackToLocal(t *testing.T) {
 // Guard: if the opt-out check were absent, the master strategy would override
 // and pick hw-node.
 func TestMasterStrategy_IgnoreStrategyOptOut(t *testing.T) {
-    srv := masterStrategyServer(t, "hardware-aware")
-    defer srv.Close()
+	srv := masterStrategyServer(t, "hardware-aware")
+	defer srv.Close()
 
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeMaster,
-        Master:              config.ClusterMasterConfig{Address: srv.URL, IgnoreMasterStrategy: true},
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-    }
-    d := NewDiscovery(cfg)
-    d.Start(context.Background())
-    defer d.Stop()
-    time.Sleep(300 * time.Millisecond)
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeMaster,
+		Master:              config.ClusterMasterConfig{Address: srv.URL, IgnoreMasterStrategy: true},
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+	}
+	d := NewDiscovery(cfg)
+	d.Start(context.Background())
+	defer d.Stop()
+	time.Sleep(300 * time.Millisecond)
 
-    // Opt-out → masterStrategy stays empty (syncMasterStrategy skips).
-    if entry, ok := d.masterStrategy.Load().(masterStrategyEntry); ok && entry.strategy != "" {
-        t.Fatalf("ignore_strategy=true must NOT cache master strategy, got %q", entry.strategy)
-    }
-    setInFlight(d, "hw-node", 5)
-    selected, err := d.SelectNodeByModel("least-connections", "served-model", 0)
-    if err != nil {
-        t.Fatalf("expected a node, got error: %v", err)
-    }
-    if selected.ID != "lc-node" {
-        t.Fatalf("ignore_strategy=true must keep local least-connections (lc-node), got %s — opt-out not honored", selected.ID)
-    }
+	// Opt-out → masterStrategy stays empty (syncMasterStrategy skips).
+	if entry, ok := d.masterStrategy.Load().(masterStrategyEntry); ok && entry.strategy != "" {
+		t.Fatalf("ignore_strategy=true must NOT cache master strategy, got %q", entry.strategy)
+	}
+	setInFlight(d, "hw-node", 5)
+	selected, err := d.SelectNodeByModel("least-connections", "served-model", 0)
+	if err != nil {
+		t.Fatalf("expected a node, got error: %v", err)
+	}
+	if selected.ID != "lc-node" {
+		t.Fatalf("ignore_strategy=true must keep local least-connections (lc-node), got %s — opt-out not honored", selected.ID)
+	}
 }
 
 // TestMasterStrategy_StandaloneUnchanged: standalone mode (no masterClient)
@@ -211,45 +232,45 @@ func TestMasterStrategy_IgnoreStrategyOptOut(t *testing.T) {
 // Guard: if resolveStrategy consulted a nil masterClient path that panicked or
 // returned empty, standalone would break.
 func TestMasterStrategy_StandaloneUnchanged(t *testing.T) {
-    // Standalone probes each node's /health + /v1/models, so both nodes must
-    // point at a real server (not 127.0.0.1:1, which never answers and gets
-    // marked unhealthy → "no healthy nodes"). One server serves both node IDs.
-    var srv *httptest.Server
-    srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        switch r.URL.Path {
-        case "/health":
-            _ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
-        case "/v1/models":
-            _ = json.NewEncoder(w).Encode([]map[string]string{{"id": "served-model"}})
-        default:
-            http.NotFound(w, r)
-        }
-    }))
-    defer srv.Close()
+	// Standalone probes each node's /health + /v1/models, so both nodes must
+	// point at a real server (not 127.0.0.1:1, which never answers and gets
+	// marked unhealthy → "no healthy nodes"). One server serves both node IDs.
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "served-model"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
 
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeStandalone,
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-        Nodes: []config.ClusterNodeConfig{
-            {ID: "hw-node", Address: srv.URL, MemoryGB: 64},
-            {ID: "lc-node", Address: srv.URL, MemoryGB: 8},
-        },
-    }
-    d := NewDiscovery(cfg)
-    d.Start(context.Background())
-    defer d.Stop()
-    time.Sleep(400 * time.Millisecond) // standalone runs healthCheckLoop; wait for first probe
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeStandalone,
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+		Nodes: []config.ClusterNodeConfig{
+			{ID: "hw-node", Address: srv.URL, MemoryGB: 64},
+			{ID: "lc-node", Address: srv.URL, MemoryGB: 8},
+		},
+	}
+	d := NewDiscovery(cfg)
+	d.Start(context.Background())
+	defer d.Stop()
+	time.Sleep(400 * time.Millisecond) // standalone runs healthCheckLoop; wait for first probe
 
-    setInFlight(d, "hw-node", 5)
-    selected, err := d.SelectNodeByModel("least-connections", "", 0)
-    if err != nil {
-        t.Fatalf("standalone SelectNode error: %v", err)
-    }
-    if selected.ID != "lc-node" {
-        t.Fatalf("standalone least-connections must pick lc-node, got %s", selected.ID)
-    }
+	setInFlight(d, "hw-node", 5)
+	selected, err := d.SelectNodeByModel("least-connections", "", 0)
+	if err != nil {
+		t.Fatalf("standalone SelectNode error: %v", err)
+	}
+	if selected.ID != "lc-node" {
+		t.Fatalf("standalone least-connections must pick lc-node, got %s", selected.ID)
+	}
 }
 
 // TestEnvClusterBackend_ForcesMasterMode: FUSION_CLUSTER_BACKEND=multi-node with
@@ -259,27 +280,27 @@ func TestMasterStrategy_StandaloneUnchanged(t *testing.T) {
 // Guard: if the env read were absent, masterClient would be nil and the master
 // server's strategy would never be cached.
 func TestEnvClusterBackend_ForcesMasterMode(t *testing.T) {
-    srv := masterStrategyServer(t, "round-robin")
-    defer srv.Close()
+	srv := masterStrategyServer(t, "round-robin")
+	defer srv.Close()
 
-    t.Setenv("FUSION_CLUSTER_BACKEND", "multi-node")
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeStandalone, // env must override this
-        Master:              config.ClusterMasterConfig{Address: srv.URL},
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-    }
-    d := NewDiscovery(cfg)
-    if d.masterClient == nil {
-        t.Fatal("FUSION_CLUSTER_BACKEND=multi-node must force master mode (masterClient created), got nil")
-    }
-    d.Start(context.Background())
-    defer d.Stop()
+	t.Setenv("FUSION_CLUSTER_BACKEND", "multi-node")
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeStandalone, // env must override this
+		Master:              config.ClusterMasterConfig{Address: srv.URL},
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+	}
+	d := NewDiscovery(cfg)
+	if d.masterClient == nil {
+		t.Fatal("FUSION_CLUSTER_BACKEND=multi-node must force master mode (masterClient created), got nil")
+	}
+	d.Start(context.Background())
+	defer d.Stop()
 
-    if !waitForMasterStrategy(d, "round-robin", 2*time.Second) {
-        t.Fatal("env-forced master mode did not cache the master strategy (round-robin)")
-    }
+	if !waitForMasterStrategy(d, "round-robin", 2*time.Second) {
+		t.Fatal("env-forced master mode did not cache the master strategy (round-robin)")
+	}
 }
 
 // TestEnvClusterBackend_NoAddress_StaysConfigured: FUSION_CLUSTER_BACKEND=
@@ -289,21 +310,21 @@ func TestEnvClusterBackend_ForcesMasterMode(t *testing.T) {
 // Guard: if the env gate forced master mode with no address, masterClient
 // would be nil and the node set would be empty → every request cloud-degrades.
 func TestEnvClusterBackend_NoAddress_StaysConfigured(t *testing.T) {
-    t.Setenv("FUSION_CLUSTER_BACKEND", "multi-node")
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeStandalone,
-        Master:              config.ClusterMasterConfig{Address: ""}, // no master address
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-        Nodes: []config.ClusterNodeConfig{
-            {ID: "lc-node", Address: "http://127.0.0.1:1", MemoryGB: 8},
-        },
-    }
-    d := NewDiscovery(cfg)
-    if d.masterClient != nil {
-        t.Fatal("FUSION_CLUSTER_BACKEND=multi-node with empty master.address must NOT create masterClient (no-op, stays standalone)")
-    }
+	t.Setenv("FUSION_CLUSTER_BACKEND", "multi-node")
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeStandalone,
+		Master:              config.ClusterMasterConfig{Address: ""}, // no master address
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+		Nodes: []config.ClusterNodeConfig{
+			{ID: "lc-node", Address: "http://127.0.0.1:1", MemoryGB: 8},
+		},
+	}
+	d := NewDiscovery(cfg)
+	if d.masterClient != nil {
+		t.Fatal("FUSION_CLUSTER_BACKEND=multi-node with empty master.address must NOT create masterClient (no-op, stays standalone)")
+	}
 }
 
 // TestR3_MasterStrategy_StaleFallsBackToLocal (R3 audit P2): a cached master
@@ -315,32 +336,32 @@ func TestEnvClusterBackend_NoAddress_StaysConfigured(t *testing.T) {
 // max_stale_age to simulate a long outage, and resolveStrategy must return
 // local.
 func TestR3_MasterStrategy_StaleFallsBackToLocal(t *testing.T) {
-    srv := masterStrategyServer(t, "hardware-aware")
-    defer srv.Close()
+	srv := masterStrategyServer(t, "hardware-aware")
+	defer srv.Close()
 
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeMaster,
-        Master:              config.ClusterMasterConfig{Address: srv.URL, MaxStaleAge: 50 * time.Millisecond},
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-    }
-    d := NewDiscovery(cfg)
-    d.Start(context.Background())
-    defer d.Stop()
-    if !waitForMasterStrategy(d, "hardware-aware", 2*time.Second) {
-        t.Fatal("master strategy hardware-aware not cached in time")
-    }
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeMaster,
+		Master:              config.ClusterMasterConfig{Address: srv.URL, MaxStaleAge: 50 * time.Millisecond},
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+	}
+	d := NewDiscovery(cfg)
+	d.Start(context.Background())
+	defer d.Stop()
+	if !waitForMasterStrategy(d, "hardware-aware", 2*time.Second) {
+		t.Fatal("master strategy hardware-aware not cached in time")
+	}
 
-    // Rewind cachedAt far into the past so the entry is stale beyond
-    // max_stale_age (50ms). Simulates a master outage long enough that the
-    // cached strategy is no longer trustworthy.
-    d.masterStrategy.Store(masterStrategyEntry{strategy: "hardware-aware", cachedAt: time.Now().Add(-10 * time.Minute)})
+	// Rewind cachedAt far into the past so the entry is stale beyond
+	// max_stale_age (50ms). Simulates a master outage long enough that the
+	// cached strategy is no longer trustworthy.
+	d.masterStrategy.Store(masterStrategyEntry{strategy: "hardware-aware", cachedAt: time.Now().Add(-10 * time.Minute)})
 
-    // resolveStrategy must reject the stale strategy and return local.
-    if got := d.resolveStrategy("least-connections"); got != "least-connections" {
-        t.Errorf("R3: stale strategy (age 10m > max_stale_age 50ms) must fall back to local 'least-connections', got %q (stale strategy trusted beyond bound — pre-R3永久-sticky bug)", got)
-    }
+	// resolveStrategy must reject the stale strategy and return local.
+	if got := d.resolveStrategy("least-connections"); got != "least-connections" {
+		t.Errorf("R3: stale strategy (age 10m > max_stale_age 50ms) must fall back to local 'least-connections', got %q (stale strategy trusted beyond bound — pre-R3永久-sticky bug)", got)
+	}
 }
 
 // TestR3_MasterStrategy_FreshTrusted: a cached strategy younger than
@@ -348,27 +369,27 @@ func TestR3_MasterStrategy_StaleFallsBackToLocal(t *testing.T) {
 // Companion to the stale guard — proves the bound does not reject fresh
 // strategies, only过期 ones.
 func TestR3_MasterStrategy_FreshTrusted(t *testing.T) {
-    srv := masterStrategyServer(t, "hardware-aware")
-    defer srv.Close()
+	srv := masterStrategyServer(t, "hardware-aware")
+	defer srv.Close()
 
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeMaster,
-        Master:              config.ClusterMasterConfig{Address: srv.URL, MaxStaleAge: 10 * time.Minute},
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-    }
-    d := NewDiscovery(cfg)
-    d.Start(context.Background())
-    defer d.Stop()
-    if !waitForMasterStrategy(d, "hardware-aware", 2*time.Second) {
-        t.Fatal("master strategy hardware-aware not cached in time")
-    }
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeMaster,
+		Master:              config.ClusterMasterConfig{Address: srv.URL, MaxStaleAge: 10 * time.Minute},
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+	}
+	d := NewDiscovery(cfg)
+	d.Start(context.Background())
+	defer d.Stop()
+	if !waitForMasterStrategy(d, "hardware-aware", 2*time.Second) {
+		t.Fatal("master strategy hardware-aware not cached in time")
+	}
 
-    // Fresh (just synced) + max_stale_age 10m → trusted.
-    if got := d.resolveStrategy("least-connections"); got != "hardware-aware" {
-        t.Errorf("R3: fresh strategy must be trusted (return master 'hardware-aware'), got %q", got)
-    }
+	// Fresh (just synced) + max_stale_age 10m → trusted.
+	if got := d.resolveStrategy("least-connections"); got != "hardware-aware" {
+		t.Errorf("R3: fresh strategy must be trusted (return master 'hardware-aware'), got %q", got)
+	}
 }
 
 // TestR3_MasterStrategy_MaxStaleZeroDisablesBound: max_stale_age=0 keeps the
@@ -376,26 +397,26 @@ func TestR3_MasterStrategy_FreshTrusted(t *testing.T) {
 // 10m ago is trusted. Proves the 0-disables semantics so operators who set 0
 // intentionally are not surprised.
 func TestR3_MasterStrategy_MaxStaleZeroDisablesBound(t *testing.T) {
-    srv := masterStrategyServer(t, "hardware-aware")
-    defer srv.Close()
+	srv := masterStrategyServer(t, "hardware-aware")
+	defer srv.Close()
 
-    cfg := config.ClusterConfig{
-        Enabled:             true,
-        Mode:                config.ClusterModeMaster,
-        Master:              config.ClusterMasterConfig{Address: srv.URL, MaxStaleAge: 0},
-        LoadBalancer:        "least-connections",
-        HealthCheckInterval: 100 * time.Millisecond,
-    }
-    d := NewDiscovery(cfg)
-    d.Start(context.Background())
-    defer d.Stop()
-    if !waitForMasterStrategy(d, "hardware-aware", 2*time.Second) {
-        t.Fatal("master strategy hardware-aware not cached in time")
-    }
+	cfg := config.ClusterConfig{
+		Enabled:             true,
+		Mode:                config.ClusterModeMaster,
+		Master:              config.ClusterMasterConfig{Address: srv.URL, MaxStaleAge: 0},
+		LoadBalancer:        "least-connections",
+		HealthCheckInterval: 100 * time.Millisecond,
+	}
+	d := NewDiscovery(cfg)
+	d.Start(context.Background())
+	defer d.Stop()
+	if !waitForMasterStrategy(d, "hardware-aware", 2*time.Second) {
+		t.Fatal("master strategy hardware-aware not cached in time")
+	}
 
-    // Rewind 10m into the past, but max_stale_age=0 disables the bound → trusted.
-    d.masterStrategy.Store(masterStrategyEntry{strategy: "hardware-aware", cachedAt: time.Now().Add(-10 * time.Minute)})
-    if got := d.resolveStrategy("least-connections"); got != "hardware-aware" {
-        t.Errorf("R3: max_stale_age=0 must disable the bound (trust even a 10m-old strategy), got %q", got)
-    }
+	// Rewind 10m into the past, but max_stale_age=0 disables the bound → trusted.
+	d.masterStrategy.Store(masterStrategyEntry{strategy: "hardware-aware", cachedAt: time.Now().Add(-10 * time.Minute)})
+	if got := d.resolveStrategy("least-connections"); got != "hardware-aware" {
+		t.Errorf("R3: max_stale_age=0 must disable the bound (trust even a 10m-old strategy), got %q", got)
+	}
 }

@@ -78,7 +78,16 @@ func (s *Server) handleModelPolicy(w http.ResponseWriter, r *http.Request) {
     }
     switch r.Method {
     case http.MethodGet:
-        writeJSON(w, http.StatusOK, map[string]any{"tenant": tenant, "policy": s.modelPolicies.Policy(tenant)})
+        // #890: mirror the enforcement fallback (#599) — a tenant with no
+        // explicit policy sees the effective global "" namespace policy, not
+        // an empty one. policy_source names which namespace answered.
+        policy := s.modelPolicies.Policy(tenant)
+        policySource := "tenant"
+        if !s.modelPolicies.HasPolicy(tenant) {
+            policy = s.modelPolicies.Policy("")
+            policySource = "global"
+        }
+        writeJSON(w, http.StatusOK, map[string]any{"tenant": tenant, "policy": policy, "policy_source": policySource})
     case http.MethodPut:
         var p modelpolicy.Policy
         if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&p); err != nil {
@@ -243,8 +252,16 @@ func (s *Server) handleShellModelPolicy(w http.ResponseWriter, r *http.Request) 
         tenant = "local"
     }
     module := r.URL.Query().Get("module")
+    // #890: same tenant→global fallback as enforcement (#599) — a tenant
+    // with no explicit policy resolves and surfaces against the global ""
+    // namespace policy instead of an empty one.
+    resolveTenant := tenant
     p := s.modelPolicies.Policy(tenant)
-    d := s.modelPolicies.Resolve(tenant, user, module, s.modelPolicyFallback(), s.modelPolicyIsLocal)
+    if !s.modelPolicies.HasPolicy(tenant) {
+        resolveTenant = ""
+        p = s.modelPolicies.Policy("")
+    }
+    d := s.modelPolicies.Resolve(resolveTenant, user, module, s.modelPolicyFallback(), s.modelPolicyIsLocal)
     privacyMode := p.PrivacyMode
     if privacyMode == "" {
         privacyMode = modelpolicy.PrivacyModeAll

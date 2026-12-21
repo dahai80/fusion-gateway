@@ -1,8 +1,11 @@
 package pg
 
 import (
+    "bytes"
     "context"
     "errors"
+    "log/slog"
+    "strings"
     "sync"
     "testing"
     "time"
@@ -14,20 +17,28 @@ import (
 
 type fakeWriter struct {
     mu       sync.Mutex
+    attempts  [][]*persist.Entry
     batches  [][]*persist.Entry
     failNext int // number of consecutive WriteBatch calls to fail
+    failCalls map[int]bool
+    calls     int
     pingErr  error
 }
 
 func (f *fakeWriter) WriteBatch(ctx context.Context, entries []*persist.Entry) error {
     f.mu.Lock()
     defer f.mu.Unlock()
+    f.calls++
+    cp := make([]*persist.Entry, len(entries))
+    copy(cp, entries)
+    f.attempts = append(f.attempts, cp)
+    if f.failCalls[f.calls] {
+        return errors.New("fake pg outage")
+    }
     if f.failNext > 0 {
         f.failNext--
         return errors.New("fake pg outage")
     }
-    cp := make([]*persist.Entry, len(entries))
-    copy(cp, entries)
     f.batches = append(f.batches, cp)
     return nil
 }
@@ -154,6 +165,111 @@ func TestSink_WriteFailureRetries(t *testing.T) {
     }
     if fw.total() != 1 {
         t.Fatalf("wrote %d after retry, want 1", fw.total())
+    }
+}
+
+func TestSinkWriteBatchRespectsPayloadByteBudget(t *testing.T) {
+    fw := &fakeWriter{}
+    s := newSinkWithWriter(testCfg(16, 100, 60_000), fw)
+
+    batch := make([]*persist.Entry, 6)
+    for i := range batch {
+        batch[i] = entryFor(i)
+        batch[i].ReqBody = make([]byte, 1<<20)
+    }
+    s.finalDrain(batch)
+
+    if len(fw.batches) != 2 {
+        t.Fatalf("six 1 MiB payloads must use two bounded transactions, got %d", len(fw.batches))
+    }
+    for i, batch := range fw.batches {
+        var bodyBytes int
+        for _, entry := range batch {
+            bodyBytes += len(entry.ReqBody) + len(entry.RespBody)
+        }
+        if bodyBytes > maxPersistPayloadBatchBytes {
+            t.Fatalf("batch %d contains %d payload bytes, limit %d", i, bodyBytes, maxPersistPayloadBatchBytes)
+        }
+    }
+    if fw.total() != 6 {
+        t.Fatalf("bounded writes must preserve every entry, wrote %d", fw.total())
+    }
+}
+
+func TestSinkPayloadBatchRetryKeepsUnwrittenEntries(t *testing.T) {
+    fw := &fakeWriter{failCalls: map[int]bool{2: true}}
+    s := newSinkWithWriter(testCfg(16, 100, 10), fw)
+
+    batch := make([]*persist.Entry, 6)
+    for i := range batch {
+        batch[i] = entryFor(i)
+        batch[i].ReqBody = make([]byte, 1<<20)
+    }
+    var backoff time.Duration
+    batch, err := s.writePayloadSlices(context.Background(), batch, &backoff)
+    if err == nil || len(batch) != 2 {
+        t.Fatalf("first slice success and second failure must retain two unwritten entries, remaining=%d err=%v", len(batch), err)
+    }
+    batch, err = s.writePayloadSlices(context.Background(), batch, &backoff)
+    if err != nil || len(batch) != 0 {
+        t.Fatalf("retry must write only the unwritten suffix, remaining=%d err=%v", len(batch), err)
+    }
+
+    if len(fw.attempts) != 3 {
+        t.Fatalf("expected three write attempts, got %d", len(fw.attempts))
+    }
+    for i, want := range []int{4, 2, 2} {
+        if len(fw.attempts[i]) != want {
+            t.Fatalf("attempt %d contains %d entries, want %d", i, len(fw.attempts[i]), want)
+        }
+    }
+    if len(fw.batches) != 2 {
+        t.Fatalf("one failed attempt must leave two successful writes, got %d", len(fw.batches))
+    }
+    if fw.total() != 6 {
+        t.Fatalf("successful bounded writes must preserve every entry, wrote %d", fw.total())
+    }
+    _, written, _ := s.Stats()
+    if written != 6 {
+        t.Fatalf("sink wrote %d entries, want 6", written)
+    }
+}
+
+func TestSinkFinalDrainCountsOnlySuccessfulSlices(t *testing.T) {
+    fw := &fakeWriter{failCalls: map[int]bool{2: true}}
+    s := newSinkWithWriter(testCfg(16, 100, 60_000), fw)
+    batch := make([]*persist.Entry, 6)
+    for i := range batch {
+        batch[i] = entryFor(i)
+        batch[i].ReqBody = make([]byte, 1<<20)
+    }
+
+    var logs bytes.Buffer
+    previous := slog.Default()
+    slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+    defer slog.SetDefault(previous)
+    s.finalDrain(batch)
+
+    if len(fw.attempts) != 2 {
+        t.Fatalf("shutdown must stop after the second slice fails, got %d attempts", len(fw.attempts))
+    }
+    _, written, _ := s.Stats()
+    if written != 4 {
+        t.Fatalf("shutdown counted %d successful rows, want 4", written)
+    }
+    if !strings.Contains(logs.String(), `batch_len=2`) {
+        t.Fatalf("shutdown failure must expose two unwritten rows, logs=%q", logs.String())
+    }
+}
+
+func TestPersistPayloadBatchSizeKeepsOversizedEntry(t *testing.T) {
+    oversized := entryFor(0)
+    oversized.ReqBody = make([]byte, maxPersistPayloadBatchBytes+1)
+    next := entryFor(1)
+    next.ReqBody = []byte("next")
+
+    if got := persistPayloadBatchSize([]*persist.Entry{oversized, next}); got != 1 {
+        t.Fatalf("oversized entry must be isolated without truncation, got %d entries", got)
     }
 }
 

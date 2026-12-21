@@ -588,7 +588,13 @@ func (q *fairQueue) acquireShared(ctx context.Context, ledger *fairRedisLedger, 
     for {
         if err := ledger.claim(ctx, waiter); err == nil {
             return lease, nil
-        } else if !errors.Is(err, errFairWaiterNotReady) && !errors.Is(err, context.Canceled) {
+        } else if !errors.Is(err, errFairWaiterNotReady) && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+            // claim wraps transport failures (including context.Canceled from
+            // a cancelled call context) as ErrFairAccountingUnavailable, so
+            // errors.Is(context.Canceled) cannot see a client cancel. Gate on
+            // ctx.Err() too: a cancelled waiter must fall through to the
+            // ctx.Done cleanup below, or the Redis-side queue entry leaks
+            // until the expiry sweep.
             return nil, err
         }
         select {
