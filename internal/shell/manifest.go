@@ -29,6 +29,11 @@ const (
     StatusOnline      Status = "online"
     StatusUnreachable Status = "unreachable"
     StatusOffline     Status = "offline"
+    // #895: a dynamic registration with a fresh heartbeat and a declared
+    // health endpoint but zero completed health probes. Unverified, not
+    // dead — the empty -> warming -> healthy ordering makes "registered
+    // but never probed" observable instead of masquerading as online.
+    StatusWarming Status = "warming"
 )
 
 // ManifestView is what GET /api/v1/shell/manifests returns: the manifest
@@ -41,7 +46,15 @@ type ManifestView struct {
     // Unreachable is the host-menu flag (PRD §5.2 greyed-not-removed): any
     // status below online — stale heartbeat (unreachable) or never
     // registered (offline static fallback).
-    Unreachable bool `json:"unreachable"`
+    Unreachable     bool `json:"unreachable"`
+    // #895: generation observability (xDS NACK analog) — how many
+    // registrations the registry last accepted for this id, and the
+    // would-be generation plus validation detail of its last rejection.
+    // Zero values omit from the payload.
+    LastAcceptedGeneration uint64 `json:"last_accepted_generation,omitempty"`
+    LastRejectedGeneration uint64 `json:"last_rejected_generation,omitempty"`
+    LastRejectionDetail    string `json:"last_rejection_detail,omitempty"`
+    healthGeneration uint64
 }
 
 type entry struct {
@@ -105,12 +118,24 @@ type Registry struct {
     // manifest id (health.go poller). A static fallback entry with a fresh
     // probe is surfaced online even though no dynamic registration exists.
     lastHealthy map[string]time.Time
+    lastUnhealthy map[string]time.Time
+    lastHealthOK map[string]bool
+    healthVerificationRequired map[string]bool
+    healthGeneration map[string]uint64
     // builtins are gateway-owned manifest ids (the auto-registered
     // fusion-admin, #216). They are dynamic registrations in every other
     // respect, but NOT API-owned: Remove rejects them like static entries
     // (#253) — a restart re-registers them, yet the process-lifetime menu
     // loss is a config-plane change, not an API one.
     builtins map[string]struct{}
+    // #895: per-manifest generation observability (xDS NACK analog).
+    // lastAcceptedGen counts accepted upserts per id; a rejected upsert
+    // records the would-be generation and the validation detail so the
+    // submitter can observe what the registry last accepted and why it
+    // last said no. One atomic write under mu in Upsert/recordRejection.
+    lastAcceptedGen     map[string]uint64
+    lastRejectedGen     map[string]uint64
+    lastRejectionDetail map[string]string
     // proxyUpstreams mirrors web_shell.modules[*].upstream (the static
     // proxy mapping the server feeds in at setup). Read-only drift
     // reference: when a module self-registers an upstream that disagrees
@@ -137,6 +162,13 @@ func NewRegistry(staticFallback []config.ShellManifest, allowlist []string, hear
         heartbeatExpiry: heartbeatExpiry,
         allowlist:       allowlist,
         lastHealthy:     make(map[string]time.Time),
+        lastUnhealthy:   make(map[string]time.Time),
+        lastHealthOK:    make(map[string]bool),
+        healthVerificationRequired: make(map[string]bool),
+        healthGeneration: make(map[string]uint64),
+        lastAcceptedGen:     make(map[string]uint64),
+        lastRejectedGen:     make(map[string]uint64),
+        lastRejectionDetail: make(map[string]string),
         builtins:        make(map[string]struct{}),
         proxyUpstreams:  make(map[string]string),
     }
@@ -157,17 +189,25 @@ func (r *Registry) SetProxyUpstreams(m map[string]string) {
 // Upsert registers or refreshes a manifest. Validation: required fields, id
 // shape (fusion-*), device/category vocabulary, and the entry origin
 // whitelist (A7 — reject 403 at registration, not at load time).
+// #895: every outcome is observable — an accepted upsert bumps the per-id
+// accepted generation, a rejected one records the would-be generation and
+// the validation detail (xDS NACK analog).
 func (r *Registry) Upsert(m config.ShellManifest) error {
     if err := validateManifest(m); err != nil {
+        r.recordRejection(m.ID, err)
         return err
     }
     if !strings.HasPrefix(m.ID, "fusion-") {
-        return fmt.Errorf("manifest id %q must use the fusion-<name> prefix", m.ID)
+        err := fmt.Errorf("manifest id %q must use the fusion-<name> prefix", m.ID)
+        r.recordRejection(m.ID, err)
+        return err
     }
     if err := r.checkEntryAllowlist(m.Entry); err != nil {
+        r.recordRejection(m.ID, err)
         return err
     }
     if err := validateUpstreamURL(m); err != nil {
+        r.recordRejection(m.ID, err)
         return err
     }
 
@@ -198,6 +238,10 @@ func (r *Registry) Upsert(m config.ShellManifest) error {
         e.serviceKeyAuthAt = prev.serviceKeyAuthAt
     }
     r.dynamic[m.ID] = e
+    r.lastAcceptedGen[m.ID]++
+    if exists && probeIdentityChanged(prev.manifest, e.manifest) {
+        r.invalidateHealthLocked(m.ID)
+    }
     r.warnUpstreamDriftLocked(m)
     r.warnGroupTitleMismatchLocked(m)
     if exists {
@@ -219,10 +263,33 @@ func (r *Registry) Upsert(m config.ShellManifest) error {
     return nil
 }
 
+// recordRejection stores the would-be generation and validation detail for
+// a rejected registration (#895). Unattributable payloads (empty id) are
+// skipped — there is no manifest to attach the observation to. The log is
+// throttled: modules retry on their heartbeat cadence, an unthrottled WARN
+// would flood the log the way the #281 sweep cleaned up.
+func (r *Registry) recordRejection(id string, err error) {
+    if id == "" {
+        return
+    }
+    r.mu.Lock()
+    r.lastRejectedGen[id] = r.lastAcceptedGen[id] + 1
+    r.lastRejectionDetail[id] = err.Error()
+    r.mu.Unlock()
+    if rejectWarn.Allow(id) {
+        slog.Warn("shell manifest registration rejected", "id", id, "error", err)
+    }
+}
+
 // groupTitleWarn throttles group-title mismatch warnings (#297): sibling
 // modules re-register on every heartbeat (15s), an unthrottled WARN would
 // flood the log the way the #281 log-flood sweep cleaned up.
 var groupTitleWarn = logthrottle.New(5 * time.Minute)
+
+// rejectWarn throttles #895 registration-rejection warnings: rejected
+// payloads re-arrive on the module heartbeat cadence, same flood risk the
+// other registry throttles guard against.
+var rejectWarn = logthrottle.New(5 * time.Minute)
 
 // categoryWarn throttles legacy-category normalization warnings (#463): one
 // per (module, raw value) per window — the end state is every module
@@ -600,6 +667,9 @@ func (r *Registry) HeartbeatWithManifest(id string, m *config.ShellManifest) err
     if fresh.APIKey == "" {
         fresh.APIKey = e.manifest.APIKey
     }
+    if probeIdentityChanged(e.manifest, fresh) {
+        r.invalidateHealthLocked(id)
+    }
     e.manifest = fresh
     e.lastHeartbeat = time.Now()
     r.mu.Unlock()
@@ -658,6 +728,8 @@ func (r *Registry) Remove(id string) error {
         return ErrManifestNotFound
     }
     delete(r.dynamic, id)
+    r.deleteHealthLocked(id)
+    r.healthGeneration[id]++
     r.mu.Unlock()
     // Persist after releasing the lock (same pattern as Upsert): a failed
     // write must not fail the delete — log loudly, the next mutation retries.
@@ -677,17 +749,89 @@ func (r *Registry) Remove(id string) error {
 func (r *Registry) ReplaceStatic(manifests []config.ShellManifest) {
     r.mu.Lock()
     defer r.mu.Unlock()
+    previous := r.staticFallback
     r.staticFallback = manifests
-    keep := make(map[string]bool, len(manifests))
-    for _, m := range manifests {
-        keep[m.ID] = true
+    previousByID := make(map[string]config.ShellManifest, len(previous))
+    for _, m := range previous {
+        previousByID[m.ID] = m
     }
-    for id := range r.lastHealthy {
-        if !keep[id] {
-            delete(r.lastHealthy, id)
+    keep := make(map[string]config.ShellManifest, len(manifests))
+    for _, m := range manifests {
+        keep[m.ID] = m
+    }
+    for _, previousManifest := range previous {
+        current, retained := keep[previousManifest.ID]
+        if !retained || probeIdentityChanged(previousManifest, current) {
+            r.invalidateHealthLocked(previousManifest.ID)
+        }
+    }
+    for id, current := range keep {
+        _, existed := previousByID[id]
+        if existed || current.Health == "" {
+            continue
+        }
+        if dynamic, ok := r.dynamic[id]; ok && dynamic.manifest.Health != current.Health {
+            r.invalidateHealthLocked(id)
         }
     }
     slog.Info("shell static manifests replaced", "count", len(manifests))
+}
+
+func (r *Registry) HeartbeatExpired(id string, now time.Time) bool {
+    r.mu.RLock()
+    defer r.mu.RUnlock()
+    e, ok := r.dynamic[id]
+    return ok && now.Sub(e.lastHeartbeat) > r.heartbeatExpiry
+}
+
+func (r *Registry) removeIfExpired(id string) (bool, error) {
+    r.mu.Lock()
+    defer r.mu.Unlock()
+    e, ok := r.dynamic[id]
+    if !ok {
+        return false, ErrManifestNotFound
+    }
+    if _, isBuiltin := r.builtins[id]; isBuiltin {
+        return false, ErrManifestStatic
+    }
+    if time.Since(e.lastHeartbeat) <= r.heartbeatExpiry {
+        return false, nil
+    }
+    r.deleteLocked(id)
+    r.healthGeneration[id]++
+    return true, nil
+}
+
+func (r *Registry) deleteLocked(id string) {
+    delete(r.dynamic, id)
+    r.deleteHealthLocked(id)
+}
+
+func (r *Registry) deleteHealthLocked(id string) {
+    delete(r.lastHealthy, id)
+    delete(r.lastUnhealthy, id)
+    delete(r.lastHealthOK, id)
+}
+
+func (r *Registry) invalidateHealthLocked(id string) {
+    r.deleteHealthLocked(id)
+    r.healthVerificationRequired[id] = true
+    r.healthGeneration[id]++
+}
+
+func probeIdentityChanged(previous, current config.ShellManifest) bool {
+    return previous.Health != current.Health || previous.Upstream != current.Upstream || previous.APIKey != current.APIKey
+}
+
+// probeableHealthDeclared reports whether the manifest health field names an
+// endpoint the poller can actually probe: an absolute http(s) URL or a
+// /shell/<id>/-form same-origin path. A bare relative path ("/healthz") is
+// only resolvable when a base origin is configured; the warming status must
+// not latch onto endpoints no probe will ever complete for (#895).
+func probeableHealthDeclared(health string) bool {
+    return strings.HasPrefix(health, "http://") ||
+        strings.HasPrefix(health, "https://") ||
+        strings.HasPrefix(health, "/shell/")
 }
 
 // List returns static fallback entries plus dynamic registrations, each with
@@ -703,6 +847,9 @@ func (r *Registry) List() []ManifestView {
     views := make([]ManifestView, 0, len(r.dynamic)+len(r.staticFallback))
     for _, e := range r.dynamic {
         status := statusOf(e, now, r.heartbeatExpiry)
+        if healthy, observed := r.lastHealthOK[e.manifest.ID]; observed && !healthy {
+            status = StatusUnreachable
+        }
         m := e.manifest
         // #455: taxonomy (category/sort) is a deployment-side decision —
         // the static web_shell.manifests entry is the authority for ids it
@@ -713,7 +860,23 @@ func (r *Registry) List() []ManifestView {
             if s.ID == m.ID {
                 m.Category = s.Category
                 m.Sort = s.Sort
+                m.Entry = s.Entry
+                m.Health = s.Health
                 break
+            }
+        }
+        if probeableHealthDeclared(m.Health) && r.healthVerificationRequired[m.ID] {
+            status = StatusUnreachable
+        }
+        // #895: registered + heartbeat-current + a probeable declared
+        // health endpoint + zero completed health probes = warming. A
+        // completed-but-failed probe stays unreachable (fresh failure
+        // visible, #885); a bare-relative health path the poller cannot
+        // resolve (no base origin) keeps the pre-warming online behavior
+        // because no probe will ever complete for it.
+        if status == StatusOnline && probeableHealthDeclared(m.Health) {
+            if _, observed := r.lastHealthOK[m.ID]; !observed {
+                status = StatusWarming
             }
         }
         m.APIKey = ""
@@ -723,7 +886,11 @@ func (r *Registry) List() []ManifestView {
             Status:        status,
             LastHeartbeat: e.lastHeartbeat,
             Registered:    true,
-            Unreachable:   status != StatusOnline,
+            Unreachable:   status == StatusUnreachable || status == StatusOffline,
+            LastAcceptedGeneration: r.lastAcceptedGen[m.ID],
+            LastRejectedGeneration: r.lastRejectedGen[m.ID],
+            LastRejectionDetail:    r.lastRejectionDetail[m.ID],
+            healthGeneration: r.healthGeneration[m.ID],
         })
     }
     for _, m := range r.staticFallback {
@@ -731,7 +898,11 @@ func (r *Registry) List() []ManifestView {
             continue
         }
         status := StatusOffline
-        if t, ok := r.lastHealthy[m.ID]; ok && now.Sub(t) <= r.heartbeatExpiry {
+        healthyAt, wasHealthy := r.lastHealthy[m.ID]
+        freshSuccess := wasHealthy && now.Sub(healthyAt) <= r.heartbeatExpiry
+        if healthy, observed := r.lastHealthOK[m.ID]; observed && !healthy && freshSuccess {
+            status = StatusUnreachable
+        } else if freshSuccess {
             status = StatusOnline
         }
         m.APIKey = ""
@@ -741,6 +912,7 @@ func (r *Registry) List() []ManifestView {
             Status:        status,
             Registered:    false,
             Unreachable:   status != StatusOnline,
+            healthGeneration: r.healthGeneration[m.ID],
         })
     }
     // #455 MT-2: deterministic sidebar order — explicit `sort` wins
@@ -822,6 +994,7 @@ func (r *Registry) ConvergeCredential(id, failedKey, newKey string) bool {
         return false
     }
     e.manifest.APIKey = newKey
+    r.invalidateHealthLocked(id)
     r.mu.Unlock()
     if convergeCredentialWarn.Allow(id + ":converge") {
         slog.Info("shell proxy credential converged: upstream 401 on dynamic credential; static api_key adopted (#669)",
@@ -889,17 +1062,39 @@ func extEndpointMatches(endpoint, path string) bool {
     return path == endpoint || strings.HasPrefix(path, endpoint+"/")
 }
 
-// RecordHealth stores a health-probe observation for one manifest id. A
-// failed probe clears the observation so a dead module goes offline on the
-// next list render (A5 recovery path: probe succeeds again -> online).
+// RecordHealth stores both observation timestamps and the latest result.
+// The explicit result breaks ties when consecutive wall-clock readings are
+// equal, while retaining a prior success distinguishes unreachable from a
+// static module that has never passed a health probe.
 func (r *Registry) RecordHealth(id string, healthy bool) {
     r.mu.Lock()
+    generation := r.healthGeneration[id]
+    r.mu.Unlock()
+    r.recordHealth(id, healthy, generation)
+}
+
+// recordHealth rejects observations from a registration generation that has
+// since been removed. A current successful observation refreshes dynamic
+// liveness in the same critical section; a discarded result cannot heartbeat
+// a replacement registration.
+func (r *Registry) recordHealth(id string, healthy bool, generation uint64) bool {
+    r.mu.Lock()
     defer r.mu.Unlock()
-    if healthy {
-        r.lastHealthy[id] = time.Now()
-    } else {
-        delete(r.lastHealthy, id)
+    if generation != r.healthGeneration[id] {
+        return false
     }
+    now := time.Now()
+    delete(r.healthVerificationRequired, id)
+    r.lastHealthOK[id] = healthy
+    if healthy {
+        r.lastHealthy[id] = now
+        if e, ok := r.dynamic[id]; ok {
+            e.lastHeartbeat = now
+        }
+    } else {
+        r.lastUnhealthy[id] = now
+    }
+    return true
 }
 
 func statusOf(e *entry, now time.Time, expiry time.Duration) Status {

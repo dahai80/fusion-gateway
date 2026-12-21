@@ -142,6 +142,7 @@ The image ships a minimal `config.container.yaml` (auth off, `auto_start` off, `
 |-----|------------|---------|---------|
 | `FUSION_GATEWAY_PORT` | `server.port` | 11432 | In-container listen port (must match `EXPOSE`/`-p`) |
 | `FUSION_MLX_URL` | `backends.fusion-mlx.base_url` | `http://host.docker.internal:11434` | Reach bare-metal fusion-mlx on the Docker host |
+| `FUSION_CLUSTER_TOKEN` | `cluster.master.shared_token` | "" | Authenticate chat delegation to fusion-multi-node Master without storing the token in YAML; an unset or empty value preserves the YAML token |
 | `FG_MASTER_KEY` | `auth.master_key` | "" | Admin-equivalent key + `/metrics` gate (set for production) |
 | `FG_ENCRYPTION_MASTER_KEY` | `encryption.master_key` | "" | Protects OAuth2/connector tokens at rest |
 | `FG_ADMIN_JWT_SECRET` | `admin.jwt_secret` | "" | HS256 signing key for admin dashboard sessions (#175) |
@@ -808,7 +809,8 @@ web_shell:
 - **Chat usage caps** (#586) — shell sessions carry no API key, so the `/v1` key-plane rate-limit middleware deliberately skips them (#216); without a dedicated gate any shell session (and every web app mounted in the shell) drives unlimited inference spend. `web_shell.rate_limit` closes that gap per shell user + tenant: `enabled` + `rpm` (requests/min, required > 0 — enabling without an rpm fails closed at config load, no "unlimited by typo"), `tpm` (estimated input tokens/min, 0 = off), `daily_tokens` (input tokens per UTC day, in-memory: resets at midnight UTC and on restart, 0 = off), and `max_output_tokens` (#779: per-response output cap — a request without `max_tokens` defaults to it and one above it is clamped down, 0 = off). Denials reuse the key plane's error vocabulary: 429 `rate_limit_error` (RPM/TPM, `Retry-After` + `X-RateLimit-Remaining` headers) and 402 `insufficient_quota` (daily cap); a denied request never consumes RPM or daily quota. Related key-plane visibility (#586): every `auth.api_keys` entry with `rpm <= 0` or `tpm <= 0` (the plane's "unlimited" semantics) logs a load-time WARN so an uncapped key is always an explicit operator decision, never a silent default.
 - **Login brute-force throttle** (#587) — `POST /api/v1/shell/session` is the shell plane's public authentication oracle; it now locks a source after 5 failed logins inside a 5-minute window with a 429 `rate_limited` (retryable) envelope for 60 seconds — even when the next attempt uses the CORRECT password (the lockout answers before credential verification). Lockout is keyed both by source IP (best-effort: first `X-Forwarded-For` hop behind the trusted proxy, else `RemoteAddr`) and by username (not spoofable — catches single-target guessing no matter how the source rotates); a successful login resets the counters, and one targeted account's lockout never blocks unrelated sources. This is the gateway-native inner belt; the reverse proxy's `limit_req` remains the outer belt.
 - **Login CAPTCHA** (#592, contract for fusion-web-shell #139) — `GET /api/v1/shell/session/captcha` (unauthenticated, `Cache-Control: no-store`) issues a single-use server-rendered SVG challenge `{captcha_id, image, ttl_seconds}` with an unambiguous charset (no 0/O/1/I/l); no external CAPTCHA service. With `web_shell.captcha.enabled: true` (plus a positive `ttl`, fail-closed at validation; default 5m), the login endpoint requires a live `captcha_id` + `captcha_code` BEFORE credential verification and rejects with `captcha_missing` / `captcha_expired` (unknown, expired, or burned) / `captcha_mismatch` — the shell frontend rotates the challenge on any `captcha_*` code. Challenges are burned by ANY verification attempt (pass or fail) so replay is dead, and the challenge map is pruned on issuance to stay bounded. Captcha failures are audit-logged as denied auth attempts but do not feed the #587 lockout counters (a challenge guess is not a password guess). With the gate off, the endpoint answers `{"enabled": false}` and login behaves exactly as before. The auth portal shares the same plane (#603): `GET /auth/api/captcha` issues the identical challenge for the `/auth/` login form, and the portal login proxy verifies it BEFORE the #590 lockout counter and the upstream credential check — a captcha failure never reaches identity. Since #604 the verify is case-insensitive (`EqualFold`): the mixed-case charset rendered as rotated SVG glyphs cannot convey case reliably.
-- **Health polling** — a lifecycle-managed worker probes each manifest `health` URL; probe results feed the status surface.
+- **Health polling** (#885) — a lifecycle-managed worker requires a 2xx response and a nonempty recognized health payload: case-insensitive `ok`, JSON `status` of `ok|healthy|degraded`, `{"ok":true}` without a nonempty status, or a `fusion-design-server` service payload unless `ok` is false. Empty/whitespace bodies, 404/401, HTML, arbitrary/error JSON, unknown service identities, explicit unhealthy states, and bodies over 64 KiB are unreachable. A failed observation is not erased by a later heartbeat, and only actual heartbeat expiry permits stale-registration removal. Same-origin `/shell/<id>/...` health paths are resolved directly to the module upstream with the same static-wins upstream/credential selection as the proxy, so the poller does not need a shell session.
+- **Static deployment authority** (#885) — for a statically declared module id, `web_shell.manifests[].entry` and `health` remain authoritative over dynamic registration values, alongside `category` and `sort`; dynamic-only modules keep their registered entry. Health observations for surviving dynamic registrations are retained across static hot reloads. Upstream fusion-design health/port correction is tracked in dahai80/fusion-design#60.
 - **Entry origin whitelist** — registrations whose `entry` origin is outside `entry_origin_allowlist` are rejected 403 at admission (A7). Gateway-hosted relative entries (`/shell/<id>/`, PRD §5.1 prod convention) are same-origin by construction and accepted without an origin check; path traversal (`..`) is rejected. Core endpoints stay behind the gateway: point module `upstream`s at the gateway, never expose the engine port to the browser directly.
 - **Iframe session cookie** (#220, F-1) — session issuance also sets an HttpOnly `fusion_shell_session` cookie (SameSite=Strict, Max-Age = token TTL, Secure on TLS) and `/shell/*` falls back to it when no Authorization header is present, so iframe navigation requests authenticate. Logout revokes the cookie token and clears it.
 - **Per-module RBAC in the proxy** (#221, F-2/S-8) — `/shell/<module>/` re-validates the session's module permissions (`*` expands) before proxying; unauthorized modules get 403 `module_forbidden` without an upstream dial. Menu hiding is only the first layer.
@@ -1162,6 +1164,53 @@ Two discovery modes:
 |------|-------------|
 | `standalone` | Static node list from config + local health checks |
 | `master` | Sync nodes from fusion-multi-node Master (`:9753`) — gateway calls `/api/nodes` periodically |
+
+#### Master chat delegation
+
+With `mode: master` and `master.ignore_strategy: false`, cluster chat requests go
+to Master `POST /v1/chat/completions`. Master alone selects the worker node; the
+gateway does not select a node first. An empty local node cache does not block a
+configured Master. Set `master.ignore_strategy: true` to retain direct gateway
+node selection using the local load-balancing strategy.
+
+The delegated request follows fusion-multi-nodes chat contract v1: `model`,
+`messages`, `temperature`, `max_tokens`, `stream`, `extra.top_p`, `tools`,
+`tool_choice`, `stop`, `response_format`, `grammar`, `grammar_backend`,
+`adapters`, and `stream_options.include_usage`. Omitted numeric fields and empty
+optional containers stay omitted. Unknown Master request fields are rejected by
+Master with HTTP 422 rather than silently discarded. Upstream Agent also accepts
+`top_k`, `repeat_penalty`, and `seed` in `extra`, but this gateway contract
+forwards only `top_p` until typed contract tests add other fields.
+
+Generation is non-idempotent: one request selects one Master and is not replayed
+to another Master, by gateway retry, or by cloud overflow after connection, HTTP,
+decoding, or stream errors. SSE retains OpenAI-compatible content, usage,
+cancellation, and `[DONE]` handling. Only a reliable terminal `[DONE]` recovers a
+cooled Master; truncation or malformed SSE records a failure, while client
+cancellation leaves existing health evidence unchanged. A released generation
+lease cannot dispatch another request. The lease otherwise lasts for the entire
+HTTP request, so structured-output retries and coalesced uncacheable re-fetches
+can call the selected Master again without acquiring a new scheduling lease.
+Per-Master HTTP transports and their connection pools are reused across leases;
+successful response bodies stay live until closed, while release aborts stalled
+work. Explicit `models.supply` cloud pins still take precedence in the local
+circuit-breaker fallback; ordinary chat selection remains Master-delegated.
+
+Embeddings, rerank, legacy completions, and direct-node chat remain on their
+existing paths. In delegation mode, `GET /v1/models` includes Master inventory
+and uses the standard bare `id` for requests; `cluster-master` is source
+metadata, not a configurable `backend/model` routing pin. Duplicate model ids
+retain Master attribution and merge other sources into `available_backends`.
+Direct-node opt-out does not query Master inventory. Master v0.20.27 or later
+is required for chat contract v1 and the OpenAI model-list envelope; older or
+malformed inventory responses are logged and skipped rather than treated as a
+successful empty list.
+
+Authenticated tenant identity is forwarded through `X-Fusion-Tenant` and
+`X-Fusion-Tenant-ID`, replacing client-supplied values. Master per-tenant quota
+enforcement additionally requires `security.trusted_identity_headers=true` in
+fusion-multi-nodes v0.20.27 or later. The upstream default is off; these code
+and fixture tests do not constitute production quota rollout.
 
 ### Cluster Admission & Shared Circuit Breaker (#163)
 
@@ -1621,7 +1670,7 @@ store:
 ```
 
 - **Scope**: admin CRUD on API keys, channels, teams/orgs, and key↔team bindings are flushed to JSON files (`keys.json`, `channels.json`, `teams.json`) on each mutation, and reloaded on boot. **Excluded**: `AddCost` (per-request high-frequency usage/billing) and logs/analytics (ring-buffer, regenerable from logs) — persisting these would write disk on every inference request.
-- **`~` expansion**: `~/x` resolves against the user home dir (`os.UserHomeDir`); absolute paths pass through. Insensitive to the process working directory, so launchd-managed deployments work.
+- **`~` expansion**: `~/x` resolves against the user home dir (`os.UserHomeDir`); when `HOME` is unset (e.g. systemd units without `Environment=HOME`), it falls back to the current UID's home from the account database (`os/user.LookupId`). Absolute paths pass through. Insensitive to the process working directory, so launchd- and systemd-managed deployments work. If home cannot be resolved, the raw `~`-prefixed path is kept and the dependent route is skipped (fail-closed).
 - **Atomic writes**: each file is written via temp-file + `fsync` + `rename`, so a crash mid-write cannot corrupt `keys.json` (critical for credentials). Files are mode `0o600`, the data dir `0o700`.
 - **Corruption tolerance**: a malformed JSON file is logged and skipped — that sub-store starts empty rather than crashing the gateway.
 - **Redis backend**: not applicable (Redis provides its own persistence); `data_dir` is ignored when `backend: redis`.

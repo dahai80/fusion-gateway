@@ -57,7 +57,7 @@ func TestH8_HashIdempotentOnBcrypt(t *testing.T) {
 // Before H8, NewAdminAuth was called once at server.New; a password set via the
 // admin API did not take effect until the next process restart.
 func TestH8_RotationImmediateNoRestart(t *testing.T) {
-    auth, err := NewAdminAuth("jwt-secret-at-least-32-chars-long!!", map[string]string{"admin": "old-password-12345"})
+    auth, err := NewAdminAuth("jwt-secret-at-least-32-chars-long!!", map[string]string{"admin": "$2a$04$B19yW3si.wpzWmi2.RR9Ue.Vk0Ez2yg8isxs1.sa0GHvBmyy8TZQK"})
     if err != nil {
         t.Fatalf("H8: NewAdminAuth failed: %v", err)
     }
@@ -80,7 +80,7 @@ func TestH8_RotationImmediateNoRestart(t *testing.T) {
 // TestH8_SecretRotationImmediate: ReloadSecret must rotate the signing key live;
 // a token signed with the old secret must fail validation, the new secret signs.
 func TestH8_SecretRotationImmediate(t *testing.T) {
-    auth, err := NewAdminAuth("jwt-secret-at-least-32-chars-long!!", map[string]string{"admin": "pw-12345678"})
+    auth, err := NewAdminAuth("jwt-secret-at-least-32-chars-long!!", map[string]string{"admin": "$2a$04$QtzCfp5qIgNm1ZpAZBEH.e5Jlc4iLOE857zLnUTqQvuknlbKXRqP2"})
     if err != nil {
         t.Fatalf("H8: NewAdminAuth failed: %v", err)
     }

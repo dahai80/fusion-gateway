@@ -701,6 +701,17 @@ func (s *Server) billingGate() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if s.billingLedger != nil && s.cfg.Config.Billing.Enabled {
+				// GW-009: degraded ledger means prepaid state is unknown —
+				// fail_closed opts into rejecting rather than silently
+				// converting prepaid keys into unbilled postpaid capacity.
+				if s.billingLedger.Degraded() && s.cfg.Config.Billing.FailClosed {
+					slog.Error("billing ledger degraded, fail_closed rejecting request",
+						"path", r.URL.Path)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":{"message":"billing state unavailable — prepaid ledger unrecovered, fail_closed active","type":"billing_error","code":"BILLING_UNAVAILABLE"}}`))
+					return
+				}
 				keyCfg := middleware.GetAuthKeyConfig(r.Context())
 				if keyCfg != nil && keyCfg.Name != "" && s.billingLedger.HasBalance(keyCfg.Name) {
 					if s.billingLedger.Balance(keyCfg.Name) <= 0 {
@@ -1216,6 +1227,7 @@ func New(
 		// timeout after every restart.
 		baseOrigin := "http://127.0.0.1:" + strconv.Itoa(cfg.Config.Server.Port)
 		poller := shell.NewHealthPoller(srv.shellRegistry, cfg.Config.Shell.HealthPollInterval, baseOrigin)
+		poller.SetUpstreamResolver(srv.resolveShellUpstream)
 		slog.Info("shell health poller started", "interval", cfg.Config.Shell.HealthPollInterval, "base_origin", baseOrigin)
 		srv.shellPoller = lifecycle.Start(context.Background(), "shell_health_poller", poller.Run)
 	}

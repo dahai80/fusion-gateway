@@ -227,7 +227,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     ctx = canaryDecisionContext(ctx, decision)
     ctx = withCanaryRouteDecision(ctx, decision)
 
-    slog.Info("anthropic messages route decision", "model", antReq.Model, "backend", string(decision.Backend), "reason", decision.Reason, "input_tokens", inputTokens)
+    slog.Info("anthropic messages route decision", "model", antReq.Model, "backend", string(decision.Backend), "reason", decision.Reason, "input_tokens", inputTokens,
+        "gen_ai.request.model", antReq.Model, "gen_ai.system", observability.GenAISystemForBackend(string(decision.Backend)))
 
     // #log-tokens: stamp model/route info on the request-log entry as soon as
     // the route is resolved — BEFORE any early-exit (backend gate, slot queue,
@@ -282,14 +283,22 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     // /v1/chat/completions. LocalQueue() is nil unless mode=local +
     // queue_enabled, so hybrid/cloud is untouched. 429 on queue_timeout.
     if decision.Backend == router.LocalBackend {
-        // #159: 3-tier admission class (tenant Tier tag + coarse intent).
-        tier := router.TierForRequest(coarseIntent{stream: antReq.Stream, model: antReq.Model}, tenantTierFromContext(ctx))
-        if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
-            slog.Warn("anthropic local slot queue rejected request", "reason", err.Error(), "model", antReq.Model)
-            writeQueue429(w, err)
-            return
-        } else {
-            defer release()
+        // #871: when fair dispatch is enabled it is THE single local wait
+        // layer (parity with /v1/chat/completions #847). Waiting in the fair
+        // queue while ALSO holding a #102/#159 slot lease would hold a second
+        // local-slot lease while waiting and hide remote candidates behind
+        // local slots. The tier wait is skipped here; RPM/TPM/KV admission
+        // upstream is untouched.
+        if !s.router.LocalFairDispatchEnforced() {
+            // #159: 3-tier admission class (tenant Tier tag + coarse intent).
+            tier := router.TierForRequest(coarseIntent{stream: antReq.Stream, model: antReq.Model}, tenantTierFromContext(ctx))
+            if release, err := s.acquireLocalSlot(ctx, tier); err != nil {
+                slog.Warn("anthropic local slot queue rejected request", "reason", err.Error(), "model", antReq.Model)
+                writeQueue429(w, err)
+                return
+            } else {
+                defer release()
+            }
         }
         lease, err := s.acquireFairDispatch(ctx, fairPromptTokens(ctx))
         if err != nil {
@@ -632,6 +641,14 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         stampTimingMetrics(logEntry, nil, resp.Usage.OutputTokens, durationMS)
         observability.RecordLatencyMetrics(logEntry.ChannelType, req.Model, durationMS/1000, 0)
     }
+    // GW-001: native non-stream /v1/messages must settle through the common
+    // charging sink like every other path (the OpenAI-bridge non-stream
+    // branch delegates to handleNonStreamChat which already charges).
+    nativeBackend := ""
+    if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+        nativeBackend = logEntry.ChannelType
+    }
+    s.recordAndCharge(ctx, nativeBackend, req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens)
     s.emitHarnessPost(ctx, "", req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens, false, "")
     _ = json.NewEncoder(w).Encode(resp)
 }
@@ -804,9 +821,24 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
             usageCacheCreation = u.CacheCreationInputTokens
         }
     }
+    nativeStreamCharged := false
     stampStreamUsage := func() {
         observeFairOutput(ctx, usageOutput)
         settleFairOutput(ctx, sawMessageStop)
+        // GW-001: the native stream loop never reached the common charging
+        // sink — only usage stamping ran, so key/team quota, task budgets,
+        // and prepaid wallets never saw native /v1/messages streams. Charge
+        // exactly once per stream (stampStreamUsage can run on several exit
+        // paths); the OpenAI-bridge branches delegate to handleStreamChat
+        // which already charges, and never enter this loop.
+        if !nativeStreamCharged {
+            nativeStreamCharged = true
+            backend := ""
+            if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+                backend = logEntry.ChannelType
+            }
+            s.recordAndCharge(ctx, backend, req.Model, usageInput+usageCacheCreation+usageCached, usageOutput)
+        }
         logEntry := middleware.GetRequestLog(ctx)
         if logEntry == nil {
             return
@@ -1040,11 +1072,16 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     // may take the closed-channel case before <-ctx.Done() fires (Go picks
     // randomly among ready cases), and the backward-compat loop has no
     // ctx.Done() case at all — either way endReason is left at its default
-    // even though the stream ended because the client gave up. Reclassify so
-    // summaries report client_canceled. Only the default value is upgraded:
+    // even though the stream ended because the client gave up. Reclassify both
+    // the legacy upstream_error default and ch_closed_no_stop, which is set
+    // before either forwarding loop starts. Only those two values are upgraded:
     // write_failed (issue #79: cancel is a downstream consequence of a dead
     // pipe) and watchdog_tripped (child-ctx cancel only) keep their labels.
-    if ctx.Err() != nil && endReason == "upstream_error" {
+    // #863 renamed the default label from "upstream_error" to
+    // "ch_closed_no_stop"; match both so the reclassification stays live
+    // (a dead condition left client-canceled streams settling canary
+    // evidence as a real upstream failure — the #843 flake).
+    if ctx.Err() != nil && (endReason == "upstream_error" || endReason == "ch_closed_no_stop") {
         endReason = "client_canceled"
     }
     // Client cancelled mid-stream (context canceled): the upstream goroutine

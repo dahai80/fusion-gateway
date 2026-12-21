@@ -79,9 +79,19 @@ ensure_binary() {
     # #401: also rebuild when the source is newer than the binary. Without
     # this, `start.sh restart` after a `git pull` kept running the previous
     # binary while reporting a successful restart.
+    # Versioned release artifacts are immutable. Rebuilding one from this
+    # checkout could silently replace reviewed code with unrelated dirty files.
+    if [ -x "$BINARY" ]; then
+        case "$("$BINARY" --version 2>/dev/null)" in
+            "fusion-gateway dev "*) ;;
+            "fusion-gateway "*) return 0 ;;
+        esac
+    fi
+    # Only this checkout's packages determine staleness. Other worktrees and
+    # runtime evidence may contain newer Go files but are never build inputs.
     if [ ! -x "$BINARY" ]; then
         echo "Binary missing, building..."
-    elif find "$SCRIPT_DIR" -name '*.go' -newer "$BINARY" -print -quit | grep -q .; then
+    elif find "$SCRIPT_DIR/cmd" "$SCRIPT_DIR/internal" -name '*.go' -newer "$BINARY" -print -quit | grep -q .; then
         echo "Source newer than binary, rebuilding..."
     else
         return 0
