@@ -1360,6 +1360,13 @@ type BillingBucket struct {
 // billable amounts computed, no balance enforcement.
 type BillingConfig struct {
 	Enabled bool `mapstructure:"enabled"`
+	// FailClosed (GW-009) decides admission while the prepaid ledger is
+	// degraded (unreadable balances file — prepaid state unknown). Default
+	// false keeps availability-first behavior: admit all keys, prepaid
+	// enforcement suspended until recovery. true rejects at the billing gate
+	// with BILLING_UNAVAILABLE instead of converting prepaid keys into
+	// unbilled postpaid capacity.
+	FailClosed bool `mapstructure:"fail_closed"`
 	// ListPricePer1KTokensUSD is the single list rate. Hot-reloadable: the
 	// request path syncs it into the cost tracker per request, so an Owner
 	// edit + config reload takes effect on the next billed request without
