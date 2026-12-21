@@ -2166,8 +2166,35 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
             ctx = withFairDispatch(ctx, lease)
         }
     }
+    // GW-006: legacy /v1/completions must register the in-flight task like
+    // /v1/chat/completions so the cancel endpoint reaches this forward's ctx
+    // (slot release stays with the existing defers — no double-release).
+    if taskID := taskIDFromContext(ctx); taskID != "" {
+        taskCtx, cancel := context.WithCancel(ctx)
+        taskOwner := ""
+        if kc := middleware.GetAuthKeyConfig(ctx); kc != nil {
+            taskOwner = kc.Name
+        }
+        s.taskRegistry.Register(taskID, taskOwner, cancel)
+        defer s.taskRegistry.Release(taskID)
+        ctx = taskCtx
+    }
     if chatReq.Stream {
-        s.handleStreamChat(ctx, w, provider, &chatReq, decision, budget, start)
+        // GW-006: parity with /v1/chat/completions stream dispatch — the
+        // global concurrent-stream cap (R10) and the per-request duration
+        // ceiling (R9) previously did not apply on the legacy surface.
+        ok, releaseSlot := s.acquireStreamSlot()
+        if !ok {
+            w.Header().Set("Content-Type", "application/json")
+            w.Header().Set("Retry-After", "2")
+            w.WriteHeader(http.StatusTooManyRequests)
+            fmt.Fprintf(w, `{"error":{"message":"concurrent stream limit reached, retry shortly","type":"rate_limit_error"}}`)
+            return
+        }
+        defer releaseSlot()
+        streamCtx, cancelDeadline := s.streamDeadline(ctx)
+        defer cancelDeadline()
+        s.handleStreamChat(streamCtx, w, provider, &chatReq, decision, budget, start)
     } else {
         // #423: propagate the no-store opt-out to the non-stream handler.
         if optsOutOfSemanticCache(r) {
