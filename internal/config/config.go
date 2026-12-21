@@ -10,8 +10,10 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1181,6 +1183,27 @@ type ClusterConfig struct {
 	HARouting HARoutingConfig `mapstructure:"ha_routing"`
 }
 
+// MasterChatDelegation (#868): chat requests delegate to the fusion-multi-node
+// master's /v1/chat/completions when cluster mode is master and the operator
+// has not opted out via ignore_strategy. One predicate shared by the router
+// engine and the server handlers so the two layers cannot disagree about who
+// schedules. Embeddings/rerank and standalone mode keep gateway-owned
+// node selection.
+func (c ClusterConfig) MasterChatDelegation() bool {
+	return c.Enabled && c.Mode == ClusterModeMaster && !c.Master.IgnoreMasterStrategy
+}
+
+// MasterChatAddress returns the single master URL chat delegation calls
+// (#868). Generation is non-idempotent: one attempt against one master —
+// no pool failover replay. Addresses wins when configured (backward-compat
+// single Address otherwise); empty means delegation cannot dispatch.
+func (c ClusterConfig) MasterChatAddress() string {
+	if len(c.Master.Addresses) > 0 {
+		return c.Master.Addresses[0]
+	}
+	return c.Master.Address
+}
+
 // HARoutingConfig configures multi-instance local-class HA routing (#150 Gap2).
 type HARoutingConfig struct {
 	Enabled        bool   `mapstructure:"enabled"`
@@ -1957,6 +1980,16 @@ type ShellConfig struct {
 	// behaves exactly as before (back-compat); on = POST /api/v1/shell/session
 	// requires a live challenge id + code BEFORE credential verification.
 	Captcha ShellCaptchaConfig `mapstructure:"captcha"`
+	// UpstreamCooldown (#896): deterministic per-upstream outlier ejection
+	// for the /shell/<id>/ proxy plane. N consecutive same-class failures
+	// (connect_fail / timeout / server_error) eject the upstream for
+	// cooldown_seconds; ejected requests short-circuit to a structured 503
+	// without dialing. Opt-in — default off keeps existing behavior.
+	UpstreamCooldown ShellUpstreamCooldownConfig `mapstructure:"upstream_cooldown"`
+	// AdaptiveConcurrency (#908): per-upstream Gradient2 concurrency limit
+	// measured from RTT; protects a live but saturated upstream the way
+	// upstream_cooldown protects a dead one. Opt-in — default off.
+	AdaptiveConcurrency ShellAdaptiveConfig `mapstructure:"adaptive_concurrency"`
 	// Link (#717) provisions the fusion-link daemon's local service-ticket
 	// plane: the daemon exchanges its device credential for a short-lived
 	// loopback-only ticket that drives shell task APIs with no browser
@@ -2120,6 +2153,33 @@ type ShellRateLimitConfig struct {
 	// ledger with an unbounded completion. 0 = off (not recommended while
 	// the gate is enabled).
 	MaxOutputTokens int `mapstructure:"max_output_tokens"`
+}
+
+// ShellUpstreamCooldownConfig (#896) holds the deterministic per-upstream
+// outlier-ejection knobs for the shell proxy plane. See
+// docs/shell-upstream-cooldown.md for the design contract.
+type ShellUpstreamCooldownConfig struct {
+	// Enabled turns ejection on. Default false — existing proxy behavior
+	// (dial every request, structured 503 on failure) is unchanged.
+	Enabled bool `mapstructure:"enabled"`
+	// FailureThreshold is the consecutive same-class failure count that
+	// ejects an upstream. Default 3 when enabled; 1 = first failure cools.
+	FailureThreshold int `mapstructure:"failure_threshold"`
+	// CooldownSeconds is the ejection window. Default 60 when enabled.
+	CooldownSeconds int `mapstructure:"cooldown_seconds"`
+}
+
+// ShellAdaptiveConfig (#908) holds the per-upstream adaptive concurrency
+// knobs for the shell proxy plane (Gradient2 lineage): the limit is measured
+// from upstream RTT, not configured. Disabled by default — proxy behavior
+// is unchanged until enabled.
+type ShellAdaptiveConfig struct {
+	// Enabled turns adaptive limiting on. Default false.
+	Enabled bool `mapstructure:"enabled"`
+	// Floor is the smallest allowed limit. Default 1 when enabled.
+	Floor int `mapstructure:"floor"`
+	// Ceiling is both the initial limit and the hard maximum.
+	Ceiling int `mapstructure:"ceiling"`
 }
 
 type ShellSessionConfig struct {
@@ -2468,6 +2528,9 @@ func bindSecretEnv(v *viper.Viper) {
 	// reaches the backend key only via an explicit api_key_env reference
 	// (normalizeBackends), which is what the shipped configs use.
 	v.BindEnv("backends.fusion-mlx.api_key", "FUSION_MLX_API_KEY")
+	// #904: cluster.master.shared_token shares the cluster token file source
+	// with fusion-multi-node without requiring a plaintext token in config.yaml.
+	v.BindEnv("cluster.master.shared_token", "FUSION_CLUSTER_TOKEN")
 	// #493: FUSION_NETWORK_TIER drives the deployment network tier
 	// (local|lan) with env-first precedence, same family as the other
 	// deployment-injected settings.
@@ -3664,6 +3727,14 @@ func validate(cfg *Config) error {
 	// with a dedicated listener, Host/Port must be set (the listener must bind
 	// somewhere). When MCP is enabled at all, an MCP credential must exist —
 	// either mcp.token or auth.master_key — so the MCP auth gate can enforce
+	// #868: cluster.enabled with no explicit mode defaults to master. The
+	// fusion-multi-node master is the single source of node membership and
+	// strategy; an implicit standalone node list drifts from it. Operators who
+	// want gateway-owned node lists set cluster.mode=standalone explicitly.
+	if cfg.Cluster.Enabled && cfg.Cluster.Mode == "" {
+		cfg.Cluster.Mode = ClusterModeMaster
+		slog.Info("cluster.mode defaulted to master (cluster.enabled without explicit mode)", "hint", "set cluster.mode=standalone to keep gateway-owned node lists")
+	}
 	// #119: cluster master mode makes the fusion-multi-node master the single
 	// source of inference node membership + strategy. A master-mode config with
 	// no master address would silently fall back to an empty node set (every
@@ -3828,6 +3899,30 @@ func validate(cfg *Config) error {
 		if cfg.Shell.HealthPollInterval <= 0 {
 			return fmt.Errorf("web_shell.health_poll_interval must be positive when shell enabled, got %s", cfg.Shell.HealthPollInterval)
 		}
+		if cfg.Shell.UpstreamCooldown.Enabled {
+			// #896: clamp rather than reject — the design contract fixes the
+			// defaults, so a partial block ({enabled: true}) is complete.
+			if cfg.Shell.UpstreamCooldown.FailureThreshold <= 0 {
+				cfg.Shell.UpstreamCooldown.FailureThreshold = 3
+			}
+			if cfg.Shell.UpstreamCooldown.CooldownSeconds <= 0 {
+				cfg.Shell.UpstreamCooldown.CooldownSeconds = 60
+			}
+		}
+		if cfg.Shell.AdaptiveConcurrency.Enabled {
+			// #908: clamp rather than reject — a partial block
+			// ({enabled: true}) is complete. Ceiling is both the initial
+			// limit and the hard max; floor can never exceed it.
+			if cfg.Shell.AdaptiveConcurrency.Ceiling <= 0 {
+				cfg.Shell.AdaptiveConcurrency.Ceiling = 16
+			}
+			if cfg.Shell.AdaptiveConcurrency.Floor <= 0 {
+				cfg.Shell.AdaptiveConcurrency.Floor = 1
+			}
+			if cfg.Shell.AdaptiveConcurrency.Floor > cfg.Shell.AdaptiveConcurrency.Ceiling {
+				cfg.Shell.AdaptiveConcurrency.Floor = cfg.Shell.AdaptiveConcurrency.Ceiling
+			}
+		}
 		usernames := make(map[string]bool, len(cfg.Shell.Session.Users))
 		for i, u := range cfg.Shell.Session.Users {
 			if u.Username == "" {
@@ -3958,12 +4053,29 @@ func validate(cfg *Config) error {
 	return nil
 }
 
+func homeDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err == nil {
+		return home, nil
+	}
+	uid := os.Getuid()
+	current, currentErr := user.LookupId(strconv.Itoa(uid))
+	if currentErr != nil {
+		return "", fmt.Errorf("resolve home directory: %w; uid %d account lookup: %v", err, uid, currentErr)
+	}
+	if current.HomeDir == "" {
+		return "", fmt.Errorf("resolve home directory: %w; uid %d account has empty home dir", err, uid)
+	}
+	slog.Info("expandPath: resolved home via account database", "uid", uid, "home", current.HomeDir)
+	return current.HomeDir, nil
+}
+
 func ExpandPath(p string) string {
 	if p == "" {
 		return ""
 	}
 	if strings.HasPrefix(p, "~"+string(filepath.Separator)) {
-		home, err := os.UserHomeDir()
+		home, err := homeDir()
 		if err != nil {
 			slog.Warn("expandPath: cannot resolve home dir, returning path as-is", "path", p, "error", err)
 			return p
@@ -3971,8 +4083,9 @@ func ExpandPath(p string) string {
 		return filepath.Join(home, p[2:])
 	}
 	if p == "~" {
-		home, err := os.UserHomeDir()
+		home, err := homeDir()
 		if err != nil {
+			slog.Warn("expandPath: cannot resolve home dir, returning path as-is", "path", p, "error", err)
 			return p
 		}
 		return home
@@ -4425,6 +4538,11 @@ func DefaultConfig() Config {
 			},
 			Captcha: ShellCaptchaConfig{
 				TTL: 5 * time.Minute,
+			},
+			UpstreamCooldown: ShellUpstreamCooldownConfig{
+				Enabled:          false,
+				FailureThreshold: 3,
+				CooldownSeconds:  60,
 			},
 		},
 		Persistence: defaultPersistenceConfig(),

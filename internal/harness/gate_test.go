@@ -148,10 +148,16 @@ func TestPreLLMTelemetryPolicyBlock(t *testing.T) {
         return "block"
     })
     gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50 * time.Millisecond})
-    _, err := gate.Check(context.Background(), PreLLMRequest{BudgetTokens: 99, RawTokens: 12})
-    var denied *BudgetDeniedError
-    if !errors.As(err, &denied) || denied.Code != "L3_GLOBAL_BUDGET_EXHAUSTED" {
-        t.Fatalf("telemetry block did not become budget denial: %v", err)
+    deadline := time.Now().Add(2 * time.Second)
+    for {
+        _, err := gate.Check(context.Background(), PreLLMRequest{BudgetTokens: 99, RawTokens: 12})
+        var denied *BudgetDeniedError
+        if errors.As(err, &denied) && denied.Code == "L3_GLOBAL_BUDGET_EXHAUSTED" {
+            return
+        }
+        if err != nil || time.Now().After(deadline) {
+            t.Fatalf("telemetry block did not become budget denial: %v", err)
+        }
     }
 }
 

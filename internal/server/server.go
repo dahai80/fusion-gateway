@@ -1216,6 +1216,7 @@ func New(
 		// timeout after every restart.
 		baseOrigin := "http://127.0.0.1:" + strconv.Itoa(cfg.Config.Server.Port)
 		poller := shell.NewHealthPoller(srv.shellRegistry, cfg.Config.Shell.HealthPollInterval, baseOrigin)
+		poller.SetUpstreamResolver(srv.resolveShellUpstream)
 		slog.Info("shell health poller started", "interval", cfg.Config.Shell.HealthPollInterval, "base_origin", baseOrigin)
 		srv.shellPoller = lifecycle.Start(context.Background(), "shell_health_poller", poller.Run)
 	}

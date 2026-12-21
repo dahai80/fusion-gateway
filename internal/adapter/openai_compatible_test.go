@@ -390,6 +390,22 @@ func TestParseSSEStream(t *testing.T) {
     }
 }
 
+func TestParseSSEStream_NoSpaceAfterDataColon(t *testing.T) {
+	sseData := "data:{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"test\"}\n\ndata:[DONE]\n\n"
+	ch := make(chan StreamChunk, 2)
+	parseSSEStream(context.Background(), bytesReader([]byte(sseData)), ch)
+	if len(ch) != 2 {
+		t.Fatalf("expected JSON and [DONE] chunks, got %d", len(ch))
+	}
+	first := <-ch
+	if first.ID != "c1" {
+		t.Fatalf("JSON chunk not parsed: %#v", first)
+	}
+	if terminal := <-ch; string(terminal.Raw) != "[DONE]" {
+		t.Fatalf("terminal chunk = %q, want [DONE]", terminal.Raw)
+	}
+}
+
 func TestParseSSEStream_Backpressure(t *testing.T) {
     slog.Info("test ParseSSEStream_Backpressure")
     chunk := StreamChunk{ID: "c1", Object: "chat.completion.chunk", Model: "test"}

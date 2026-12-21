@@ -14,6 +14,7 @@ var (
     requestsTotal *prometheus.CounterVec
     requestDuration *prometheus.HistogramVec
     tokensTotal *prometheus.CounterVec
+    genAITokensTotal *prometheus.CounterVec
     routeDecisions *prometheus.CounterVec
     canaryRouted *prometheus.CounterVec
     circuitBreakerState *prometheus.GaugeVec
@@ -103,6 +104,15 @@ func init() {
         Name: "fusion_gateway_request_tokens_total",
         Help: "Total tokens processed",
     }, []string{"direction", "backend"})
+
+    // #898: OpenTelemetry GenAI semantic-convention view of token usage so
+    // fusion-mlx <-> fusion-gateway <-> fusion-supervisor metrics join by
+    // convention. Same data as request_tokens_total, standard attribute
+    // names (gen_ai.system / gen_ai.request.model / gen_ai.token.type).
+    genAITokensTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+        Name: "fusion_gateway_gen_ai_tokens_total",
+        Help: "Total tokens processed, OpenTelemetry GenAI semantic-convention attributes",
+    }, []string{"gen_ai_system", "gen_ai_request_model", "gen_ai_token_type"})
 
     routeDecisions = prometheus.NewCounterVec(prometheus.CounterOpts{
         Name: "fusion_gateway_route_decisions_total",
@@ -292,7 +302,7 @@ func init() {
     // no gauge (audit EI6 "禁止声明了就当存在").
 
     registry.MustRegister(
-        requestsTotal, requestDuration, tokensTotal,
+        requestsTotal, requestDuration, tokensTotal, genAITokensTotal,
         routeDecisions, circuitBreakerState, circuitBreakerTrips,
         canaryRouted,
         hwMemoryUsedRatio, hwSwapUsedBytes, hwSwapPageInRate, hwSwapPageOutRate,
@@ -352,6 +362,31 @@ func RecordLatencyMetrics(backend, model string, ttftSec, tpotSec float64) {
 
 func RecordTokens(direction, backend string, count int) {
     tokensTotal.WithLabelValues(direction, backend).Add(float64(count))
+}
+
+// GenAISystemForBackend maps a routing backend to the OpenTelemetry
+// gen_ai.system attribute value (#898): the inference system the tokens were
+// processed by, in the semconv provider vocabulary where one exists.
+func GenAISystemForBackend(backend string) string {
+    switch backend {
+    case "local":
+        return "fusion-mlx"
+    case "cluster":
+        return "fusion-cluster"
+    default:
+        return backend
+    }
+}
+
+// RecordGenAITokens counts tokens under the OpenTelemetry GenAI
+// semantic-convention attributes (#898): gen_ai.system, gen_ai.request.model
+// and gen_ai.token.type (input|output). Non-positive counts are skipped —
+// an absent series beats a misleading 0, mirroring the TTFT/TPOT rule.
+func RecordGenAITokens(system, model, tokenType string, count int) {
+    if count <= 0 {
+        return
+    }
+    genAITokensTotal.WithLabelValues(system, model, tokenType).Add(float64(count))
 }
 
 func RecordRouteDecision(backend, reason string) {
