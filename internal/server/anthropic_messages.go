@@ -719,7 +719,12 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
             s.recordCanaryAnthropicTerminal(ctx, req, true, nil, "")
         case endReason == "watchdog_tripped":
             s.recordCanaryAnthropicTerminal(ctx, req, true, context.DeadlineExceeded, "watchdog_tripped")
-        case endReason == "client_canceled" || endReason == "write_failed":
+        case endReason == "client_canceled" || endReason == "write_failed" || ctx.Err() != nil:
+            // The ctx.Err() check makes a client cancel deterministic: the
+            // forward loop's event-vs-Done select is racy when the upstream
+            // channel closes at cancel time, and a lost race leaves
+            // endReason at its default — which used to settle incomplete
+            // client-gone evidence as a complete sample.
             s.recordCanaryAnthropicTerminal(ctx, req, false, ctx.Err(), "incomplete")
         default:
             s.recordCanaryAnthropicTerminal(ctx, req, true, errors.New("upstream closed without message_stop"), "incomplete")

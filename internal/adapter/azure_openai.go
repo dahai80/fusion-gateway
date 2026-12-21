@@ -56,7 +56,7 @@ func NewAzureOpenAIProvider(name string, backendCfg config.BackendConfig) *Azure
     // not truncated; keeps the capped transport ResponseHeaderTimeout. Mirrors
     // base_openai.go / foundry.go.
     baseTransport := TransportForBackend(backendCfg)
-    streamTransport := cloneStreamTransportForBackend(baseTransport, timeout, backendCfg.BaseURL)
+    streamTransport := cloneStreamTransportForBackend(baseTransport, backendCfg, backendCfg.BaseURL)
     slog.Info("building azure-openai provider", "name", name, "base_url", backendCfg.BaseURL, "api_version", apiVersion, "deployments", len(backendCfg.Deployments))
     return &AzureOpenAIProvider{
         name:             name,
