@@ -142,6 +142,13 @@ func FinalizeAndAppendLog(entry *store.RequestLog, st store.Store, start time.Ti
     entry.Timestamp = start
     entry.Latency = time.Since(start).Seconds()
     entry.IsSuccess = entry.StatusCode >= 200 && entry.StatusCode < 400
+    // GW-003: a committed SSE 200 cannot express a canceled / write-failed /
+    // stalled / truncated stream. The handler-observed terminal outcome is
+    // the authoritative end state — a non-clean outcome finalizes as failure
+    // while the committed status stays untouched.
+    if entry.TerminalOutcome != "" {
+        entry.IsSuccess = false
+    }
     // Key-name precedence: the entry value (stamped by the auth middleware
     // into the entry itself, see StampAPIKeyName) wins over the ctx-derived
     // keyName. The ctx read at the outermost withMiddleware defer cannot see

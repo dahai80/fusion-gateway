@@ -1404,6 +1404,12 @@ streamDone:
         if ctx.Err() != nil {
             errorClass = "client_canceled"
         }
+        // GW-003: the committed SSE status stays 200 — the terminal outcome
+        // is the only channel that records the real end state for the
+        // request log / correlation / identity planes.
+        if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+            logEntry.TerminalOutcome = errorClass
+        }
         s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, outputTokens, true, errorClass)
         // GW-002: the client is gone but the upstream work happened — meter
         // the observed usage (exact when a usage frame arrived, estimated
@@ -1481,6 +1487,12 @@ streamDone:
         logEntry.OutputTokens = outputTokens
         logEntry.TotalTokens = budget.InputTokens + outputTokens
         logEntry.CachedTokens = cachedTokens
+        // GW-003: watchdog stalls and upstream truncations reach this block
+        // with HTTP 200 committed — stamp the outcome so finalize marks the
+        // row as a failure. "done" stays empty (clean success).
+        if endReason != "done" {
+            logEntry.TerminalOutcome = endReason
+        }
     }
 
     // Latency tracking for stream
