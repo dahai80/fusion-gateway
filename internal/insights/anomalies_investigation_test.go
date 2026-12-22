@@ -62,7 +62,8 @@ func TestDetectorHealthDoesNotBecomeNoAnomalies(t *testing.T) {
 	service.detectorHealth = &detector.health
 	detector.health.RecordFailure(time.Now().UTC(), errors.New("simulated detector interval error"))
 	require.NotEmpty(t, service.DetectorHealth().LastError)
-	status := detectorSourceStatus(service.DetectorHealth())
+	health := service.DetectorHealth()
+	status := detectorSourceStatus(&health)
 	require.Contains(t, []string{"partial", "failed"}, status.Status)
 	require.NotEqual(t, "current", status.Status)
 	require.Equal(t, "anomaly_detector", status.Name)

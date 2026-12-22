@@ -390,6 +390,7 @@ export default function Explorer() {
                         <p>Endpoint: <code>{replayResult.endpoint}</code></p>
                         <p>Status: <Tag>{replayResult.status || "unknown"}</Tag></p>
                         <p>Transformations: {replayResult.transformations.map((item) => <Tag key={item}>{item}</Tag>)}</p>
+                        <p>Effective request: <Tag>stream=false</Tag> <Tag>credential-shaped fields removed</Tag></p>
                         <p>Effective timeout: {replayResult.effective_timeout_ms} ms</p>
                         <pre style={{ maxHeight: 420, overflow: "auto", fontSize: 12 }}>
                             {JSON.stringify(replayResult.response, null, 2)}

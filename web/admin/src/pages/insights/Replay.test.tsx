@@ -82,6 +82,8 @@ describe("confirmed live replay", { timeout: 30000 }, () => {
         expect(within(result).getByText("completed")).toBeInTheDocument();
         expect(within(result).getByText("stream_forced_false")).toBeInTheDocument();
         expect(within(result).getByText("credentials_stripped")).toBeInTheDocument();
+        expect(within(result).getByText("stream=false")).toBeInTheDocument();
+        expect(within(result).getByText("credential-shaped fields removed")).toBeInTheDocument();
         expect(result).toHaveTextContent("Effective timeout: 300000 ms");
         fireEvent.click(within(result).getByRole("button", { name: completed.new_request_id }));
         await act(async () => {});

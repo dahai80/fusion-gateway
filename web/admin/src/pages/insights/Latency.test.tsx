@@ -75,6 +75,20 @@ describe("Latency", () => {
         expect(screen.getByText("Time to First Token (ms)")).toBeInTheDocument();
     });
 
+    it("places an hourly UTC anomaly without invalid evidence timestamps", async () => {
+        vi.mocked(client.get).mockImplementation((path) => {
+            if (path === "/insights/latency") return Promise.resolve({
+                data: { ...latencyBody("qwen"), granularity: "hour", series: [{ bucket: "2026-12-21T00:00:00Z", requests: 1 }] },
+            });
+            if (path === "/anomalies") return Promise.resolve({ data: { anomalies: [{ id: 8, ts: "2026-12-21T00:01:30Z", detected_at: "2026-12-21T00:06:00Z", kind: "latency_spike", severity: "warning" }], meta: { sources: [] } } });
+            return Promise.reject(new Error("unexpected path"));
+        });
+        render(<MemoryRouter initialEntries={["/admin/insights/latency?from=2026-12-21T00%3A00%3A00Z&to=2026-12-21T01%3A00%3A00Z&timezone=UTC&granularity=hour"]}><Latency /></MemoryRouter>);
+        expect(await screen.findByLabelText("anomaly marker")).toHaveTextContent("2026-12-21T00:00:00Z:latency_spike");
+        expect(screen.getByRole("link", { name: "Inspect anomaly 8" })).toHaveAttribute("href", expect.stringContaining("from=2026-12-21T00%3A00%3A00.000Z"));
+        expect(screen.getByText("Latency (TTFT / TPOT)")).toBeInTheDocument();
+    });
+
     it("retains latency evidence and labels independent anomaly failure", async () => {
         vi.mocked(client.get).mockImplementation((path) => {
             if (path === "/insights/latency") return Promise.resolve({ data: latencyBody("qwen") });

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
@@ -19,7 +20,12 @@ import (
 
 // Service is the admin-API query service over fg_request_logs/payloads.
 type Service struct {
-	pool *pgxpool.Pool
+	pool interface {
+		RowQuery
+		Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+		Ping(ctx context.Context) error
+		Close()
+	}
 	// reportDir is the file-copy destination registered by
 	// StartReportsWorker (before serving); WriteReportFile no-ops on empty.
 	reportDir      string
@@ -54,6 +60,10 @@ func New(cfg config.PersistenceConfig, dsn string) (*Service, error) {
 }
 
 // Close releases the read pool.
+func (s *Service) queries() RowQuery {
+	return s.pool
+}
+
 func (s *Service) Close() {
 	if s.pool != nil {
 		s.pool.Close()

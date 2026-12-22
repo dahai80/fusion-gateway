@@ -60,6 +60,14 @@ describe("InvestigationBar", () => {
         expect(params.unsupported_filters).toBe("is_stream");
     });
 
+    it("keeps unsupported filter semantics when navigating back from Explorer", () => {
+        renderBar("/admin/insights/explorer?is_stream=false");
+        fireEvent.click(screen.getByRole("link", { name: "Latency" }));
+        expect(screen.getByText(/unsupported on analytical views: is_stream/i)).toBeInTheDocument();
+        expect(viewInvestigationParams(parseInvestigationURL(screen.getByLabelText("location").textContent?.split("?")[1] || ""), "latency")).not.toHaveProperty("is_stream");
+        expect(viewInvestigationParams(parseInvestigationURL(screen.getByLabelText("location").textContent?.split("?")[1] || ""), "latency").unsupported_filters).toBe("is_stream");
+    });
+
     it("shows unsupported filters instead of implying that the active view applies them", () => {
         render(
             <MemoryRouter initialEntries={["/admin/insights/latency?is_stream=true&is_success=false"]}>

@@ -28,8 +28,7 @@ type AnomalyResponse struct {
 	Meta      ResponseMeta `json:"meta"`
 }
 
-func detectorSourceStatus(health SourceHealth) SourceStatus {
-	snapshot := health.Snapshot()
+func detectorSourceStatus(snapshot *SourceHealth) SourceStatus {
 	status := "current"
 	if snapshot.LastError != "" {
 		status = "partial"
@@ -119,7 +118,7 @@ func (s *Service) AnomaliesForInvestigation(ctx context.Context, query AnomalyQu
 		Meta: ResponseMeta{
 			GeneratedAt:   time.Now().UTC(),
 			Investigation: investigation,
-			Sources:       []SourceStatus{detectorSourceStatus(health)},
+			Sources:       []SourceStatus{detectorSourceStatus(&health)},
 			Coverage: BuildCoverage(int64(len(out)), total, int64(len(out)) < total,
 				earliest, latest, nil, nil, nil, limitations),
 			Metrics: map[string]MetricMeta{},
