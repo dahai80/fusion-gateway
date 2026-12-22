@@ -641,6 +641,14 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         stampTimingMetrics(logEntry, nil, resp.Usage.OutputTokens, durationMS)
         observability.RecordLatencyMetrics(logEntry.ChannelType, req.Model, durationMS/1000, 0)
     }
+    // GW-001: native non-stream /v1/messages must settle through the common
+    // charging sink like every other path (the OpenAI-bridge non-stream
+    // branch delegates to handleNonStreamChat which already charges).
+    nativeBackend := ""
+    if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+        nativeBackend = logEntry.ChannelType
+    }
+    s.recordAndCharge(ctx, nativeBackend, req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens)
     s.emitHarnessPost(ctx, "", req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens, false, "")
     _ = json.NewEncoder(w).Encode(resp)
 }
@@ -728,7 +736,12 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
             s.recordCanaryAnthropicTerminal(ctx, req, true, nil, "")
         case endReason == "watchdog_tripped":
             s.recordCanaryAnthropicTerminal(ctx, req, true, context.DeadlineExceeded, "watchdog_tripped")
-        case endReason == "client_canceled" || endReason == "write_failed":
+        case endReason == "client_canceled" || endReason == "write_failed" || ctx.Err() != nil:
+            // The ctx.Err() check makes a client cancel deterministic: the
+            // forward loop's event-vs-Done select is racy when the upstream
+            // channel closes at cancel time, and a lost race leaves
+            // endReason at its default — which used to settle incomplete
+            // client-gone evidence as a complete sample.
             s.recordCanaryAnthropicTerminal(ctx, req, false, ctx.Err(), "incomplete")
         default:
             s.recordCanaryAnthropicTerminal(ctx, req, true, errors.New("upstream closed without message_stop"), "incomplete")
@@ -808,12 +821,34 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
             usageCacheCreation = u.CacheCreationInputTokens
         }
     }
+    nativeStreamCharged := false
     stampStreamUsage := func() {
         observeFairOutput(ctx, usageOutput)
         settleFairOutput(ctx, sawMessageStop)
+        // GW-001: the native stream loop never reached the common charging
+        // sink — only usage stamping ran, so key/team quota, task budgets,
+        // and prepaid wallets never saw native /v1/messages streams. Charge
+        // exactly once per stream (stampStreamUsage can run on several exit
+        // paths); the OpenAI-bridge branches delegate to handleStreamChat
+        // which already charges, and never enter this loop.
+        if !nativeStreamCharged {
+            nativeStreamCharged = true
+            backend := ""
+            if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+                backend = logEntry.ChannelType
+            }
+            s.recordAndCharge(ctx, backend, req.Model, usageInput+usageCacheCreation+usageCached, usageOutput)
+        }
         logEntry := middleware.GetRequestLog(ctx)
         if logEntry == nil {
             return
+        }
+        // GW-003: the committed SSE status stays 200 on every exit path —
+        // stamp the handler-observed terminal outcome so the request log /
+        // identity planes do not report canceled, write-failed, stalled, or
+        // truncated streams as success. "clean" is the only success outcome.
+        if endReason != "clean" {
+            logEntry.TerminalOutcome = endReason
         }
         // #430: Anthropic input_tokens EXCLUDES cache_creation/cache_read;
         // log the full prompt (sum of all three) so the Dashboard

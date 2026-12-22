@@ -701,6 +701,17 @@ func (s *Server) billingGate() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if s.billingLedger != nil && s.cfg.Config.Billing.Enabled {
+				// GW-009: degraded ledger means prepaid state is unknown —
+				// fail_closed opts into rejecting rather than silently
+				// converting prepaid keys into unbilled postpaid capacity.
+				if s.billingLedger.Degraded() && s.cfg.Config.Billing.FailClosed {
+					slog.Error("billing ledger degraded, fail_closed rejecting request",
+						"path", r.URL.Path)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":{"message":"billing state unavailable — prepaid ledger unrecovered, fail_closed active","type":"billing_error","code":"BILLING_UNAVAILABLE"}}`))
+					return
+				}
 				keyCfg := middleware.GetAuthKeyConfig(r.Context())
 				if keyCfg != nil && keyCfg.Name != "" && s.billingLedger.HasBalance(keyCfg.Name) {
 					if s.billingLedger.Balance(keyCfg.Name) <= 0 {
@@ -2222,15 +2233,7 @@ func (s *Server) releaseIdentityLease(ctx context.Context, entry *store.RequestL
 		leaseID = lease.LeaseID
 		tenantID = lease.TenantID
 	}
-	status := pb.InferenceStatus_SUCCESS
-	switch {
-	case entry.StatusCode >= 200 && entry.StatusCode < 400:
-		status = pb.InferenceStatus_SUCCESS
-	case entry.StatusCode == 499:
-		status = pb.InferenceStatus_CANCELED
-	case !entry.IsSuccess:
-		status = pb.InferenceStatus_FAILED
-	}
+	status := identityStatusFor(entry)
 	reason := "stream-end"
 	if status == pb.InferenceStatus_CANCELED {
 		reason = "client-cancel"
@@ -2250,6 +2253,22 @@ func (s *Server) releaseIdentityLease(ctx context.Context, entry *store.RequestL
 	slog.Debug("identity lease released",
 		"lease_id", leaseID, "tenant", tenantID,
 		"status", status, "input", entry.InputTokens, "output", entry.OutputTokens)
+}
+
+// identityStatusFor (GW-003) maps a finalized request log entry to the
+// identity-plane inference status. The committed HTTP status alone cannot
+// express stream ends (SSE sends 200 before streaming), so a handler-stamped
+// non-clean terminal outcome drives the mapping: canceled streams report
+// CANCELED, other non-clean outcomes and failed statuses report FAILED, and
+// only a clean 2xx/3xx row reports SUCCESS.
+func identityStatusFor(entry *store.RequestLog) pb.InferenceStatus {
+	if entry.TerminalOutcome == "client_canceled" || entry.StatusCode == 499 {
+		return pb.InferenceStatus_CANCELED
+	}
+	if entry.IsSuccess && entry.StatusCode >= 200 && entry.StatusCode < 400 {
+		return pb.InferenceStatus_SUCCESS
+	}
+	return pb.InferenceStatus_FAILED
 }
 
 // buildMiddlewareChain constructs the static middleware chain (everything except ConfigSnapshot)
