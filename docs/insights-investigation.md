@@ -1,3 +1,20 @@
+---
+doc_id: fusion-gateway/insights-investigation
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "Insights 调查与显式 SLO 达成", en: "Insights investigation and explicit SLO attainment" }
+audience: engineer
+status: stable
+version: 0.1.0
+updated: 2026-12-22
+owner: "@dahai"
+source_of_truth:
+    - internal/insights/investigation.go
+    - internal/insights/slo.go
+---
+
 # Insights investigation and explicit SLO attainment
 
 All analytical views share one investigation: absolute UTC or offset-bearing bounds, display timezone, granularity, population, and supported filters. Each response carries freshness, population, samples, exclusions, coverage, and provenance. Drill-down URLs preserve the investigation; they never contain SLO targets.

@@ -3,7 +3,7 @@ doc_id: fusion-gateway/plan
 product: fusion-gateway
 class: core
 entry: service
-doc_type: plan
+doc_type: guide
 title: { zh: "可信 Gateway 数据分析实施计划", en: "Trustworthy Gateway Analytics Implementation Plan" }
 audience: engineer
 status: draft

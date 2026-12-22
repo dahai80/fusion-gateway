@@ -6,7 +6,7 @@ entry: service
 doc_type: guide
 title: { zh: "可信 Gateway 数据分析设计", en: "Trustworthy Gateway Analytics Design" }
 audience: engineer
-status: approved
+status: stable
 version: 0.1.0
 updated: 2026-12-21
 owner: "@dahai"
