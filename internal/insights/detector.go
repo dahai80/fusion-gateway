@@ -10,6 +10,7 @@ package insights
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -33,12 +34,29 @@ type Detector struct {
 	svc      *Service
 	recorder EventRecorder
 	worker   *lifecycle.Worker
+	health   SourceHealth
+}
+
+// DetectorHealth snapshots the last detector interval outcome. An interval
+// error must surface as a degraded source, never as "no anomalies".
+func (s *Service) DetectorHealth() SourceHealth {
+	s.detectorHealthMu.Lock()
+	defer s.detectorHealthMu.Unlock()
+	if s.detectorHealth != nil {
+		return s.detectorHealth.Snapshot()
+	}
+	detector := &Detector{svc: s}
+	s.detectorHealth = &detector.health
+	return detector.health.Snapshot()
 }
 
 // StartDetector launches the periodic detector pass. Returns the worker so
 // shutdown can join it (call Stop before closing the pool).
 func (s *Service) StartDetector(parent context.Context, rec EventRecorder) *Detector {
 	d := &Detector{svc: s, recorder: rec}
+	s.detectorHealthMu.Lock()
+	s.detectorHealth = &d.health
+	s.detectorHealthMu.Unlock()
 	d.worker = lifecycle.Start(parent, "insights-anomaly-detector", d.loop)
 	slog.Info("anomaly detector started", "interval", detectorInterval.String())
 	return d
@@ -84,25 +102,34 @@ type anomalyDraft struct {
 // runOnce executes every detector and persists the fired drafts.
 func (d *Detector) runOnce(ctx context.Context) error {
 	now := time.Now().UTC()
+	failed := false
+	recordFailure := func(err error) {
+		failed = true
+		d.health.RecordFailure(now, err)
+	}
 	var fired []anomalyDraft
 
-	if rows, err := d.fetchErrorRows(ctx); err != nil {
+	if rows, err := d.fetchErrorRows(ctx, now); err != nil {
+		recordFailure(fmt.Errorf("fetch error rows: %w", err))
 		slog.Warn("anomaly detector: error fetch failed", "error", err)
 	} else {
-		fired = append(fired, clusterErrors(rows, now.Truncate(5*time.Minute))...)
+		fired = append(fired, clusterErrors(rows, now.Add(-5*time.Minute).Truncate(5*time.Minute))...)
 	}
-	if rows, err := d.fetch15MinBuckets(ctx); err != nil {
+	if rows, err := d.fetch15MinBuckets(ctx, now); err != nil {
+		recordFailure(fmt.Errorf("fetch 15min buckets: %w", err))
 		slog.Warn("anomaly detector: 15min fetch failed", "error", err)
 	} else {
 		fired = append(fired, evalErrorSpike(rows, now)...)
 	}
-	if rows, err := d.fetchHourBuckets(ctx); err != nil {
+	if rows, err := d.fetchHourBuckets(ctx, now); err != nil {
+		recordFailure(fmt.Errorf("fetch hour buckets: %w", err))
 		slog.Warn("anomaly detector: hour fetch failed", "error", err)
 	} else {
 		fired = append(fired, evalTTFTShift(rows, now)...)
 		fired = append(fired, evalTraffic(rows, now)...)
 	}
-	if rows, err := d.fetchBreakerDays(ctx); err != nil {
+	if rows, err := d.fetchBreakerDays(ctx, now); err != nil {
+		recordFailure(fmt.Errorf("fetch breaker days: %w", err))
 		slog.Warn("anomaly detector: breaker fetch failed", "error", err)
 	} else {
 		fired = append(fired, evalBreaker(rows, now)...)
@@ -113,6 +140,7 @@ func (d *Detector) runOnce(ctx context.Context) error {
 			continue
 		}
 		if err := d.insert(ctx, a); err != nil {
+			recordFailure(fmt.Errorf("insert anomaly: %w", err))
 			slog.Warn("anomaly detector insert failed",
 				"kind", a.Kind, "backend", a.Backend, "error", err)
 			continue
@@ -126,6 +154,9 @@ func (d *Detector) runOnce(ctx context.Context) error {
 				"severity": a.Severity,
 			})
 		}
+	}
+	if !failed {
+		d.health.RecordSuccess(now)
 	}
 	return nil
 }
@@ -263,8 +294,8 @@ func quarterKeyOf(t time.Time) int {
 // previous 7 days. Guards: current >= 20 requests, baseline >= 3 buckets and
 // >= 30 requests — tiny-sample ratios are noise, not anomalies.
 func evalErrorSpike(rows []bucket15Row, now time.Time) []anomalyDraft {
-	curKey := quarterKeyOf(now)
-	curBucket := now.Truncate(15 * time.Minute)
+	curKey := quarterKeyOf(now.Add(-15 * time.Minute))
+	curBucket := now.Add(-15 * time.Minute).Truncate(15 * time.Minute)
 	type stats struct{ total, errs, buckets int }
 	cur := map[string]*stats{}
 	base := map[string]*stats{}
@@ -336,8 +367,8 @@ func hourOfWeekKeyOf(t time.Time) int {
 // P95 >50% above the average P95 of the same hour-of-week over the previous
 // 7 days. Guards: >= 5 generation requests now, >= 2 baseline buckets.
 func evalTTFTShift(rows []bucket1hRow, now time.Time) []anomalyDraft {
-	curKey := hourOfWeekKeyOf(now)
-	curBucket := now.Truncate(time.Hour)
+	curKey := hourOfWeekKeyOf(now.Add(-time.Hour))
+	curBucket := now.Add(-time.Hour).Truncate(time.Hour)
 	type cur struct {
 		gen int
 		p95 float64
@@ -401,8 +432,8 @@ func evalTTFTShift(rows []bucket1hRow, now time.Time) []anomalyDraft {
 // Global, not per-backend — backend-level shifts are dominated by the
 // routing/cloud_models allowlist, which is config, not an anomaly.
 func evalTraffic(rows []bucket1hRow, now time.Time) []anomalyDraft {
-	curKey := hourOfWeekKeyOf(now)
-	curBucket := now.Truncate(time.Hour)
+	curKey := hourOfWeekKeyOf(now.Add(-time.Hour))
+	curBucket := now.Add(-time.Hour).Truncate(time.Hour)
 	curTotal := 0
 	baseTotal := 0
 	baseBuckets := 0
@@ -453,7 +484,7 @@ type breakerDayRow struct {
 // the previous 7 days' daily average. With no baseline history the guard is
 // >= 3 trips — a fresh storm on a quiet backend still fires.
 func evalBreaker(rows []breakerDayRow, now time.Time) []anomalyDraft {
-	curBucket := now.Truncate(24 * time.Hour)
+	curBucket := now.Add(-24 * time.Hour).Truncate(24 * time.Hour)
 	cur := map[string]int{}
 	base := map[string]struct{ sum, days int }{}
 	for _, r := range rows {
@@ -496,15 +527,16 @@ func evalBreaker(rows []breakerDayRow, now time.Time) []anomalyDraft {
 // fetchErrorRows pulls the current 5-minute bucket's raw error messages for
 // the storm detector (current bucket, not a rolling window — the bucket TS is
 // the dedupe key, so one pass per bucket).
-func (d *Detector) fetchErrorRows(ctx context.Context) ([]errRow, error) {
-	bucket := time.Now().UTC().Truncate(5 * time.Minute)
+func (d *Detector) fetchErrorRows(ctx context.Context, now time.Time) ([]errRow, error) {
+	end := now.Truncate(5 * time.Minute)
+	start := end.Add(-5 * time.Minute)
 	rows, err := d.svc.pool.Query(ctx,
 		`SELECT backend, COALESCE(model, ''), error_message, count(*)
          FROM fg_request_logs
-         WHERE ts >= $1 AND is_success = false
+         WHERE ts >= $1 AND ts < $2 AND is_success = false
            AND error_message IS NOT NULL AND error_message <> ''
          GROUP BY backend, COALESCE(model, ''), error_message`,
-		bucket)
+		start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -522,15 +554,17 @@ func (d *Detector) fetchErrorRows(ctx context.Context) ([]errRow, error) {
 
 // fetch15MinBuckets pulls 8 days of 15-minute per-backend tallies — current
 // bucket plus the 7-day hour-of-week baseline in one scan.
-func (d *Detector) fetch15MinBuckets(ctx context.Context) ([]bucket15Row, error) {
+func (d *Detector) fetch15MinBuckets(ctx context.Context, now time.Time) ([]bucket15Row, error) {
+	end := now.Truncate(15 * time.Minute)
+	start := end.Add(-8 * 24 * time.Hour)
 	rows, err := d.svc.pool.Query(ctx,
 		`SELECT backend,
                 to_timestamp(floor(extract(epoch FROM ts) / 900) * 900) AS bucket,
                 count(*) AS total,
                 count(*) FILTER (WHERE is_success = false) AS errs
          FROM fg_request_logs
-         WHERE ts >= now() - interval '8 days'
-         GROUP BY backend, 2`)
+         WHERE ts >= $1 AND ts < $2
+         GROUP BY backend, 2`, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -549,7 +583,9 @@ func (d *Detector) fetch15MinBuckets(ctx context.Context) ([]bucket15Row, error)
 // fetchHourBuckets pulls 8 days of hourly per-backend aggregates: volume for
 // the traffic detector and TTFT P95 (generation rows only, ttft_ms > 0 — the
 // P3a zero-value guard) for the latency detector.
-func (d *Detector) fetchHourBuckets(ctx context.Context) ([]bucket1hRow, error) {
+func (d *Detector) fetchHourBuckets(ctx context.Context, now time.Time) ([]bucket1hRow, error) {
+	end := now.Truncate(time.Hour)
+	start := end.Add(-8 * 24 * time.Hour)
 	rows, err := d.svc.pool.Query(ctx,
 		`SELECT backend,
                 date_trunc('hour', ts) AS bucket,
@@ -558,8 +594,8 @@ func (d *Detector) fetchHourBuckets(ctx context.Context) ([]bucket1hRow, error) 
                 COALESCE(percentile_cont(0.95) WITHIN GROUP
                     (ORDER BY ttft_ms) FILTER (WHERE ttft_ms > 0), 0) AS p95
          FROM fg_request_logs
-         WHERE ts >= now() - interval '8 days'
-         GROUP BY backend, 2`)
+         WHERE ts >= $1 AND ts < $2
+         GROUP BY backend, 2`, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -577,12 +613,14 @@ func (d *Detector) fetchHourBuckets(ctx context.Context) ([]bucket1hRow, error) 
 
 // fetchBreakerDays pulls 8 days of daily breaker-trip counts from
 // fg_gateway_events — the producer is router.Engine.recordTripEvent (P3b).
-func (d *Detector) fetchBreakerDays(ctx context.Context) ([]breakerDayRow, error) {
+func (d *Detector) fetchBreakerDays(ctx context.Context, now time.Time) ([]breakerDayRow, error) {
+	end := now.Truncate(24 * time.Hour)
+	start := end.Add(-8 * 24 * time.Hour)
 	rows, err := d.svc.pool.Query(ctx,
 		`SELECT COALESCE(detail->>'backend', ''), date_trunc('day', ts), count(*)
          FROM fg_gateway_events
-         WHERE event = 'breaker_tripped' AND ts >= now() - interval '8 days'
-         GROUP BY 1, 2`)
+         WHERE event = 'breaker_tripped' AND ts >= $1 AND ts < $2
+         GROUP BY 1, 2`, start, end)
 	if err != nil {
 		return nil, err
 	}

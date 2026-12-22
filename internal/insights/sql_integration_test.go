@@ -175,37 +175,62 @@ func TestSQL_DetectorFetchesAgainstLiveDB(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	d := &Detector{svc: svc}
-	if _, err := d.fetchErrorRows(ctx); err != nil {
+	now := time.Now().UTC()
+	if _, err := d.fetchErrorRows(ctx, now); err != nil {
 		t.Fatalf("fetchErrorRows: %v", err)
 	}
-	if _, err := d.fetch15MinBuckets(ctx); err != nil {
+	if _, err := d.fetch15MinBuckets(ctx, now); err != nil {
 		t.Fatalf("fetch15MinBuckets: %v", err)
 	}
-	if _, err := d.fetchHourBuckets(ctx); err != nil {
+	if _, err := d.fetchHourBuckets(ctx, now); err != nil {
 		t.Fatalf("fetchHourBuckets: %v", err)
 	}
-	if _, err := d.fetchBreakerDays(ctx); err != nil {
+	if _, err := d.fetchBreakerDays(ctx, now); err != nil {
 		t.Fatalf("fetchBreakerDays: %v", err)
 	}
 }
 
 // TestSQL_RulesFetchesAgainstLiveDB validates the rules engine SQL statements
 // against the live schema (unit tests cannot catch malformed SQL).
+func TestSQL_DetectorFetchesExcludeIncompleteCurrentBuckets(t *testing.T) {
+	svc := requireTestDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	now := anchor
+	_, err := svc.pool.Exec(ctx, `INSERT INTO fg_request_logs
+		(id, request_id, ts, backend, backend_type, model, endpoint, request_type, status_code, is_success, error_message, is_stream, input_tokens, output_tokens, total_tokens)
+		VALUES
+		('11111111-1111-1111-1111-111111111111', 'detector-current', $1, 'mlx', 'local', 'test-model', '/v1/chat/completions', 'chat', 500, false, 'connection reset', false, 1, 1, 2),
+		('22222222-2222-2222-2222-222222222222', 'detector-complete', $2, 'mlx', 'local', 'test-model', '/v1/chat/completions', 'chat', 500, false, 'connection reset', false, 1, 1, 2)`, now, now.Add(-6*time.Minute))
+	if err != nil {
+		t.Fatalf("seed detector rows: %v", err)
+	}
+	rows, err := (&Detector{svc: svc}).fetchErrorRows(ctx, now)
+	if err != nil {
+		t.Fatalf("fetch detector rows: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Msg != "connection reset" || rows[0].Count != 1 {
+		t.Fatalf("completed-only rows = %+v, want one previous bucket row", rows)
+	}
+}
+
 func TestSQL_RulesFetchesAgainstLiveDB(t *testing.T) {
 	svc := requireTestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	re := &RulesEngine{svc: svc}
-	if _, err := re.fetchModelSplit(ctx); err != nil {
+	to := time.Now().UTC().Truncate(time.Hour)
+	from := to.Add(-7 * 24 * time.Hour)
+	if _, err := re.fetchModelSplit(ctx, from, to); err != nil {
 		t.Fatalf("fetchModelSplit: %v", err)
 	}
-	if _, err := re.fetchLocalHourErrors(ctx); err != nil {
+	if _, err := re.fetchLocalHourErrors(ctx, from, to); err != nil {
 		t.Fatalf("fetchLocalHourErrors: %v", err)
 	}
-	if _, err := re.fetchPromptDupes(ctx); err != nil {
+	if _, err := re.fetchPromptDupes(ctx, from, to); err != nil {
 		t.Fatalf("fetchPromptDupes: %v", err)
 	}
-	if _, _, err := re.fetchLocalModelDays(ctx); err != nil {
+	if _, _, err := re.fetchLocalModelDays(ctx, from, to); err != nil {
 		t.Fatalf("fetchLocalModelDays: %v", err)
 	}
 }
@@ -220,7 +245,7 @@ func TestSQL_FindingsLifecycleAgainstLiveDB(t *testing.T) {
 	draft := findingDraft{
 		Rule:     "__test__",
 		Scope:    map[string]any{"model": "__test_model__"},
-		Evidence: map[string]any{"n": 1},
+		Evidence: newFindingEvidence(time.Now().UTC().Add(-24*time.Hour), time.Now().UTC()),
 		Action:   map[string]any{"type": "models_supply"},
 	}
 	t.Cleanup(func() {

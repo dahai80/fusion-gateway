@@ -78,35 +78,45 @@ func (re *RulesEngine) loop(ctx context.Context) {
 type findingDraft struct {
 	Rule     string
 	Scope    map[string]any
-	Evidence map[string]any
+	Evidence FindingEvidence
 	Action   map[string]any
+}
+
+func newFindingEvidence(from, to time.Time) FindingEvidence {
+	return FindingEvidence{
+		From: from.UTC(), To: to.UTC(), Timezone: "UTC",
+		Population:  PopulationGeneration,
+		Limitations: []string{"no_controlled_latency_routing_alternative"},
+	}
 }
 
 // runOnce evaluates every rule and persists the fired drafts.
 func (re *RulesEngine) runOnce(ctx context.Context) error {
 	var fired []findingDraft
+	to := time.Now().UTC().Truncate(time.Hour)
+	from := to.Add(-7 * 24 * time.Hour)
 
-	if rows, err := re.fetchModelSplit(ctx); err != nil {
+	if rows, err := re.fetchModelSplit(ctx, from, to); err != nil {
 		slog.Warn("rules engine: model split fetch failed", "error", err)
 	} else {
-		fired = append(fired, evalMigrateToLocal(rows)...)
-		fired = append(fired, evalKeepCloud(rows)...)
-		fired = append(fired, evalTrimTokens(rows)...)
+		fired = append(fired, evalMigrateToLocal(rows, from, to)...)
+		fired = append(fired, evalKeepCloud(rows, from, to)...)
+		fired = append(fired, evalTrimTokens(rows, from, to)...)
 	}
-	if rows, err := re.fetchLocalHourErrors(ctx); err != nil {
+	if rows, err := re.fetchLocalHourErrors(ctx, from, to); err != nil {
 		slog.Warn("rules engine: local hour fetch failed", "error", err)
 	} else {
-		fired = append(fired, evalMigrateToCloud(rows)...)
+		fired = append(fired, evalMigrateToCloud(rows, from, to)...)
 	}
-	if rows, err := re.fetchPromptDupes(ctx); err != nil {
+	if rows, err := re.fetchPromptDupes(ctx, from, to); err != nil {
 		slog.Warn("rules engine: prompt dupe fetch failed", "error", err)
 	} else {
-		fired = append(fired, evalDedupPrompt(rows)...)
+		fired = append(fired, evalDedupPrompt(rows, from, to)...)
 	}
-	if rows, avgMem, err := re.fetchLocalModelDays(ctx); err != nil {
+	if rows, avgMem, err := re.fetchLocalModelDays(ctx, from, to); err != nil {
 		slog.Warn("rules engine: local model fetch failed", "error", err)
 	} else {
-		fired = append(fired, evalPreloadModel(rows, avgMem)...)
+		fired = append(fired, evalPreloadModel(rows, avgMem, from, to)...)
 	}
 
 	for _, f := range fired {
@@ -173,6 +183,35 @@ func (re *RulesEngine) insertFinding(ctx context.Context, f findingDraft) error 
 	return err
 }
 
+func modelSplitEvidence(row modelSplitRow, from, to time.Time) FindingEvidence {
+	evidence := newFindingEvidence(from, to)
+	evidence.SampleCount = int64(row.Total)
+	evidence.Denominator = int64(row.Total)
+	evidence.LocalP95MS = row.LocalP95
+	evidence.CloudP95MS = row.CloudP95
+	evidence.LocalGenerationSamples = row.LocalGen
+	evidence.LocalRequests = row.LocalN
+	evidence.CloudRequests = row.CloudN
+	evidence.OversizedPromptCount = row.TrimN
+	return evidence
+}
+
+func localErrorEvidence(row modelSplitRow, from, to time.Time) FindingEvidence {
+	evidence := newFindingEvidence(from, to)
+	evidence.SampleCount = int64(row.LocalN)
+	evidence.Denominator = int64(row.LocalN)
+	evidence.ErrorCount = int64(row.LocalErr)
+	return evidence
+}
+
+func promptDupeEvidence(row promptDupeRow, from, to time.Time) FindingEvidence {
+	evidence := newFindingEvidence(from, to)
+	evidence.SampleCount = int64(row.Count)
+	evidence.Denominator = int64(row.Count)
+	evidence.Limitations = append(evidence.Limitations, "prompt_hash_scope_not_applied_to_explorer")
+	return evidence
+}
+
 // modelSplitRow is one model's 7-day local/cloud traffic split with TTFT P95
 // per side and the token-waste tally.
 type modelSplitRow struct {
@@ -193,7 +232,7 @@ type modelSplitRow struct {
 // >= 10 local generation samples (P95 is noise below that), local error rate
 // <= 2% (a failing local backend must not win the comparison — that is a
 // KEEP_CLOUD finding instead).
-func evalMigrateToLocal(rows []modelSplitRow) []findingDraft {
+func evalMigrateToLocal(rows []modelSplitRow, from, to time.Time) []findingDraft {
 	var out []findingDraft
 	for _, r := range rows {
 		if r.Total < 50 || r.Model == "" {
@@ -210,16 +249,9 @@ func evalMigrateToLocal(rows []modelSplitRow) []findingDraft {
 			continue
 		}
 		out = append(out, findingDraft{
-			Rule:  RuleMigrateToLocal,
-			Scope: map[string]any{"model": r.Model},
-			Evidence: map[string]any{
-				"cloud_share":    cloudShare,
-				"cloud_p95_ms":   r.CloudP95,
-				"local_p95_ms":   r.LocalP95,
-				"cloud_requests": r.CloudN,
-				"total_requests": r.Total,
-				"window_days":    7,
-			},
+			Rule:     RuleMigrateToLocal,
+			Scope:    map[string]any{"model": r.Model},
+			Evidence: modelSplitEvidence(r, from, to),
 			Action: map[string]any{
 				"type":   "models_supply",
 				"model":  r.Model,
@@ -233,7 +265,7 @@ func evalMigrateToLocal(rows []modelSplitRow) []findingDraft {
 // evalKeepCloud (plan §14.2): a model whose local attempts error out >2% of
 // the time (>= 50 local requests) should stay on the cloud — the inverse
 // guard of MIGRATE_TO_LOCAL.
-func evalKeepCloud(rows []modelSplitRow) []findingDraft {
+func evalKeepCloud(rows []modelSplitRow, from, to time.Time) []findingDraft {
 	var out []findingDraft
 	for _, r := range rows {
 		if r.Model == "" || r.LocalN < 50 {
@@ -244,14 +276,9 @@ func evalKeepCloud(rows []modelSplitRow) []findingDraft {
 			continue
 		}
 		out = append(out, findingDraft{
-			Rule:  RuleKeepCloud,
-			Scope: map[string]any{"model": r.Model},
-			Evidence: map[string]any{
-				"local_error_rate": errRate,
-				"local_errors":     r.LocalErr,
-				"local_requests":   r.LocalN,
-				"window_days":      7,
-			},
+			Rule:     RuleKeepCloud,
+			Scope:    map[string]any{"model": r.Model},
+			Evidence: localErrorEvidence(r, from, to),
 		})
 	}
 	return out
@@ -260,7 +287,7 @@ func evalKeepCloud(rows []modelSplitRow) []findingDraft {
 // evalTrimTokens (plan §14.2): >5% of a model's requests carry input tokens
 // > 50x output tokens (>= 100 requests) — oversized prompts (stale context
 // dumps, untrimmed history) inflating both cost and the P3 token budget.
-func evalTrimTokens(rows []modelSplitRow) []findingDraft {
+func evalTrimTokens(rows []modelSplitRow, from, to time.Time) []findingDraft {
 	var out []findingDraft
 	for _, r := range rows {
 		if r.Model == "" || r.Total < 100 {
@@ -271,14 +298,9 @@ func evalTrimTokens(rows []modelSplitRow) []findingDraft {
 			continue
 		}
 		out = append(out, findingDraft{
-			Rule:  RuleTrimTokens,
-			Scope: map[string]any{"model": r.Model},
-			Evidence: map[string]any{
-				"oversized_share": trimShare,
-				"oversized_count": r.TrimN,
-				"total_requests":  r.Total,
-				"window_days":     7,
-			},
+			Rule:     RuleTrimTokens,
+			Scope:    map[string]any{"model": r.Model},
+			Evidence: modelSplitEvidence(r, from, to),
 		})
 	}
 	return out
@@ -286,6 +308,7 @@ func evalTrimTokens(rows []modelSplitRow) []findingDraft {
 
 // hourErrRow is one local-backend hour-of-day error tally over 7 days.
 type hourErrRow struct {
+	Day   time.Time
 	Hour  int
 	Total int
 	Errs  int
@@ -295,26 +318,45 @@ type hourErrRow struct {
 // (>= 20 requests) — a recurring bad window (nightly batch jobs colliding
 // with model loads). Advisory: time-based routing is not a config the
 // gateway can express today.
-func evalMigrateToCloud(rows []hourErrRow) []findingDraft {
+func evalMigrateToCloud(rows []hourErrRow, from, to time.Time) []findingDraft {
+	type period struct {
+		total int64
+		errs  int64
+	}
+	byHour := map[int]map[string]period{}
+	for _, row := range rows {
+		if row.Total < 20 || float64(row.Errs)/float64(row.Total) <= 0.05 {
+			continue
+		}
+		if byHour[row.Hour] == nil {
+			byHour[row.Hour] = map[string]period{}
+		}
+		day := row.Day.UTC().Format(time.RFC3339)
+		current := byHour[row.Hour][day]
+		current.total += int64(row.Total)
+		current.errs += int64(row.Errs)
+		byHour[row.Hour][day] = current
+	}
 	var out []findingDraft
-	for _, r := range rows {
-		if r.Total < 20 {
+	for hour, periods := range byHour {
+		if len(periods) < 2 {
 			continue
 		}
-		errRate := float64(r.Errs) / float64(r.Total)
-		if errRate <= 0.05 {
-			continue
+		var total, errs int64
+		for _, period := range periods {
+			total += period.total
+			errs += period.errs
 		}
+		evidence := newFindingEvidence(from, to)
+		evidence.QueryAssumptions = []string{"recurring UTC day and hour failures on local generation requests"}
+		evidence.SampleCount = total
+		evidence.Denominator = total
+		evidence.ErrorCount = errs
+		evidence.IndependentPeriods = len(periods)
+		evidence.Limitations = append(evidence.Limitations, "hour_scope_not_applied_to_explorer")
 		out = append(out, findingDraft{
-			Rule:  RuleMigrateToCloud,
-			Scope: map[string]any{"backend": "local", "hour": r.Hour},
-			Evidence: map[string]any{
-				"error_rate":  errRate,
-				"errors":      r.Errs,
-				"requests":    r.Total,
-				"hour_of_day": r.Hour,
-				"window_days": 7,
-			},
+			Rule: RuleMigrateToCloud, Scope: map[string]any{"backend": "local", "hour": hour},
+			Evidence: evidence,
 		})
 	}
 	return out
@@ -329,20 +371,16 @@ type promptDupeRow struct {
 
 // evalDedupPrompt (plan §14.2): the same request body sent more than 3 times
 // in 24h — cacheable either by the exact-match cache or the semantic cache.
-func evalDedupPrompt(rows []promptDupeRow) []findingDraft {
+func evalDedupPrompt(rows []promptDupeRow, from, to time.Time) []findingDraft {
 	var out []findingDraft
 	for _, r := range rows {
 		if r.Count <= 3 {
 			continue
 		}
 		out = append(out, findingDraft{
-			Rule:  RuleDedupPrompt,
-			Scope: map[string]any{"prompt_hash": r.Hash},
-			Evidence: map[string]any{
-				"repeat_count": r.Count,
-				"model":        r.Model,
-				"window_hours": 24,
-			},
+			Rule:     RuleDedupPrompt,
+			Scope:    map[string]any{"prompt_hash": r.Hash},
+			Evidence: promptDupeEvidence(r, from, to),
 			Action: map[string]any{
 				"type": "semantic_cache",
 				"hint": "enable cache.semantic or cache.tiered for this traffic",
@@ -363,29 +401,27 @@ type localModelRow struct {
 // over 7 days while average system memory ratio stays under 85% — enough
 // headroom to keep the hot set resident instead of paying repeated cold
 // loads. Advisory: model preloading lives in fusion-mlx, not gateway config.
-func evalPreloadModel(rows []localModelRow, avgMemRatio float64) []findingDraft {
+func evalPreloadModel(rows []localModelRow, avgMemRatio float64, from, to time.Time) []findingDraft {
 	if len(rows) < 3 || avgMemRatio <= 0 || avgMemRatio >= 0.85 {
 		return nil
 	}
-	models := make([]string, 0, len(rows))
-	for _, r := range rows {
-		models = append(models, r.Model)
+	var samples int64
+	for _, row := range rows {
+		if row.N < 20 {
+			return nil
+		}
+		samples += int64(row.N)
 	}
-	return []findingDraft{{
-		Rule:  RulePreloadModel,
-		Scope: map[string]any{"backend": "local"},
-		Evidence: map[string]any{
-			"distinct_models":   len(rows),
-			"models":            models,
-			"avg_sys_mem_ratio": avgMemRatio,
-			"window_days":       7,
-		},
-	}}
+	evidence := newFindingEvidence(from, to)
+	evidence.QueryAssumptions = []string{"each local model has at least 20 generation requests", "average measured memory headroom is available"}
+	evidence.SampleCount = samples
+	evidence.Denominator = samples
+	return []findingDraft{{Rule: RulePreloadModel, Scope: map[string]any{"backend": "local"}, Evidence: evidence}}
 }
 
 // fetchModelSplit pulls per-model 7-day local/cloud split with TTFT P95 per
 // side (generation rows only, ttft_ms > 0) and the oversized-prompt tally.
-func (re *RulesEngine) fetchModelSplit(ctx context.Context) ([]modelSplitRow, error) {
+func (re *RulesEngine) fetchModelSplit(ctx context.Context, from, to time.Time) ([]modelSplitRow, error) {
 	rows, err := re.svc.pool.Query(ctx,
 		`SELECT COALESCE(model, ''), count(*),
                 count(*) FILTER (WHERE backend_type = 'cloud'),
@@ -399,8 +435,8 @@ func (re *RulesEngine) fetchModelSplit(ctx context.Context) ([]modelSplitRow, er
                 count(*) FILTER (WHERE input_tokens > 0 AND output_tokens > 0
                     AND input_tokens > 50 * output_tokens)
          FROM fg_request_logs
-         WHERE ts >= now() - interval '7 days'
-         GROUP BY COALESCE(model, '')`)
+         WHERE ts >= $1 AND ts < $2`+llmEndpointFilter+`
+         GROUP BY COALESCE(model, '')`, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -419,13 +455,13 @@ func (re *RulesEngine) fetchModelSplit(ctx context.Context) ([]modelSplitRow, er
 
 // fetchLocalHourErrors pulls local-backend error tallies grouped by
 // hour-of-day over 7 days.
-func (re *RulesEngine) fetchLocalHourErrors(ctx context.Context) ([]hourErrRow, error) {
+func (re *RulesEngine) fetchLocalHourErrors(ctx context.Context, from, to time.Time) ([]hourErrRow, error) {
 	rows, err := re.svc.pool.Query(ctx,
-		`SELECT extract(hour FROM ts)::int, count(*),
+		`SELECT date_trunc('day', ts AT TIME ZONE 'UTC'), extract(hour FROM ts AT TIME ZONE 'UTC')::int, count(*),
                 count(*) FILTER (WHERE NOT is_success)
          FROM fg_request_logs
-         WHERE ts >= now() - interval '7 days' AND backend_type = 'local'
-         GROUP BY 1`)
+         WHERE ts >= $1 AND ts < $2 AND backend_type = 'local'`+llmEndpointFilter+`
+         GROUP BY 1, 2`, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +469,7 @@ func (re *RulesEngine) fetchLocalHourErrors(ctx context.Context) ([]hourErrRow, 
 	out := []hourErrRow{}
 	for rows.Next() {
 		var r hourErrRow
-		if err := rows.Scan(&r.Hour, &r.Total, &r.Errs); err != nil {
+		if err := rows.Scan(&r.Day, &r.Hour, &r.Total, &r.Errs); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -445,16 +481,16 @@ func (re *RulesEngine) fetchLocalHourErrors(ctx context.Context) ([]hourErrRow, 
 // sent more than 3 times in the last 24h on chat endpoints. Hashed in SQL —
 // the bodies never leave the DB. fg_request_payloads is partitioned by ts
 // like fg_request_logs, so the join is on (id, ts).
-func (re *RulesEngine) fetchPromptDupes(ctx context.Context) ([]promptDupeRow, error) {
+func (re *RulesEngine) fetchPromptDupes(ctx context.Context, from, to time.Time) ([]promptDupeRow, error) {
 	rows, err := re.svc.pool.Query(ctx,
 		`SELECT md5(p.req_body::text), count(*), min(COALESCE(l.model, ''))
          FROM fg_request_payloads p
          JOIN fg_request_logs l ON l.id = p.id AND l.ts = p.ts
-         WHERE p.ts >= now() - interval '24 hours'
+         WHERE p.ts >= $1 AND p.ts < $2
            AND p.req_body IS NOT NULL
            AND l.endpoint IN ('/v1/chat/completions', '/v1/completions', '/v1/messages')
          GROUP BY 1 HAVING count(*) > 3
-         ORDER BY 2 DESC LIMIT 50`)
+         ORDER BY 2 DESC LIMIT 50`, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -472,13 +508,13 @@ func (re *RulesEngine) fetchPromptDupes(ctx context.Context) ([]promptDupeRow, e
 
 // fetchLocalModelDays pulls the local model footprint plus the 7-day average
 // system memory ratio from fg_hw_samples (the PRELOAD_MODEL memory guard).
-func (re *RulesEngine) fetchLocalModelDays(ctx context.Context) ([]localModelRow, float64, error) {
+func (re *RulesEngine) fetchLocalModelDays(ctx context.Context, from, to time.Time) ([]localModelRow, float64, error) {
 	rows, err := re.svc.pool.Query(ctx,
 		`SELECT COALESCE(model, ''),
-                count(DISTINCT date_trunc('day', ts)), count(*)
+                count(DISTINCT date_trunc('day', ts AT TIME ZONE 'UTC')), count(*)
          FROM fg_request_logs
-         WHERE ts >= now() - interval '7 days' AND backend_type = 'local'
-         GROUP BY 1`)
+         WHERE ts >= $1 AND ts < $2 AND backend_type = 'local'`+llmEndpointFilter+`
+         GROUP BY 1`, from, to)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -498,7 +534,7 @@ func (re *RulesEngine) fetchLocalModelDays(ctx context.Context) ([]localModelRow
 	err = re.svc.pool.QueryRow(ctx,
 		`SELECT COALESCE(avg(sys_mem_ratio), 0)
          FROM fg_hw_samples
-         WHERE ts >= now() - interval '7 days' AND collection_error = false`).Scan(&avgMem)
+         WHERE ts >= $1 AND ts < $2 AND collection_error = false`, from, to).Scan(&avgMem)
 	if err != nil {
 		return nil, 0, err
 	}

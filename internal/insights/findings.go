@@ -12,16 +12,42 @@ import (
 )
 
 // Finding is one fg_optimization_findings row.
+type FindingEvidence struct {
+	QueryAssumptions       []string   `json:"query_assumptions,omitempty"`
+	From                   time.Time  `json:"from"`
+	To                     time.Time  `json:"to"`
+	Timezone               string     `json:"timezone"`
+	Population             Population `json:"population"`
+	Denominator            int64      `json:"denominator"`
+	ErrorCount             int64      `json:"error_count"`
+	SampleCount            int64      `json:"sample_count"`
+	ExcludedCount          int64      `json:"excluded_count"`
+	IndependentPeriods     int        `json:"independent_periods"`
+	LocalP95MS             float64    `json:"local_p95_ms,omitempty"`
+	CloudP95MS             float64    `json:"cloud_p95_ms,omitempty"`
+	LocalGenerationSamples int        `json:"local_generation_samples,omitempty"`
+	LocalRequests          int        `json:"local_requests,omitempty"`
+	CloudRequests          int        `json:"cloud_requests,omitempty"`
+	OversizedPromptCount   int        `json:"oversized_prompt_count,omitempty"`
+	Limitations            []string   `json:"limitations"`
+}
+
 type Finding struct {
 	ID            int64           `json:"id"`
 	GeneratedAt   time.Time       `json:"generated_at"`
 	Rule          string          `json:"rule"`
 	Scope         json.RawMessage `json:"scope"`
-	Evidence      json.RawMessage `json:"evidence"`
+	Evidence      FindingEvidence `json:"evidence"`
 	Action        json.RawMessage `json:"action"`
 	Status        string          `json:"status"`
 	AppliedAt     *time.Time      `json:"applied_at"`
 	AppliedConfig *string         `json:"applied_config"`
+}
+
+type FindingResponse struct {
+	Findings []Finding    `json:"findings"`
+	Total    int          `json:"total"`
+	Meta     ResponseMeta `json:"meta"`
 }
 
 const findingCols = `id, generated_at, rule, scope, evidence, action,
@@ -30,11 +56,91 @@ const findingCols = `id, generated_at, rule, scope, evidence, action,
 // scanFinding maps one query row into a Finding.
 func scanFinding(scanner interface{ Scan(...any) error }) (*Finding, error) {
 	var f Finding
+	var rawEvidence []byte
 	if err := scanner.Scan(&f.ID, &f.GeneratedAt, &f.Rule, &f.Scope,
-		&f.Evidence, &f.Action, &f.Status, &f.AppliedAt, &f.AppliedConfig); err != nil {
+		&rawEvidence, &f.Action, &f.Status, &f.AppliedAt, &f.AppliedConfig); err != nil {
 		return nil, err
 	}
+	evidence, err := decodeFindingEvidence(rawEvidence)
+	if err != nil {
+		return nil, fmt.Errorf("finding evidence: %w", err)
+	}
+	f.Evidence = evidence
 	return &f, nil
+}
+
+func decodeFindingEvidence(raw []byte) (FindingEvidence, error) {
+	var evidence FindingEvidence
+	if len(raw) == 0 || string(raw) == "null" {
+		evidence.Limitations = []string{"legacy_evidence"}
+		return evidence, nil
+	}
+	if err := json.Unmarshal(raw, &evidence); err != nil {
+		return evidence, err
+	}
+	var legacy map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return evidence, err
+	}
+	if _, ok := legacy["sample_count"]; !ok {
+		evidence.Limitations = append(evidence.Limitations, "legacy_evidence")
+	}
+	return evidence, nil
+}
+
+// FindingsForInvestigation scopes finding recency by generation time; the
+// evidence window stays separate because findings summarize historical rows.
+func (s *Service) FindingsForInvestigation(ctx context.Context, raw Investigation, status, rule string, limit int) (*FindingResponse, error) {
+	investigation, err := ParseInvestigation(raw, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	where := " WHERE generated_at >= $1 AND generated_at < $2"
+	args := []any{investigation.Window.From, investigation.Window.To}
+	add := func(column, value string) {
+		if value == "" {
+			return
+		}
+		args = append(args, value)
+		where += fmt.Sprintf(" AND %s = $%d", column, len(args))
+	}
+	add("status", status)
+	add("rule", rule)
+	var total int64
+	if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM fg_optimization_findings"+where, args...).Scan(&total); err != nil {
+		return nil, err
+	}
+	args = append(args, limit)
+	rows, err := s.pool.Query(ctx, `SELECT `+findingCols+` FROM fg_optimization_findings`+where+
+		fmt.Sprintf(" ORDER BY generated_at DESC, id DESC LIMIT $%d", len(args)), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Finding{}
+	for rows.Next() {
+		f, err := scanFinding(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &FindingResponse{Findings: out, Total: len(out), Meta: ResponseMeta{
+		GeneratedAt: time.Now().UTC(), Investigation: investigation,
+		Sources: []SourceStatus{{Name: "optimization_rules", Status: "current"}},
+		Coverage: BuildCoverage(int64(len(out)), total, int64(len(out)) < total, nil, nil, nil, nil, nil,
+			[]string{"finding_recency_uses_generated_at_not_evidence_window"}),
+		Metrics: map[string]MetricMeta{},
+	}}, nil
 }
 
 // Findings lists optimization findings, newest first. status/rule are

@@ -31,7 +31,7 @@ export default function useInsightsQuery<T>({ path, params, key, select }: Query
             const bodyMeta = body.meta as ResponseMeta | undefined;
             const sourceMeta = Array.isArray(body.sources) ? body as unknown as ResponseMeta : bodyMeta;
             const lastSuccessAt = sourceMeta?.sources?.find((source) => source.last_success_at)?.last_success_at || null;
-            const missingSources = (sourceMeta?.sources || []).filter((source) => source.status === "partial" || source.status === "unavailable").map((source) => source.name);
+            const missingSources = (sourceMeta?.sources || []).filter((source) => source.status === "partial" || source.status === "unavailable" || source.status === "failed").map((source) => source.name);
             const data = selectRef.current ? selectRef.current(body) : body as unknown as T;
             setState((current) => {
                 if (current.requestID !== requestID) return current;

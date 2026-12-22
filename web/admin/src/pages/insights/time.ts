@@ -83,7 +83,7 @@ export function anomalyBucketKey(occurrence: string, _bucketStart: string, granu
     const date = new Date(occurrence);
     if (Number.isNaN(date.getTime())) throw new Error(`Invalid anomaly occurrence: ${occurrence}`);
     if (granularity === "minute" && timezone === "UTC") {
-        date.setUTCMinutes(0, 0, 0);
+        date.setUTCSeconds(0, 0);
         return date.toISOString();
     }
     return bucketKey(occurrence, timezone, granularity);

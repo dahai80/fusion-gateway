@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,8 @@ type Service struct {
 	// SetPricing on startup and config hot reload.
 	pricing          atomic.Pointer[pricingSnapshot]
 	persistenceStats atomic.Pointer[PersistenceStats]
+	detectorHealthMu sync.Mutex
+	detectorHealth   *SourceHealth
 }
 
 // New connects a read pool with a statement-level timeout (plan §8 guard:

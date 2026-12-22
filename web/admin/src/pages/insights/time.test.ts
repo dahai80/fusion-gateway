@@ -5,7 +5,9 @@ describe("bucket time", () => {
     it("places anomalies by occurrence and actual minute bucket", () => {
         expect(bucketDurationMS("minute")).toBe(60_000);
         expect(anomalyBucketKey("2026-12-21T01:02:03Z", "2026-12-21T01:05:00Z", "minute", "UTC"))
-            .toBe("2026-12-21T01:00:00.000Z");
+            .toBe("2026-12-21T01:02:00.000Z");
+        expect(anomalyBucketKey("2026-12-21T00:01:30Z", "", "minute", "UTC"))
+            .toBe("2026-12-21T00:01:00.000Z");
     });
 
     it("handles both DST directions without UTC/local mixing", () => {

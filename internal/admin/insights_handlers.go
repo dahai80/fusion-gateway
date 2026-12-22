@@ -579,18 +579,29 @@ func (h *Handler) handleAnomaliesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	investigation, unsupported, err := investigationFromValues(q, insights.PopulationAllRequests)
+	if err != nil {
+		slog.Warn("invalid anomaly investigation", "error", err)
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(unsupported) > 0 {
+		slog.Info("anomaly investigation contains unsupported filters", "filters", strings.Join(unsupported, ","))
+	}
 	limit := 0
 	if v, err := strconv.Atoi(q.Get("limit")); err == nil {
 		limit = v
 	}
-	anomalies, err := h.insights.Anomalies(r.Context(),
-		q.Get("status"), q.Get("kind"), q.Get("backend"), limit)
+	resp, err := h.insights.AnomaliesForInvestigation(r.Context(), insights.AnomalyQuery{
+		Investigation: investigation, Status: q.Get("status"), Kind: q.Get("kind"),
+		Backend: investigation.Filters.Backend, Limit: limit,
+	})
 	if err != nil {
 		slog.Warn("anomalies list query failed", "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"anomalies": anomalies, "total": len(anomalies)})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleAnomalyByID — POST /admin/api/anomalies/{id}/ack | /{id}/mute
@@ -690,18 +701,26 @@ func (h *Handler) handleOptimizationFindingsList(w http.ResponseWriter, r *http.
 		return
 	}
 	q := r.URL.Query()
+	investigation, unsupported, err := investigationFromValues(q, insights.PopulationGeneration)
+	if err != nil {
+		slog.Warn("invalid optimization investigation", "error", err)
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(unsupported) > 0 {
+		slog.Info("optimization investigation contains unsupported filters", "filters", strings.Join(unsupported, ","))
+	}
 	limit := 0
 	if v, err := strconv.Atoi(q.Get("limit")); err == nil {
 		limit = v
 	}
-	findings, err := h.insights.Findings(r.Context(),
-		q.Get("status"), q.Get("rule"), limit)
+	resp, err := h.insights.FindingsForInvestigation(r.Context(), investigation, q.Get("status"), q.Get("rule"), limit)
 	if err != nil {
 		slog.Warn("optimization findings query failed", "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"findings": findings, "total": len(findings)})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleOptimizationFindingByID — POST /admin/api/optimization/findings/{id}/apply

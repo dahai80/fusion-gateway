@@ -3,8 +3,10 @@ import { Card, Typography, Select, Input, Table, Tag, Button, Popconfirm, messag
 import { useLocation } from "react-router-dom";
 import client from "../../api/client";
 import { isUnavailable, UnavailableAlert } from "./shared";
-import InvestigationBar, { DrilldownLink } from "./InvestigationBar";
+import InvestigationBar from "./InvestigationBar";
 import { useInvestigationState } from "./useInvestigationState";
+import FindingEvidence, { type FindingEvidenceData } from "./FindingEvidence";
+import { investigationQueryParams } from "./investigation";
 
 const { Title } = Typography;
 
@@ -13,7 +15,7 @@ interface Finding {
     generated_at: string;
     rule: string;
     scope: Record<string, unknown>;
-    evidence: Record<string, unknown>;
+    evidence: FindingEvidenceData;
     action: Record<string, unknown>;
     status: string;
     applied_at?: string;
@@ -32,7 +34,7 @@ export default function Optimize() {
 
     const fetchFindings = useCallback(async () => {
         setLoading(true);
-        const params: Record<string, unknown> = {};
+        const params: Record<string, unknown> = investigationQueryParams(investigation);
         if (status) params.status = status;
         if (rule) params.rule = rule;
         try {
@@ -44,7 +46,7 @@ export default function Optimize() {
         } finally {
             setLoading(false);
         }
-    }, [status, rule]);
+    }, [status, rule, investigation]);
 
     useEffect(() => {
         fetchFindings();
@@ -130,23 +132,8 @@ export default function Optimize() {
                             render: (v: Finding["evidence"], f: Finding) => {
                                 const model = typeof f.scope?.model === "string" ? f.scope.model : "";
                                 const backend = typeof f.scope?.backend === "string" ? f.scope.backend : "";
-                                // AC18: jump to the Explorer pre-filtered to the
-                                // finding's scope so the evidence rows are one
-                                // click away, preserving the shared absolute window.
-                                return (
-                                    <>
-                                        <code style={{ fontSize: 12 }}>{JSON.stringify(v)}</code>
-                                        {(model || backend) && (
-                                            <div style={{ marginTop: 4 }}>
-                                                <DrilldownLink
-                                                    route="/admin/insights/explorer"
-                                                    state={{ ...investigation, model: model || investigation.model, backend: backend || investigation.backend }}
-                                                    evidenceLabel="View in Explorer"
-                                                />
-                                            </div>
-                                        )}
-                                    </>
-                                );
+                                const hour = typeof f.scope?.hour === "number" ? f.scope.hour : undefined;
+                                return <FindingEvidence investigation={investigation} evidence={v} scope={{ model, backend, hour }} />;
                             },
                         },
                         {
@@ -171,7 +158,7 @@ export default function Optimize() {
                                                 description="Existing entries stay as fallback. Takes effect immediately."
                                                 onConfirm={() => applyFinding(f)}
                                             >
-                                                <Button type="link" size="small">Apply</Button>
+                                                <Button type="link" size="small">Apply — Live configuration change</Button>
                                             </Popconfirm>
                                         )}
                                         <Popconfirm title="Dismiss this finding?" onConfirm={() => dismissFinding(f)}>

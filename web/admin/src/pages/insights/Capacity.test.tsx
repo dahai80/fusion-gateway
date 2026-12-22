@@ -1,5 +1,5 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import Capacity, { heatmapCounts, heatmapDays } from "./Capacity";
 import client from "../../api/client";
@@ -13,7 +13,6 @@ beforeEach(() => {
         return Promise.resolve({ data: { series: [{ bucket: "2026-12-21T01:00:00Z", requests: 7 }] } });
     });
 });
-afterEach(cleanup);
 
 describe("Capacity independent source lifecycle", () => {
     it("keeps request-volume evidence when hardware collection rejects", async () => {

@@ -3,6 +3,9 @@ package insights
 import (
 	"encoding/json"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestEvalMigrateToLocal(t *testing.T) {
@@ -25,10 +28,15 @@ func TestEvalMigrateToLocal(t *testing.T) {
 		{Model: "m-few-gen", Total: 100, CloudN: 50, LocalN: 50,
 			CloudP95: 2000, LocalP95: 100, LocalGen: 9},
 	}
-	got := evalMigrateToLocal(rows)
+	got := evalMigrateToLocal(rows, time.Time{}, time.Time{})
 	if len(got) != 1 || got[0].Rule != RuleMigrateToLocal || got[0].Scope["model"] != "glm-5" {
 		t.Fatalf("expected exactly glm-5 to fire, got %+v", got)
 	}
+	require.Equal(t, 800.0, got[0].Evidence.LocalP95MS)
+	require.Equal(t, 2000.0, got[0].Evidence.CloudP95MS)
+	require.Equal(t, 50, got[0].Evidence.LocalGenerationSamples)
+	require.Equal(t, 80, got[0].Evidence.LocalRequests)
+	require.Equal(t, 20, got[0].Evidence.CloudRequests)
 	a := got[0].Action
 	if a["type"] != "models_supply" || a["prefer"] != "fusion-mlx" {
 		t.Fatalf("action must be models_supply prefer fusion-mlx, got %v", a)
@@ -44,7 +52,7 @@ func TestEvalKeepCloud(t *testing.T) {
 		// No fire: under 50 local requests.
 		{Model: "m-small", LocalN: 49, LocalErr: 10},
 	}
-	got := evalKeepCloud(rows)
+	got := evalKeepCloud(rows, time.Time{}, time.Time{})
 	if len(got) != 1 || got[0].Scope["model"] != "m-flaky" {
 		t.Fatalf("expected exactly m-flaky to fire, got %+v", got)
 	}
@@ -62,19 +70,24 @@ func TestEvalTrimTokens(t *testing.T) {
 		// No fire: under 100 requests.
 		{Model: "m-small", Total: 99, TrimN: 50},
 	}
-	got := evalTrimTokens(rows)
+	got := evalTrimTokens(rows, time.Time{}, time.Time{})
 	if len(got) != 1 || got[0].Scope["model"] != "m-bloated" {
 		t.Fatalf("expected exactly m-bloated to fire, got %+v", got)
 	}
+	require.Equal(t, 10, got[0].Evidence.OversizedPromptCount)
 }
 
 func TestEvalMigrateToCloud(t *testing.T) {
+	day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	rows := []hourErrRow{
-		{Hour: 3, Total: 40, Errs: 4},   // 10%: fires
-		{Hour: 14, Total: 40, Errs: 1},  // 2.5%: no fire
-		{Hour: 15, Total: 19, Errs: 10}, // under 20 requests: no fire
+		{Day: day, Hour: 3, Total: 40, Errs: 4},
+		{Day: day.Add(24 * time.Hour), Hour: 3, Total: 40, Errs: 4},
+		{Day: day, Hour: 14, Total: 40, Errs: 1},
+		{Day: day.Add(24 * time.Hour), Hour: 14, Total: 40, Errs: 1},
+		{Day: day, Hour: 15, Total: 19, Errs: 10},
+		{Day: day.Add(24 * time.Hour), Hour: 15, Total: 19, Errs: 10},
 	}
-	got := evalMigrateToCloud(rows)
+	got := evalMigrateToCloud(rows, day, day.Add(7*24*time.Hour))
 	if len(got) != 1 || got[0].Scope["hour"] != 3 {
 		t.Fatalf("expected hour 3 to fire, got %+v", got)
 	}
@@ -89,7 +102,7 @@ func TestEvalDedupPrompt(t *testing.T) {
 		{Hash: "bbb", Count: 3, Model: "glm-5"},
 		{Hash: "ccc", Count: 100, Model: "other"},
 	}
-	got := evalDedupPrompt(rows)
+	got := evalDedupPrompt(rows, time.Time{}, time.Time{})
 	if len(got) != 2 {
 		t.Fatalf("expected 2 firings (count>3), got %d", len(got))
 	}
@@ -102,20 +115,22 @@ func TestEvalDedupPrompt(t *testing.T) {
 }
 
 func TestEvalPreloadModel(t *testing.T) {
-	three := []localModelRow{{Model: "a"}, {Model: "b"}, {Model: "c"}}
-	if got := evalPreloadModel(three, 0.5); len(got) != 1 {
+	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	to := from.Add(7 * 24 * time.Hour)
+	three := []localModelRow{{Model: "a", N: 20}, {Model: "b", N: 20}, {Model: "c", N: 20}}
+	if got := evalPreloadModel(three, 0.5, from, to); len(got) != 1 {
 		t.Fatalf("3 models + 50%% mem must fire, got %d", len(got))
 	}
-	if got := evalPreloadModel(three, 0.9); got != nil {
+	if got := evalPreloadModel(three, 0.9, from, to); got != nil {
 		t.Fatal("mem ratio 0.9 (no headroom) must not fire")
 	}
-	if got := evalPreloadModel(three[:2], 0.5); got != nil {
+	if got := evalPreloadModel(three[:2], 0.5, from, to); got != nil {
 		t.Fatal("2 models must not fire")
 	}
-	if got := evalPreloadModel(three, 0); got != nil {
+	if got := evalPreloadModel(three, 0, from, to); got != nil {
 		t.Fatal("no hw samples (avg 0) must not fire")
 	}
-	if got := evalPreloadModel(nil, 0.5); got != nil {
+	if got := evalPreloadModel(nil, 0.5, from, to); got != nil {
 		t.Fatal("no local traffic must not fire")
 	}
 }

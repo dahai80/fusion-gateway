@@ -3,6 +3,7 @@ package insights
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -55,6 +56,7 @@ type SearchRow struct {
 	Backend       string   `json:"backend"`
 	BackendType   string   `json:"backend_type"`
 	RouteReason   string   `json:"route_reason,omitempty"`
+	RouteReceipt  string   `json:"route_receipt,omitempty"`
 	TraceID       string   `json:"trace_id,omitempty"`
 	CorrelationID string   `json:"correlation_id,omitempty"`
 	SessionID     string   `json:"session_id,omitempty"`
@@ -178,7 +180,7 @@ func (s *Service) Search(ctx context.Context, sq SearchQuery) (*SearchResponse, 
 const searchSelect = `
     SELECT id, ts, request_id, COALESCE(api_key_name,''), COALESCE(project_id,''),
         endpoint, is_stream, model, COALESCE(model_mapped,''), backend, backend_type,
-        COALESCE(route_reason,''), COALESCE(trace_id,''), COALESCE(correlation_id,''),
+        COALESCE(route_reason,''), COALESCE(route_receipt,''), COALESCE(trace_id,''), COALESCE(correlation_id,''),
         COALESCE(session_id,''), COALESCE(final_model,''), fallback_used,
         COALESCE(role,''), COALESCE(scenario,''), status_code, is_success,
         COALESCE(error_message,''), COALESCE(input_tokens,0), COALESCE(output_tokens,0),
@@ -196,7 +198,7 @@ func scanSearchRow(scanner searchScanner) (SearchRow, error) {
 	var timestamp time.Time
 	err := scanner.Scan(&row.ID, &timestamp, &row.RequestID, &row.APIKeyName, &row.ProjectID,
 		&row.Endpoint, &row.IsStream, &row.Model, &row.ModelMapped, &row.Backend, &row.BackendType,
-		&row.RouteReason, &row.TraceID, &row.CorrelationID, &row.SessionID, &row.FinalModel,
+		&row.RouteReason, &row.RouteReceipt, &row.TraceID, &row.CorrelationID, &row.SessionID, &row.FinalModel,
 		&row.FallbackUsed, &row.Role, &row.Scenario, &row.StatusCode, &row.IsSuccess,
 		&row.ErrorMessage, &row.InputTokens, &row.OutputTokens, &row.TotalTokens, &row.Cost,
 		&row.DurationMS, &row.TTFTMS, &row.TPotMS, &row.ChunkCount, &row.TokensPerSec,
@@ -264,6 +266,30 @@ func (s *Service) StreamChunks(ctx context.Context, id string) ([]ChunkRow, erro
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+var ErrReplayEvidenceUnavailable = errors.New("replay evidence unavailable")
+
+type RequestEvidence struct {
+	OriginalRequestID string
+	Endpoint          string
+}
+
+// ReplayEvidence reads only the stored request evidence needed for replay.
+func (s *Service) ReplayEvidence(ctx context.Context, id string) (RequestEvidence, []byte, error) {
+	var evidence RequestEvidence
+	var body []byte
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(l.request_id, ''), COALESCE(l.endpoint, ''), p.req_body
+        FROM fg_request_logs l JOIN fg_request_payloads p ON p.id = l.id AND p.ts = l.ts
+        WHERE l.id = $1`, id).Scan(&evidence.OriginalRequestID, &evidence.Endpoint, &body)
+	if err != nil {
+		return RequestEvidence{}, nil, fmt.Errorf("replay evidence %s: %w", id, err)
+	}
+	if evidence.OriginalRequestID == "" || evidence.Endpoint == "" || len(body) == 0 || string(body) == "null" {
+		return RequestEvidence{}, nil, fmt.Errorf("%w: request id, endpoint, and captured request body are required", ErrReplayEvidenceUnavailable)
+	}
+	slog.Info("replay evidence loaded", "request_id", evidence.OriginalRequestID, "endpoint", evidence.Endpoint)
+	return evidence, body, nil
 }
 
 // Payload fetches a single request's captured bodies by row id.

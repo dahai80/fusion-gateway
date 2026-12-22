@@ -1,10 +1,7 @@
 import { render, screen, fireEvent } from "@testing-library/react";
-import { afterEach } from "vitest";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import { cleanup } from "@testing-library/react";
 
-afterEach(cleanup);
 import InvestigationBar from "./InvestigationBar";
 import { investigationQueryParams, investigationSearchQuery, parseInvestigationURL, viewInvestigationParams } from "./investigation";
 

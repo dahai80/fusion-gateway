@@ -1,5 +1,5 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import useInsightsQuery from "./useInsightsQuery";
 import client from "../../api/client";
 
@@ -11,7 +11,6 @@ function QueryPanel({ path, select }: { path: string; select?: (body: Record<str
 }
 
 beforeEach(() => vi.resetAllMocks());
-afterEach(cleanup);
 
 describe("useInsightsQuery independent source lifecycle", () => {
     it("commits a successful sibling when another request rejects", async () => {

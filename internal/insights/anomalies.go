@@ -6,8 +6,126 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 )
+
+// AnomalyQuery scopes the anomaly list to an investigation window. ts is the
+// occurrence bucket, never detected_at: detection lags the bucket by design.
+type AnomalyQuery struct {
+	Investigation Investigation `json:"investigation"`
+	Status        string        `json:"status,omitempty"`
+	Kind          string        `json:"kind,omitempty"`
+	Backend       string        `json:"backend,omitempty"`
+	Limit         int           `json:"limit,omitempty"`
+}
+
+// AnomalyResponse carries typed source/coverage metadata so a degraded
+// detector can never masquerade as an empty successful result.
+type AnomalyResponse struct {
+	Anomalies []Anomaly    `json:"anomalies"`
+	Total     int          `json:"total"`
+	Meta      ResponseMeta `json:"meta"`
+}
+
+func detectorSourceStatus(health SourceHealth) SourceStatus {
+	snapshot := health.Snapshot()
+	status := "current"
+	if snapshot.LastError != "" {
+		status = "partial"
+		if snapshot.LastSuccessAt == nil {
+			status = "failed"
+		}
+	}
+	return SourceStatus{
+		Name: "anomaly_detector", Status: status,
+		LastSuccessAt: snapshot.LastSuccessAt, Message: snapshot.LastError,
+	}
+}
+
+// AnomaliesForInvestigation filters by occurrence time inside the exact
+// absolute window. total counts returned rows; Coverage.TotalRows is the
+// unpaginated match count so pagination cannot fake full coverage.
+func (s *Service) AnomaliesForInvestigation(ctx context.Context, query AnomalyQuery) (*AnomalyResponse, error) {
+	investigation, err := ParseInvestigation(query.Investigation, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	limit := query.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	args := []any{investigation.Window.From, investigation.Window.To}
+	where := " WHERE ts >= $1 AND ts < $2"
+	addExact := func(column, value string) {
+		if value == "" {
+			return
+		}
+		args = append(args, value)
+		where += fmt.Sprintf(" AND %s = $%d", column, len(args))
+	}
+	addExact("status", query.Status)
+	addExact("kind", query.Kind)
+	addExact("backend", query.Backend)
+	if investigation.Filters.Backend != "" {
+		addExact("backend", investigation.Filters.Backend)
+	}
+	var total int64
+	if err := s.pool.QueryRow(ctx, "SELECT count(*) FROM fg_anomalies"+where, args...).Scan(&total); err != nil {
+		slog.Error("anomaly investigation count failed", "error", err)
+		return nil, err
+	}
+	args = append(args, limit)
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, ts, detected_at, kind, backend, model, severity,
+                evidence, status, acked_by, muted_until
+         FROM fg_anomalies`+where+
+			fmt.Sprintf(" ORDER BY ts DESC, id DESC LIMIT $%d", len(args)), args...)
+	if err != nil {
+		return nil, fmt.Errorf("anomalies investigation query: %w", err)
+	}
+	defer rows.Close()
+	out := []Anomaly{}
+	var earliest, latest *time.Time
+	for rows.Next() {
+		var a Anomaly
+		if err := rows.Scan(&a.ID, &a.TS, &a.DetectedAt, &a.Kind, &a.Backend,
+			&a.Model, &a.Severity, &a.Evidence, &a.Status, &a.AckedBy,
+			&a.MutedUntil); err != nil {
+			return nil, fmt.Errorf("anomalies scan: %w", err)
+		}
+		out = append(out, a)
+		if earliest == nil || a.TS.Before(*earliest) {
+			earliest = timePointer(a.TS)
+		}
+		if latest == nil || a.TS.After(*latest) {
+			latest = timePointer(a.TS)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	limitations := []string{"occurrence_bucket_window_not_detection_time", "detector_evaluates_completed_buckets_only", "current_incomplete_detector_intervals_excluded"}
+	health := s.DetectorHealth()
+	if health.LastError != "" {
+		limitations = append(limitations, "detector_interval_failed_stored_rows_may_be_incomplete")
+	}
+	return &AnomalyResponse{
+		Anomalies: out,
+		Total:     len(out),
+		Meta: ResponseMeta{
+			GeneratedAt:   time.Now().UTC(),
+			Investigation: investigation,
+			Sources:       []SourceStatus{detectorSourceStatus(health)},
+			Coverage: BuildCoverage(int64(len(out)), total, int64(len(out)) < total,
+				earliest, latest, nil, nil, nil, limitations),
+			Metrics: map[string]MetricMeta{},
+		},
+	}, nil
+}
 
 // Anomaly is one fg_anomalies row.
 type Anomaly struct {

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Switch, Typography, Tooltip } from "antd";
+import { Alert, Button, Switch, Typography, Tooltip } from "antd";
 import { useLocation } from "react-router-dom";
 import {
     ComposedChart, Line, Bar, XAxis, YAxis, CartesianGrid,
@@ -9,8 +9,10 @@ import type { ResponseMeta } from "./contracts";
 import PanelBoundary from "./PanelBoundary";
 import useInsightsQuery from "./useInsightsQuery";
 import InvestigationBar, { DrilldownLink, latencyDrilldown } from "./InvestigationBar";
-import { viewInvestigationParams } from "./investigation";
+import { investigationURL, parseInvestigationURL, viewInvestigationParams } from "./investigation";
 import { useInvestigationState } from "./useInvestigationState";
+import { anomalyBucketKey, bucketDurationMS } from "./time";
+import { Link } from "react-router-dom";
 
 const { Title } = Typography;
 
@@ -41,6 +43,8 @@ interface LatencyResponse {
 interface AnomalyMark {
     id: number;
     ts: string;
+    backend?: string;
+    model?: string;
     kind: string;
     severity: string;
 }
@@ -53,21 +57,24 @@ export default function Latency() {
     const key = JSON.stringify(params);
     const { state, meta, refresh } = useInsightsQuery<LatencyResponse>({ path: "/insights/latency", params, key });
     const anomalyQuery = useInsightsQuery<AnomalyMark[]>({
-        path: "/anomalies", params: { limit: 200 }, key: "latency-anomalies",
-        select: (body) => ((body.anomalies || []) as { id: number; detected_at: string; kind: string; severity: string }[]).map((a) => ({ id: a.id, ts: a.detected_at, kind: a.kind, severity: a.severity })),
+        path: "/anomalies", params: { ...viewInvestigationParams(investigationState, "latency"), limit: 200 }, key,
+        select: (body) => ((body.anomalies || []) as AnomalyMark[]),
     });
     const data = state.data;
     const series = data?.series || [];
     const anomalies = anomalyQuery.state.data || [];
-    const stepMS = (data?.granularity === "day" ? 24 : data?.granularity === "minute" ? 1 / 60 : 1) * 3600 * 1000;
     const anomalyLines = showAnomalies ? anomalies.map((a) => {
-        const at = new Date(a.ts).getTime();
-        const hit = series.find((b) => {
-            const start = new Date(b.bucket).getTime();
-            return at >= start && at < start + stepMS;
-        });
-        return hit ? { x: hit.bucket, kind: a.kind, severity: a.severity, id: a.id } : null;
+        const bucketStart = anomalyBucketKey(a.ts, "", data?.granularity || "hour", investigationState.timezone);
+        const bucket = series.find((candidate) => new Date(candidate.bucket).getTime() === new Date(bucketStart).getTime());
+        return bucket ? { x: bucket.bucket, kind: a.kind, severity: a.severity, id: a.id } : null;
     }).filter(Boolean) as { x: string; kind: string; severity: string; id: number }[] : [];
+    const combinedState = { ...state, status: state.data && (anomalyQuery.state.status === "failed" || anomalyQuery.state.status === "stale") ? "partial" as const : state.status };
+    const anomalyFailure = anomalyQuery.state.status === "failed" || anomalyQuery.state.status === "stale";
+    const anomalyEvidenceState = (anomaly: AnomalyMark) => {
+        const from = anomalyBucketKey(anomaly.ts, "", data?.granularity || "hour", investigationState.timezone);
+        const base = parseInvestigationURL(`?${investigationURL({ ...investigationState, from, backend: anomaly.backend || investigationState.backend, model: anomaly.model || investigationState.model })}`);
+        return { ...base, from, to: new Date(new Date(from).getTime() + bucketDurationMS(data?.granularity || "hour")).toISOString() };
+    };
 
     return (
         <div>
@@ -76,7 +83,8 @@ export default function Latency() {
                 <Tooltip title="Overlay detected anomalies on the latency timeline"><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>anomalies <Switch size="small" checked={showAnomalies} onChange={setShowAnomalies} /></span></Tooltip>
             </div>
             <InvestigationBar />
-            <PanelBoundary state={{ ...state, status: data && series.length === 0 && (state.status === "current" || state.status === "partial") ? "empty" : state.status }} meta={meta} metric="duration_p95_ms" title="Generation latency evidence">
+            {anomalyFailure && <Alert type="warning" message="Anomaly source failed" description={anomalyQuery.state.error || "Anomaly evidence is unavailable; latency evidence remains visible."} style={{ marginBottom: 12 }} />}
+            <PanelBoundary state={{ ...combinedState, status: data && series.length === 0 && (combinedState.status === "current" || combinedState.status === "partial") ? "empty" : combinedState.status }} meta={meta} metric="duration_p95_ms" title="Generation latency evidence">
                 {(response) => (
                     <>
                         {response.meta.coverage.latest_persisted_at && <Typography.Text type="secondary">Persisted through {response.meta.coverage.latest_persisted_at}</Typography.Text>}
@@ -94,7 +102,7 @@ export default function Latency() {
             </PanelBoundary>
             {data && series.length > 0 && (
                 <>
-                    <PanelBoundary state={state} meta={meta} metric="ttft_p95_ms" title="Time to First Token (ms)">
+                    <PanelBoundary state={combinedState} meta={meta} metric="ttft_p95_ms" title="Time to First Token (ms)">
                         {() => <ResponsiveContainer width="100%" height={320}><ComposedChart data={series}>
                             <CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="bucket" /><YAxis yAxisId="left" unit="ms" /><YAxis yAxisId="right" orientation="right" /><RTooltip /><Legend />
                             <Bar yAxisId="right" dataKey="requests" name="generation requests" fill="CHART.primary" fillOpacity={0.15} />
@@ -102,9 +110,10 @@ export default function Latency() {
                             <Line yAxisId="left" type="monotone" dataKey="ttft_p95_ms" name="TTFT p95" stroke="CHART.danger" strokeWidth={2} dot={false} connectNulls={false} />
                             <Line yAxisId="left" type="monotone" dataKey="ttft_p99_ms" name="TTFT p99" stroke="CHART.violet" strokeWidth={1.5} strokeDasharray="6 3" dot={false} connectNulls={false} />
                             {anomalyLines.map((a) => <ReferenceLine key={`ttft-${a.id}`} yAxisId="left" x={a.x} stroke={a.severity === "high" ? "CHART.danger" : "CHART.warning"} strokeDasharray="2 4" label={{ value: a.kind, position: "insideTopLeft", fontSize: 10 }} />)}
+                            {anomalies.map((a) => <Link key={`evidence-${a.id}`} to={{ pathname: "/admin/insights/explorer", search: `?${investigationURL(anomalyEvidenceState(a))}` }}>Inspect anomaly {a.id}</Link>)}
                         </ComposedChart></ResponsiveContainer>}
                     </PanelBoundary>
-                    <PanelBoundary state={state} meta={meta} metric="tpot_p95_ms" title="Time Per Output Token (ms/token)">
+                    <PanelBoundary state={combinedState} meta={meta} metric="tpot_p95_ms" title="Time Per Output Token (ms/token)">
                         {() => <ResponsiveContainer width="100%" height={320}><ComposedChart data={series}>
                             <CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="bucket" /><YAxis yAxisId="left" unit="ms" /><YAxis yAxisId="right" orientation="right" /><RTooltip /><Legend />
                             <Bar yAxisId="right" dataKey="error_count" name="errors" fill="CHART.warning" fillOpacity={0.2} />

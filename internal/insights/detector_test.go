@@ -67,9 +67,41 @@ func TestClusterErrors(t *testing.T) {
 	}
 }
 
+func TestDetectorsIgnoreIncompleteCurrentIntervals(t *testing.T) {
+	now := anchor
+	spikeBucket := now.Truncate(15 * time.Minute)
+	spikeRows := []bucket15Row{{Backend: "mlx", Bucket: spikeBucket, Total: 100, Errors: 50}}
+	if drafts := evalErrorSpike(spikeRows, now); len(drafts) != 0 {
+		t.Fatalf("incomplete 15-minute bucket fired: %+v", drafts)
+	}
+	hourBucket := now.Truncate(time.Hour)
+	hourRows := []bucket1hRow{
+		{Backend: "mlx", Bucket: hourBucket, Total: 100, Gen: 20, P95: 10000},
+		{Backend: "mlx", Bucket: hourBucket.AddDate(0, 0, -7), Total: 100, Gen: 20, P95: 100},
+		{Backend: "mlx", Bucket: hourBucket.AddDate(0, 0, -14), Total: 100, Gen: 20, P95: 100},
+		{Backend: "mlx", Bucket: hourBucket.AddDate(0, 0, -21), Total: 100, Gen: 20, P95: 100},
+	}
+	if drafts := evalTTFTShift(hourRows, now); len(drafts) != 0 {
+		t.Fatalf("incomplete hourly bucket fired: %+v", drafts)
+	}
+	if drafts := evalTraffic(hourRows, now); len(drafts) != 0 {
+		t.Fatalf("incomplete traffic bucket fired: %+v", drafts)
+	}
+	day := now.Truncate(24 * time.Hour)
+	breakerRows := []breakerDayRow{
+		{Backend: "mlx", Bucket: day, Count: 100},
+		{Backend: "mlx", Bucket: day.AddDate(0, 0, -1), Count: 1},
+		{Backend: "mlx", Bucket: day.AddDate(0, 0, -2), Count: 1},
+		{Backend: "mlx", Bucket: day.AddDate(0, 0, -3), Count: 1},
+	}
+	if drafts := evalBreaker(breakerRows, now); len(drafts) != 0 {
+		t.Fatalf("incomplete UTC day fired: %+v", drafts)
+	}
+}
+
 func TestEvalErrorSpike(t *testing.T) {
 	now := anchor
-	curBucket := now.Truncate(15 * time.Minute)
+	curBucket := now.Add(-15 * time.Minute).Truncate(15 * time.Minute)
 	mkRow := func(day int, bucket time.Time, total, errs int) bucket15Row {
 		return bucket15Row{Backend: "mlx", Bucket: bucket.AddDate(0, 0, -day), Total: total, Errors: errs}
 	}
@@ -115,7 +147,7 @@ func TestEvalErrorSpike(t *testing.T) {
 
 func TestEvalTTFTShift(t *testing.T) {
 	now := anchor
-	curBucket := now.Truncate(time.Hour)
+	curBucket := now.Add(-time.Hour).Truncate(time.Hour)
 	rows := []bucket1hRow{
 		{Backend: "mlx", Bucket: curBucket, Total: 50, Gen: 10, P95: 3000},
 		// Baseline: 2 prior weeks same hour-of-week, P95 1000 each.
@@ -159,7 +191,7 @@ func TestEvalTTFTShift(t *testing.T) {
 
 func TestEvalTraffic(t *testing.T) {
 	now := anchor
-	curBucket := now.Truncate(time.Hour)
+	curBucket := now.Add(-time.Hour).Truncate(time.Hour)
 	mk := func(day, total int) bucket1hRow {
 		return bucket1hRow{Backend: "mlx", Bucket: curBucket.AddDate(0, 0, -day), Total: total}
 	}
@@ -199,7 +231,7 @@ func TestEvalTraffic(t *testing.T) {
 
 func TestEvalBreaker(t *testing.T) {
 	now := anchor
-	curBucket := now.Truncate(24 * time.Hour)
+	curBucket := now.Add(-24 * time.Hour).Truncate(24 * time.Hour)
 	// With baseline: 3 days at 1 trip/day, today 10 → 10 > 3x1 fires.
 	rows := []breakerDayRow{
 		{Backend: "mlx", Bucket: curBucket, Count: 10},

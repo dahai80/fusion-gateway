@@ -1,6 +1,6 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import Dashboard from "./Dashboard";
 import client from "../../api/client";
 
@@ -29,7 +29,6 @@ beforeEach(() => {
         return Promise.resolve({ data: { spend: [], summary: [] } });
     });
 });
-afterEach(cleanup);
 
 describe("Dashboard source contracts", () => {
     it("keeps successful overview data when an independent source rejects", async () => {
