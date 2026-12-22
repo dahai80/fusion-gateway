@@ -223,6 +223,9 @@ ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS role text;
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS role_primary text;
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS final_model text;
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS fallback_used boolean NOT NULL DEFAULT false;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS replay_original_request_id text;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS replay_id text;
+CREATE INDEX IF NOT EXISTS idx_fg_request_logs_replay_original_ts ON fg_request_logs (replay_original_request_id, ts);
 
 -- #752 R3: speculative-decode telemetry scraped from the fusion-mlx
 -- /metrics series (dspark_serve_* / inkling2_serve_*). jsonb map of
@@ -336,6 +339,7 @@ func requestLogCopyColumns() []string {
         "prompt_sha256", "prompt_len_bucket", "max_tokens",
         "temperature", "tools_count", "session_id", "prefix_overlap",
         "route_receipt", "role", "role_primary", "final_model", "fallback_used",
+        "replay_original_request_id", "replay_id",
     }
 }
 
@@ -366,6 +370,7 @@ func requestLogCopyRow(e *persist.Entry, ts time.Time, id uuid.UUID) []any {
         e.Log.SessionID, e.Log.PrefixOverlap,
         e.Log.RouteReceipt,
         e.Log.Role, e.Log.RolePrimary, e.Log.FinalModel, e.Log.FallbackUsed,
+        e.Log.ReplayOriginalRequestID, e.Log.ReplayID,
     }
 }
 

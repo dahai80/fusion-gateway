@@ -10,6 +10,57 @@ const { test, expect, login, adminApi, openAsAdmin } = require('../fixtures');
 
 const RUN = Boolean(process.env.FG_BASE && process.env.FG_CONFIG);
 
+test.describe('confirmed replay', () => {
+    test.skip(!RUN, 'set FG_BASE and FG_CONFIG to run the disposable confirmed-replay E2E');
+    test.skip(!process.env.FG_REPLAY_PROBE_URL, 'disposable replay probe URL is required');
+
+    test('requires confirmation and returns normalized original/new evidence', async ({ page }) => {
+        const { token } = await login(page);
+        const api = adminApi(page, token);
+        const now = new Date();
+        const from = new Date(now.getTime() - 24 * 3600 * 1000);
+        const search = await api('POST', '/insights/logs/search', {
+            from: from.toISOString(), to: now.toISOString(),
+            request_id: 'e2e-replay-original', limit: 1, offset: 0,
+        });
+        expect(search.status()).toBe(200);
+        const rows = (await search.json()).rows || [];
+        expect(rows).toHaveLength(1);
+
+        const params = new URLSearchParams({
+            from: from.toISOString(), to: now.toISOString(), timezone: 'UTC',
+            granularity: 'hour', population: 'all_requests', request_id: 'e2e-replay-original',
+        });
+        await openAsAdmin(page, token, `/admin/insights/explorer?${params.toString()}`);
+        await page.getByRole('button', { name: 'Replay', exact: true }).click();
+        const confirmation = page.getByRole('dialog', { name: 'Confirm live replay' });
+        await expect(confirmation).toBeVisible();
+        await expect(confirmation).toContainText('new live inference request');
+        await expect(confirmation).toContainText('forces non-streaming');
+        await expect(confirmation).toContainText('strips credential-shaped fields');
+        await expect(confirmation).toContainText('may continue after browser disconnect');
+        const probeURL = new URL(process.env.FG_REPLAY_PROBE_URL);
+        const countDispatches = async () => {
+            const response = await page.request.get(probeURL);
+            expect(response.status()).toBe(200);
+            return (await response.json()).count;
+        };
+        expect(await countDispatches()).toBe(0);
+
+        await confirmation.getByRole('button', { name: 'Confirm replay' }).click();
+        const evidence = page.getByRole('dialog', { name: 'Replay evidence' });
+        await expect(evidence).toBeVisible({ timeout: 30_000 });
+        await expect(evidence).toContainText('e2e-replay-original');
+        await expect(evidence).toContainText(/replay-[0-9a-f]{32}/);
+        await expect(evidence).toContainText('completed');
+        expect(await countDispatches()).toBe(1);
+        await expect(evidence).toContainText('stream_forced_false');
+        await expect(evidence).toContainText('credentials_stripped');
+        await expect(evidence).toContainText('"stream": false');
+        await expect(evidence).not.toContainText('captured-secret');
+    });
+});
+
 test.describe('investigation: shared state across views', () => {
     test.skip(!RUN, 'set FG_BASE and FG_CONFIG to run the live investigation E2E');
 

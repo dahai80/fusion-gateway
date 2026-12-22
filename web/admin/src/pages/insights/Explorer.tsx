@@ -66,10 +66,19 @@ interface ExpandedDetail {
 }
 
 interface ReplayResult {
-    id: string;
+    replay_id: string;
+    original_request_id: string;
+    new_request_id?: string;
     endpoint: string;
     status: number;
-    response: unknown;
+    outcome: string;
+    transformations: string[];
+    effective_timeout_ms: number;
+    response?: unknown;
+}
+
+interface ReplayError {
+    error: string;
 }
 
 const PAGE_SIZE = 50;
@@ -103,6 +112,8 @@ export default function Explorer() {
     const [expanded, setExpanded] = useState<Record<string, ExpandedDetail>>({});
     const [replayBusy, setReplayBusy] = useState<string | null>(null);
     const [replayResult, setReplayResult] = useState<ReplayResult | null>(null);
+    const [replayError, setReplayError] = useState<ReplayError | null>(null);
+    const [replayCandidate, setReplayCandidate] = useState<SearchRow | null>(null);
     const [searchParams, setSearchParams] = useSearchParams();
     const location = useLocation();
     const [form] = Form.useForm();
@@ -188,14 +199,23 @@ export default function Explorer() {
         await loadDetail(record);
     };
 
-    const replayRow = async (record: SearchRow) => {
+    const replayRow = async () => {
+        if (!replayCandidate) return;
+        const record = replayCandidate;
+        const effectiveTimeoutMS = 300000;
+        setReplayCandidate(null);
         setReplayBusy(record.id);
+        setReplayError(null);
         try {
-            const res = await client.post(`/insights/logs/${record.id}/replay`, {});
+            const res = await client.post(
+                `/insights/logs/${record.id}/replay`,
+                { confirm_live: true, client_timeout_ms: effectiveTimeoutMS },
+                { timeout: Math.max(30000, effectiveTimeoutMS + 5000) },
+            );
             setReplayResult(res.data as ReplayResult);
         } catch (err) {
-            const detail = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || "replay failed";
-            setReplayResult({ id: record.id, endpoint: "-", status: 0, response: { error: detail } });
+            const detail = (err as { response?: { data?: { error?: string } } })?.response?.data?.error || "Replay request failed; the upstream request may still have been dispatched.";
+            setReplayError({ error: detail });
         } finally {
             setReplayBusy(null);
         }
@@ -310,7 +330,7 @@ export default function Explorer() {
                                         type="link"
                                         size="small"
                                         loading={replayBusy === r.id}
-                                        onClick={() => replayRow(r)}
+                                        onClick={() => setReplayCandidate(r)}
                                     >
                                         Replay
                                     </Button>
@@ -321,23 +341,65 @@ export default function Explorer() {
                 />
             </Card>
             <Modal
+                open={!!replayCandidate}
+                title="Confirm live replay"
+                okText="Confirm replay"
+                confirmLoading={!!replayBusy}
+                onOk={replayRow}
+                onCancel={() => setReplayCandidate(null)}
+            >
+                <Alert
+                    type="warning"
+                    showIcon
+                    message="This creates a new live inference request"
+                    description="It may incur cost and upstream side effects. The gateway forces non-streaming and strips credential-shaped fields. Upstream processing may continue after browser disconnect."
+                />
+                <p>Original request: <code>{replayCandidate?.request_id}</code></p>
+                <p>Endpoint: <code>{replayCandidate?.endpoint}</code></p>
+            </Modal>
+            <Modal
                 open={!!replayResult}
-                title={`Replay ${replayResult?.id || ""}`}
+                title="Replay evidence"
                 footer={null}
                 onCancel={() => setReplayResult(null)}
                 width={720}
             >
                 {replayResult && (
                     <>
+                        <Alert
+                            type={replayResult.outcome === "completed" ? "success" : "warning"}
+                            showIcon
+                            message={replayResult.outcome === "completed" ? "Replay completed" : "Replay outcome needs investigation"}
+                            description={replayResult.outcome}
+                        />
+                        <p>Original request ID: <code>{replayResult.original_request_id}</code></p>
                         <p>
-                            endpoint <code>{replayResult.endpoint}</code>{" "}
-                            status <Tag color={replayResult.status >= 200 && replayResult.status < 300 ? "green" : "red"}>{replayResult.status || "err"}</Tag>
+                            New request ID:{" "}
+                            {replayResult.new_request_id ? (
+                                <Button
+                                    type="link"
+                                    onClick={() => {
+                                        updateEvidence("request_id", replayResult.new_request_id || null);
+                                        setReplayResult(null);
+                                    }}
+                                >
+                                    {replayResult.new_request_id}
+                                </Button>
+                            ) : "-"}
                         </p>
+                        <p>Endpoint: <code>{replayResult.endpoint}</code></p>
+                        <p>Status: <Tag>{replayResult.status || "unknown"}</Tag></p>
+                        <p>Transformations: {replayResult.transformations.map((item) => <Tag key={item}>{item}</Tag>)}</p>
+                        <p>Effective timeout: {replayResult.effective_timeout_ms} ms</p>
                         <pre style={{ maxHeight: 420, overflow: "auto", fontSize: 12 }}>
                             {JSON.stringify(replayResult.response, null, 2)}
                         </pre>
                     </>
                 )}
+            </Modal>
+            <Modal
+                open={!!replayError} title="Replay dispatch failed" footer={null} onCancel={() => setReplayError(null)}>
+                <Alert type="warning" showIcon message="Outcome is uncertain" description={replayError?.error} />
             </Modal>
         </div>
     );

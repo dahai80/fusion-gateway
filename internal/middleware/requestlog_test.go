@@ -210,6 +210,20 @@ func TestInitRequestLog(t *testing.T) {
     }
 }
 
+func TestReplayRequestLogMetadataDoesNotRequireCorrelation(t *testing.T) {
+    req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+    req.Header.Set("X-Request-ID", "replay-new")
+    req.Header.Set("X-Fusion-Replay-Original-Request-ID", "req-original")
+    entry := InitRequestLog(req)
+    if entry.ReplayOriginalRequestID != "req-original" || entry.ReplayID != "replay-new" {
+        t.Fatalf("replay metadata missing from request-local log: %#v", entry)
+    }
+    ordinary := InitRequestLog(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+    if ordinary.ReplayOriginalRequestID != "" || ordinary.ReplayID != "" {
+        t.Fatal("ordinary requests must not be marked as replays")
+    }
+}
+
 func TestInitRequestLog_NoHeaders(t *testing.T) {
     slog.Info("test InitRequestLog_NoHeaders")
     req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)

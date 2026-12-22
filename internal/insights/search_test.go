@@ -14,7 +14,7 @@ func TestSearchRowJSONPreservesNullAndMeasuredZero(t *testing.T) {
 	unknown := SearchRow{CostState: "unknown"}
 	encoded, err := json.Marshal(unknown)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"id":"","ts":"","request_id":"","endpoint":"","is_stream":false,"model":"","backend":"","backend_type":"","fallback_used":false,"status_code":0,"is_success":false,"input_tokens":0,"output_tokens":0,"total_tokens":0,"cost":null,"cost_state":"unknown","duration_ms":null,"ttft_ms":null,"tpot_ms":null,"chunk_count":0,"tokens_per_sec":null,"contains_pii":false}`, string(encoded))
+	require.JSONEq(t, `{"id":"","ts":"","request_id":"","endpoint":"","is_stream":false,"model":"","backend":"","backend_type":"","fallback_used":false,"status_code":0,"is_success":false,"input_tokens":0,"output_tokens":0,"total_tokens":0,"cost":null,"cost_state":"unknown","duration_ms":null,"ttft_ms":null,"tpot_ms":null,"chunk_count":0,"tokens_per_sec":null,"contains_pii":false,"replay_link_status":""}`, string(encoded))
 	zero := 0.0
 	measured := SearchRow{Cost: &zero, CostState: "recorded"}
 	encoded, err = json.Marshal(measured)

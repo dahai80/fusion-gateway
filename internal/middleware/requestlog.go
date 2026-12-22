@@ -95,6 +95,13 @@ func InitRequestLog(r *http.Request) *store.RequestLog {
         IsStream:    r.URL.Query().Get("stream") == "true",
         IsSuccess:   true,
     }
+    if original := r.Header.Get("X-Fusion-Replay-Original-Request-ID"); original != "" {
+        entry.ReplayOriginalRequestID = original
+        entry.ReplayID = r.Header.Get("X-Fusion-Replay-ID")
+        if entry.ReplayID == "" {
+            entry.ReplayID = reqID
+        }
+    }
     if v := r.Header.Get("X-Fusion-Project-Id"); v != "" {
         entry.ProjectID = v
     }
