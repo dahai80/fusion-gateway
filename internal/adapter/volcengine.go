@@ -30,7 +30,7 @@ func NewVolcengineProvider(name string, backendCfg config.BackendConfig) *Volcen
     // a dead upstream fails fast at TTFB. Non-stream stays bounded. Mirrors
     // openai_compatible.go.
     baseTransport := TransportForBackend(backendCfg)
-    streamTransport := cloneStreamTransportForBackend(baseTransport, timeout, backendCfg.BaseURL)
+    streamTransport := cloneStreamTransportForBackend(baseTransport, backendCfg, backendCfg.BaseURL)
     return &VolcengineProvider{
         name:       name,
         baseURL:    normalizeVersionedBaseURL(backendCfg.BaseURL, "/api/v3"),

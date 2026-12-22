@@ -99,6 +99,13 @@ type RequestLog struct {
 
     StatusCode   int    `json:"status_code"`
     IsSuccess    bool   `json:"is_success"`
+    // TerminalOutcome (GW-003) records the handler-observed stream end for
+    // requests whose committed HTTP status cannot express it (SSE sends 200
+    // before streaming). Non-clean values: client_canceled, write_failed,
+    // watchdog_tripped, incomplete. Empty = clean/unknown. Finalize turns a
+    // non-clean outcome into a failure row without rewriting the committed
+    // status.
+    TerminalOutcome string `json:"terminal_outcome,omitempty"`
     ErrorMessage string `json:"error_message,omitempty"`
     // ContainsPII (G6) stamps whether the captured payload matched any guard
     // SSOT pattern — an evidence marker on the row, independent of the pii

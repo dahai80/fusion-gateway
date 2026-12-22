@@ -54,7 +54,7 @@ func newBaseOpenAICompatibleVersion(name string, backendCfg config.BackendConfig
     // Non-stream Chat/Embedding/Rerank stay on the bounded httpClient. Covers
     // all 11 vendor shims via the shared base. Mirrors openai_compatible.go.
     baseTransport := TransportForBackend(backendCfg)
-    streamTransport := cloneStreamTransportForBackend(baseTransport, timeout, backendCfg.BaseURL)
+    streamTransport := cloneStreamTransportForBackend(baseTransport, backendCfg, backendCfg.BaseURL)
     return baseOpenAICompatible{
         name:             name,
         baseURL:          normalizeVersionedBaseURL(backendCfg.BaseURL, versionPath),

@@ -1404,7 +1404,24 @@ streamDone:
         if ctx.Err() != nil {
             errorClass = "client_canceled"
         }
+        // GW-003: the committed SSE status stays 200 — the terminal outcome
+        // is the only channel that records the real end state for the
+        // request log / correlation / identity planes.
+        if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+            logEntry.TerminalOutcome = errorClass
+        }
         s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, outputTokens, true, errorClass)
+        // GW-002: the client is gone but the upstream work happened — meter
+        // the observed usage (exact when a usage frame arrived, estimated
+        // from observed deltas otherwise) so partial generation still counts
+        // against quotas, task budgets, and prepaid wallets. Same sink as the
+        // clean path; the request log keeps the real exit reason.
+        if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
+            logEntry.Model = req.Model
+            logEntry.OutputTokens = outputTokens
+            logEntry.TotalTokens = budget.InputTokens + outputTokens
+        }
+        s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
         // #568: client gone mid-stream — no Record* will pair with the probe
         // reservation taken at dispatch; release it so recovery is not starved.
         if decision.Backend == router.LocalBackend {
@@ -1470,6 +1487,12 @@ streamDone:
         logEntry.OutputTokens = outputTokens
         logEntry.TotalTokens = budget.InputTokens + outputTokens
         logEntry.CachedTokens = cachedTokens
+        // GW-003: watchdog stalls and upstream truncations reach this block
+        // with HTTP 200 committed — stamp the outcome so finalize marks the
+        // row as a failure. "done" stays empty (clean success).
+        if endReason != "done" {
+            logEntry.TerminalOutcome = endReason
+        }
     }
 
     // Latency tracking for stream
@@ -2143,8 +2166,35 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
             ctx = withFairDispatch(ctx, lease)
         }
     }
+    // GW-006: legacy /v1/completions must register the in-flight task like
+    // /v1/chat/completions so the cancel endpoint reaches this forward's ctx
+    // (slot release stays with the existing defers — no double-release).
+    if taskID := taskIDFromContext(ctx); taskID != "" {
+        taskCtx, cancel := context.WithCancel(ctx)
+        taskOwner := ""
+        if kc := middleware.GetAuthKeyConfig(ctx); kc != nil {
+            taskOwner = kc.Name
+        }
+        s.taskRegistry.Register(taskID, taskOwner, cancel)
+        defer s.taskRegistry.Release(taskID)
+        ctx = taskCtx
+    }
     if chatReq.Stream {
-        s.handleStreamChat(ctx, w, provider, &chatReq, decision, budget, start)
+        // GW-006: parity with /v1/chat/completions stream dispatch — the
+        // global concurrent-stream cap (R10) and the per-request duration
+        // ceiling (R9) previously did not apply on the legacy surface.
+        ok, releaseSlot := s.acquireStreamSlot()
+        if !ok {
+            w.Header().Set("Content-Type", "application/json")
+            w.Header().Set("Retry-After", "2")
+            w.WriteHeader(http.StatusTooManyRequests)
+            fmt.Fprintf(w, `{"error":{"message":"concurrent stream limit reached, retry shortly","type":"rate_limit_error"}}`)
+            return
+        }
+        defer releaseSlot()
+        streamCtx, cancelDeadline := s.streamDeadline(ctx)
+        defer cancelDeadline()
+        s.handleStreamChat(streamCtx, w, provider, &chatReq, decision, budget, start)
     } else {
         // #423: propagate the no-store opt-out to the non-stream handler.
         if optsOutOfSemanticCache(r) {
