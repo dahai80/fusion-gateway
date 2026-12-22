@@ -1,7 +1,9 @@
-import { Button, Card, Col, Input, Row, Select, Space, Typography } from "antd";
-import { RotateCcw } from "lucide-react";
+import { useState } from "react";
+import { Alert, Button, Card, Col, Input, Row, Select, Space, Typography } from "antd";
+import { Download, RotateCcw } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import type { Granularity, InvestigationState, Population } from "./contracts";
+import { downloadInvestigationExport, type ExportResult } from "./export";
 import { investigationURL, parseInvestigationURL } from "./investigation";
 import { useInvestigationState } from "./useInvestigationState";
 
@@ -74,6 +76,8 @@ export default function InvestigationBar() {
     const location = useLocation();
     const navigate = useNavigate();
     const state = useInvestigationState(location.search);
+    const [exporting, setExporting] = useState(false);
+    const [exportResult, setExportResult] = useState<ExportResult | null>(null);
     const unsupported = (["is_stream", "is_success"] as const).filter((key) => state[key] !== null);
     const update = (changes: Partial<InvestigationState>) => {
         const next = { ...state, ...changes };
@@ -83,6 +87,18 @@ export default function InvestigationBar() {
         const now = new Date();
         const fresh = parseInvestigationURL("?period=24h", now);
         navigate({ pathname: location.pathname, search: `?${investigationURL(fresh)}` });
+    };
+    const exportNDJSON = async () => {
+        setExporting(true);
+        setExportResult(null);
+        try {
+            setExportResult(await downloadInvestigationExport(state));
+        } catch (error) {
+            console.error("Investigation export failed", error);
+            setExportResult({ status: "Failed", notice: "Export incomplete", error: "Download or response parsing failed" });
+        } finally {
+            setExporting(false);
+        }
     };
 
     return <Card size="small" style={{ marginBottom: 16 }}>
@@ -97,6 +113,7 @@ export default function InvestigationBar() {
                 <Col><Input aria-label="Granularity" value={state.granularity} onChange={(event) => update({ granularity: event.target.value as Granularity })} style={{ width: 110 }} /></Col>
                 <Col><Select aria-label="Population" value={state.population} onChange={(population) => update({ population })} style={{ width: 200 }} options={Object.entries(populationLabels).map(([value, label]) => ({ value, label }))} /></Col>
                 <Col><Button aria-label="Reset" icon={<RotateCcw size={14} />} onClick={reset}>Reset</Button></Col>
+                <Col><Button icon={<Download size={14} />} loading={exporting} onClick={exportNDJSON}>Export NDJSON</Button></Col>
             </Row>
             <Row gutter={[12, 12]}>
                 <Col><Input aria-label="Backend" placeholder="Backend" value={state.backend} onChange={(event) => update({ backend: event.target.value })} /></Col>
@@ -110,6 +127,7 @@ export default function InvestigationBar() {
             </Row>
             <Typography.Text type="secondary">{populationLabels[state.population]}; exact request, trace, correlation, session, API key, status, and duration filters are Explorer-only.</Typography.Text>
             {unsupported.length > 0 && <Typography.Text type="warning">Unsupported on analytical views: {unsupported.join(", ")}; these filters apply only in Explorer.</Typography.Text>}
+            {exportResult && <Alert type={exportResult.status === "Complete" ? "success" : "error"} showIcon message={exportResult.notice} description={exportResult.error} />}
         </Space>
     </Card>;
 }

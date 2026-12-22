@@ -29,6 +29,7 @@ type Service struct {
 	pricing          atomic.Pointer[pricingSnapshot]
 	persistenceStats atomic.Pointer[PersistenceStats]
 	sloConfig        atomic.Pointer[SLOConfig]
+	buildInfo        atomic.Pointer[exportBuildInfo]
 	detectorHealthMu sync.Mutex
 	detectorHealth   *SourceHealth
 }
@@ -74,22 +75,22 @@ func windowBounds(fromStr, toStr string) (from, to time.Time, err error) {
 	if fromStr != "" {
 		t, perr := time.Parse(time.RFC3339, fromStr)
 		if perr != nil {
-			return from, to, fmt.Errorf("invalid from: %w", perr)
+			return from, to, fmt.Errorf("%w: invalid from", ErrInvalidInvestigation)
 		}
 		from = t.Truncate(time.Second)
 	}
 	if toStr != "" {
 		t, perr := time.Parse(time.RFC3339, toStr)
 		if perr != nil {
-			return from, to, fmt.Errorf("invalid to: %w", perr)
+			return from, to, fmt.Errorf("%w: invalid to", ErrInvalidInvestigation)
 		}
 		to = t.Truncate(time.Second)
 	}
 	if !to.After(from) {
-		return from, to, fmt.Errorf("to must be after from")
+		return from, to, fmt.Errorf("%w: to must be after from", ErrInvalidInvestigation)
 	}
 	if to.Sub(from) > 31*24*time.Hour {
-		return from, to, fmt.Errorf("window exceeds 31 days")
+		return from, to, fmt.Errorf("%w: window exceeds 31 days", ErrInvalidInvestigation)
 	}
 	return from, to, nil
 }
@@ -104,6 +105,6 @@ func granularity(g string) (string, error) {
 	case "minute":
 		return "minute", nil
 	default:
-		return "", fmt.Errorf("invalid granularity %q (minute|hour|day)", g)
+		return "", fmt.Errorf("%w: invalid granularity %q (minute|hour|day)", ErrInvalidInvestigation, g)
 	}
 }

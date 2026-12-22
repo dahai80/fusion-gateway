@@ -73,7 +73,7 @@ func ParseInvestigation(raw Investigation, now time.Time) (Investigation, error)
 		window.Period = ""
 	}
 	if window.From == "" || window.To == "" {
-		return raw, fmt.Errorf("absolute from and to are required")
+		return raw, fmt.Errorf("%w: absolute from and to are required", ErrInvalidInvestigation)
 	}
 	from, err := time.Parse(time.RFC3339, window.From)
 	if err != nil {

@@ -608,6 +608,7 @@ func run(configPath string) error {
 			return fmt.Errorf("insights service init failed: %w", err)
 		}
 		srv.SetInsightsService(insightsSvc)
+		insightsSvc.SetBuildInfo(version, commit)
 		insightsSvc.SetPersistenceStats(newSinkPersistenceStats(sink))
 		// #564: read-time pricing for the insights aggregations, hot-reload
 		// aware (557 lesson: startup-built config features need a reload path).

@@ -33,8 +33,16 @@ func (h *Handler) InsightsAvailable() bool {
 }
 
 func (h *Handler) insightsUnavailable(w http.ResponseWriter) {
-	writeError(w, http.StatusServiceUnavailable,
-		"insights unavailable: persistence disabled or PostgreSQL not configured")
+	insights.WriteInsightsError(w, insights.ErrPersistenceUnavailable)
+}
+
+func insightsBadRequest(w http.ResponseWriter, message string) {
+	writeInsightsHandlerError(w, fmt.Errorf("%w: %s", insights.ErrInvalidInvestigation, message))
+}
+
+func writeInsightsHandlerError(w http.ResponseWriter, err error) {
+	slog.Warn("insights handler query failed", "error", err)
+	insights.WriteInsightsError(w, err)
 }
 
 // handleInsightsLatency — GET /admin/api/insights/latency
@@ -49,7 +57,7 @@ func (h *Handler) handleInsightsLatency(w http.ResponseWriter, r *http.Request) 
 	investigation, unsupported, err := investigationFromValues(q, insights.PopulationGeneration)
 	if err != nil {
 		slog.Warn("invalid latency investigation", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	if len(unsupported) > 0 {
@@ -60,7 +68,7 @@ func (h *Handler) handleInsightsLatency(w http.ResponseWriter, r *http.Request) 
 		investigation.Filters.Backend, investigation.Filters.Model, investigation.Filters.ProjectID, investigation.Window.Timezone)
 	if err != nil {
 		slog.Warn("insights latency query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -79,7 +87,7 @@ func (h *Handler) handleInsightsTimeline(w http.ResponseWriter, r *http.Request)
 	investigation, unsupported, err := investigationFromValues(q, insights.PopulationAllRequests)
 	if err != nil {
 		slog.Warn("invalid timeline investigation", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	if len(unsupported) > 0 {
@@ -89,7 +97,7 @@ func (h *Handler) handleInsightsTimeline(w http.ResponseWriter, r *http.Request)
 		investigation.Window.From, investigation.Window.To, investigation.Window.Granularity, investigation.Window.Timezone)
 	if err != nil {
 		slog.Warn("insights timeline query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -109,8 +117,7 @@ func (h *Handler) handleInsightsOverview(w http.ResponseWriter, r *http.Request)
 	resp, err := h.insights.Overview(r.Context(),
 		q.Get("from"), q.Get("to"), q.Get("granularity"), q.Get("scope"))
 	if err != nil {
-		slog.Warn("insights overview query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -131,13 +138,13 @@ func (h *Handler) handleInsightsErrors(w http.ResponseWriter, r *http.Request) {
 		q.Get("from"), q.Get("to"), q.Get("scope"), limit)
 	if err != nil {
 		slog.Warn("insights error breakdown failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	meta, err := h.insights.WindowMetadata(r.Context(), q.Get("from"), q.Get("to"), q.Get("scope"), "", len(rows), "errors")
 	if err != nil {
 		slog.Warn("insights error metadata failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"errors": rows, "total": len(rows), "meta": meta})
@@ -157,13 +164,13 @@ func (h *Handler) handleInsightsSpend(w http.ResponseWriter, r *http.Request) {
 		q.Get("from"), q.Get("to"), q.Get("scope"), limit)
 	if err != nil {
 		slog.Warn("insights spend query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	meta, err := h.insights.WindowMetadata(r.Context(), q.Get("from"), q.Get("to"), q.Get("scope"), "", len(rows), "spend")
 	if err != nil {
 		slog.Warn("insights spend metadata failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"spend": rows, "total": len(rows), "meta": meta})
@@ -184,13 +191,13 @@ func (h *Handler) handleInsightsSummary(w http.ResponseWriter, r *http.Request) 
 		q.Get("from"), q.Get("to"), q.Get("group_by"), q.Get("scope"), limit)
 	if err != nil {
 		slog.Warn("insights summary query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	meta, err := h.insights.WindowMetadata(r.Context(), q.Get("from"), q.Get("to"), q.Get("scope"), q.Get("group_by"), len(rows), "summary")
 	if err != nil {
 		slog.Warn("insights summary metadata failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"summary": rows, "total": len(rows), "group_by": q.Get("group_by"), "meta": meta})
@@ -208,7 +215,7 @@ func (h *Handler) handleInsightsRescued(w http.ResponseWriter, r *http.Request) 
 	counts, err := h.insights.Rescued(r.Context(), q.Get("from"), q.Get("to"))
 	if err != nil {
 		slog.Warn("insights rescued query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, counts)
@@ -231,7 +238,7 @@ func (h *Handler) handleInsightsCompare(w http.ResponseWriter, r *http.Request) 
 		q.Get("from"), q.Get("to"), q.Get("project_id"), inputMin, inputMax, overlap)
 	if err != nil {
 		slog.Warn("insights compare query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -245,17 +252,17 @@ func investigationFromValues(query url.Values, population insights.Population) (
 		}
 		value, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, fmt.Errorf("invalid %s: %w", name, err)
+			return nil, fmt.Errorf("%w: invalid %s", insights.ErrInvalidInvestigation, name)
 		}
 		return &value, nil
 	}
 	isStream, err := optionalBool("is_stream")
 	if err != nil {
-		return insights.Investigation{}, nil, err
+		return insights.Investigation{}, nil, fmt.Errorf("%w: %v", insights.ErrInvalidInvestigation, err)
 	}
 	isSuccess, err := optionalBool("is_success")
 	if err != nil {
-		return insights.Investigation{}, nil, err
+		return insights.Investigation{}, nil, fmt.Errorf("%w: %v", insights.ErrInvalidInvestigation, err)
 	}
 	investigation, err := insights.ParseInvestigation(insights.Investigation{
 		Window: insights.InvestigationWindow{
@@ -270,7 +277,7 @@ func investigationFromValues(query url.Values, population insights.Population) (
 		AggregationVersion: "v1",
 	}, time.Now())
 	if err != nil {
-		return insights.Investigation{}, nil, err
+		return insights.Investigation{}, nil, fmt.Errorf("%w: %v", insights.ErrInvalidInvestigation, err)
 	}
 	unsupported := map[string]bool{}
 	for _, name := range strings.Split(query.Get("unsupported_filters"), ",") {
@@ -352,13 +359,12 @@ func (h *Handler) handleInsightsSLO(w http.ResponseWriter, r *http.Request) {
 	}
 	var investigation insights.Investigation
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&investigation); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid SLO investigation body: "+err.Error())
+		writeInsightsHandlerError(w, fmt.Errorf("%w: invalid SLO investigation body", insights.ErrInvalidInvestigation))
 		return
 	}
 	response, err := h.insights.SLO(r.Context(), investigation)
 	if err != nil {
-		slog.Warn("insights SLO attainment failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
@@ -374,18 +380,17 @@ func (h *Handler) handleInsightsLogSearch(w http.ResponseWriter, r *http.Request
 	}
 	var raw map[string]any
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&raw); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid search body: "+err.Error())
+		writeInsightsHandlerError(w, fmt.Errorf("%w: invalid search body", insights.ErrInvalidInvestigation))
 		return
 	}
 	sq, err := investigationSearchQuery(raw)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, fmt.Errorf("%w: %v", insights.ErrInvalidInvestigation, err))
 		return
 	}
 	resp, err := h.insights.Search(r.Context(), sq)
 	if err != nil {
-		slog.Warn("insights log search failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -404,7 +409,7 @@ func (h *Handler) handleInsightsLogPayload(w http.ResponseWriter, r *http.Reques
 	if strings.HasSuffix(rest, "/replay") {
 		id := strings.TrimSuffix(rest, "/replay")
 		if id == "" {
-			writeError(w, http.StatusBadRequest, "missing log id")
+			insightsBadRequest(w, "missing log id")
 			return
 		}
 		h.handleInsightsLogReplay(w, r, id)
@@ -413,7 +418,7 @@ func (h *Handler) handleInsightsLogPayload(w http.ResponseWriter, r *http.Reques
 	if strings.HasSuffix(rest, "/chunks") {
 		id := strings.TrimSuffix(rest, "/chunks")
 		if id == "" {
-			writeError(w, http.StatusBadRequest, "missing log id")
+			insightsBadRequest(w, "missing log id")
 			return
 		}
 		h.handleInsightsLogChunks(w, r, id)
@@ -421,13 +426,13 @@ func (h *Handler) handleInsightsLogPayload(w http.ResponseWriter, r *http.Reques
 	}
 	id := strings.TrimSuffix(rest, "/payload")
 	if id == "" {
-		writeError(w, http.StatusBadRequest, "missing log id")
+		insightsBadRequest(w, "missing log id")
 		return
 	}
 	resp, err := h.insights.Payload(r.Context(), id)
 	if err != nil {
 		slog.Warn("insights payload fetch failed", "id", id, "error", err)
-		writeError(w, http.StatusNotFound, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	actor := "admin"
@@ -452,7 +457,7 @@ func (h *Handler) handleInsightsLogChunks(w http.ResponseWriter, r *http.Request
 	rows, err := h.insights.StreamChunks(r.Context(), id)
 	if err != nil {
 		slog.Warn("insights stream chunks fetch failed", "id", id, "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "chunks": rows})
@@ -490,7 +495,7 @@ func (h *Handler) handleInsightsEvents(w http.ResponseWriter, r *http.Request) {
 	response, err := h.insights.EventsResponse(r.Context(), q.Get("level"), q.Get("event"), limit)
 	if err != nil {
 		slog.Warn("insights events query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
@@ -508,7 +513,7 @@ func (h *Handler) handleInsightsHWSamples(w http.ResponseWriter, r *http.Request
 	investigation, _, err := investigationFromValues(q, insights.PopulationAllRequests)
 	if err != nil {
 		slog.Warn("invalid hardware investigation", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	limit := 0
@@ -517,8 +522,7 @@ func (h *Handler) handleInsightsHWSamples(w http.ResponseWriter, r *http.Request
 	}
 	response, err := h.insights.HWSamplesForInvestigation(r.Context(), investigation, limit)
 	if err != nil {
-		slog.Warn("insights hw samples query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
@@ -540,44 +544,88 @@ func (h *Handler) handleInsightsSpecSamples(w http.ResponseWriter, r *http.Reque
 	samples, err := h.insights.SpecSamples(r.Context(), limit)
 	if err != nil {
 		slog.Warn("insights spec samples query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"samples": samples, "total": len(samples)})
 }
 
-// handleInsightsExport — GET /admin/api/insights/export (#752 R4)
-// Joint traffic export: fg_request_logs rows (usage + latency + traffic
-// features) streamed as JSONL. Params: window_hours (default 24, cap 720),
-// limit (default 10000, cap 100000). Strict role — rows carry key names and
-// prompt hashes (never content).
+// handleInsightsExport accepts the exact absolute investigation over POST.
+// GET window_hours remains a compatibility adapter over the same exporter.
 func (h *Handler) handleInsightsExport(w http.ResponseWriter, r *http.Request) {
 	if h.insights == nil {
 		h.insightsUnavailable(w)
 		return
 	}
-	q := r.URL.Query()
-	windowHours, limit := 0, 0
-	if v, err := strconv.Atoi(q.Get("window_hours")); err == nil {
-		windowHours = v
-	}
-	if v, err := strconv.Atoi(q.Get("limit")); err == nil {
-		limit = v
-	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Content-Disposition", "attachment; filename=fusion-traffic-export.jsonl")
-	flusher, _ := w.(http.Flusher)
-	if flusher != nil {
-		flusher.Flush()
-	}
-	n, err := h.insights.Export(r.Context(), w, windowHours, limit)
-	if err != nil {
-		// Headers are already sent — log and stop; the partial stream is the
-		// caller's signal to retry with a narrower window.
-		slog.Error("insights export stream failed", "rows", n, "error", err)
+	var request insights.ExportRequest
+	switch r.Method {
+	case http.MethodPost:
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&request); err != nil {
+			insights.WriteInsightsError(w, fmt.Errorf("%w: invalid export body", insights.ErrInvalidInvestigation))
+			return
+		}
+	case http.MethodGet:
+		q := r.URL.Query()
+		windowHours := 24
+		if raw := q.Get("window_hours"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed <= 0 || parsed > 720 {
+				insights.WriteInsightsError(w, fmt.Errorf("%w: window_hours must be between 1 and 720", insights.ErrInvalidInvestigation))
+				return
+			}
+			windowHours = parsed
+		}
+		if raw := q.Get("limit"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil {
+				insights.WriteInsightsError(w, fmt.Errorf("%w: invalid export limit", insights.ErrInvalidInvestigation))
+				return
+			}
+			request.Limit = parsed
+		}
+		to := time.Now().UTC().Truncate(time.Second)
+		request.CompatibilityLimitations = []string{"legacy_window_hours_compatibility"}
+		request.Investigation = insights.Investigation{
+			Window: insights.InvestigationWindow{
+				From: to.Add(-time.Duration(windowHours) * time.Hour).Format(time.RFC3339),
+				To:   to.Format(time.RFC3339), Timezone: "UTC", Granularity: "hour",
+			},
+			Population: insights.PopulationAllRequests, AggregationVersion: "v1",
+		}
+	default:
+		insights.WriteInsightsError(w, &insights.InsightsHTTPError{Status: http.StatusMethodNotAllowed, Code: "method_not_allowed", Message: "export requires GET or POST"})
 		return
 	}
-	slog.Info("insights export completed", "rows", n, "window_hours", windowHours, "limit", limit)
+	stream := &countingResponseWriter{ResponseWriter: w}
+	err := h.insights.ExportInvestigation(r.Context(), stream, request)
+	if stream.wroteHeader {
+		if err != nil {
+			slog.Error("insights export failed after stream commitment", "error", err)
+		}
+		return
+	}
+	if err != nil {
+		w.Header().Del("Content-Type")
+		w.Header().Del("Content-Disposition")
+		writeInsightsHandlerError(w, err)
+		return
+	}
+	slog.Info("insights export completed", "method", r.Method, "limit", request.Limit)
+}
+
+type countingResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *countingResponseWriter) WriteHeader(status int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *countingResponseWriter) Write(data []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(data)
 }
 
 // SetEventRecorder wires the fg_gateway_events audit sink for anomaly
@@ -611,7 +659,7 @@ func (h *Handler) handleAnomaliesList(w http.ResponseWriter, r *http.Request) {
 	investigation, unsupported, err := investigationFromValues(q, insights.PopulationAllRequests)
 	if err != nil {
 		slog.Warn("invalid anomaly investigation", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	if len(unsupported) > 0 {
@@ -626,8 +674,7 @@ func (h *Handler) handleAnomaliesList(w http.ResponseWriter, r *http.Request) {
 		Backend: investigation.Filters.Backend, Limit: limit,
 	})
 	if err != nil {
-		slog.Warn("anomalies list query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -677,7 +724,7 @@ func (h *Handler) handleAnomalyByID(w http.ResponseWriter, r *http.Request) {
 		a, err := h.insights.AckAnomaly(r.Context(), id, actor)
 		if err != nil {
 			slog.Warn("anomaly ack failed", "id", id, "error", err)
-			writeError(w, http.StatusNotFound, err.Error())
+			writeInsightsHandlerError(w, err)
 			return
 		}
 		h.auditEvent("info", "anomaly_acked", map[string]any{
@@ -705,7 +752,7 @@ func (h *Handler) handleAnomalyByID(w http.ResponseWriter, r *http.Request) {
 		a, err := h.insights.MuteAnomaly(r.Context(), id, until)
 		if err != nil {
 			slog.Warn("anomaly mute failed", "id", id, "error", err)
-			writeError(w, http.StatusNotFound, err.Error())
+			writeInsightsHandlerError(w, err)
 			return
 		}
 		h.auditEvent("info", "anomaly_muted", map[string]any{
@@ -733,7 +780,7 @@ func (h *Handler) handleOptimizationFindingsList(w http.ResponseWriter, r *http.
 	investigation, unsupported, err := investigationFromValues(q, insights.PopulationGeneration)
 	if err != nil {
 		slog.Warn("invalid optimization investigation", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	if len(unsupported) > 0 {
@@ -746,7 +793,7 @@ func (h *Handler) handleOptimizationFindingsList(w http.ResponseWriter, r *http.
 	resp, err := h.insights.FindingsForInvestigation(r.Context(), investigation, q.Get("status"), q.Get("rule"), limit)
 	if err != nil {
 		slog.Warn("optimization findings query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -781,7 +828,7 @@ func (h *Handler) handleOptimizationFindingByID(w http.ResponseWriter, r *http.R
 	}
 	f, err := h.insights.FindingByID(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	actor := "admin"
@@ -881,7 +928,7 @@ func (h *Handler) handleReportsList(w http.ResponseWriter, r *http.Request) {
 	reports, err := h.insights.Reports(r.Context(), q.Get("period"), limit)
 	if err != nil {
 		slog.Warn("reports list query failed", "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"reports": reports, "total": len(reports)})
@@ -911,7 +958,7 @@ func (h *Handler) handleReportByID(w http.ResponseWriter, r *http.Request) {
 	rep, err := h.insights.ReportByID(r.Context(), id)
 	if err != nil {
 		slog.Warn("report fetch failed", "id", id, "error", err)
-		writeError(w, http.StatusNotFound, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
@@ -945,7 +992,7 @@ func (h *Handler) handleReportGenerate(w http.ResponseWriter, r *http.Request) {
 	rep, err := h.insights.GenerateReport(r.Context(), req.Period)
 	if err != nil {
 		slog.Warn("report generation failed", "period", req.Period, "error", err)
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeInsightsHandlerError(w, err)
 		return
 	}
 	// Same file copy the worker pass makes, so a forced report lands on disk

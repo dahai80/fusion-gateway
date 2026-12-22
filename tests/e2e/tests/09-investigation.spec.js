@@ -64,6 +64,72 @@ test.describe('confirmed replay', () => {
 test.describe('investigation: shared state across views', () => {
     test.skip(!RUN, 'set FG_BASE and FG_CONFIG to run the live investigation E2E');
 
+    test('export reproduces absolute investigation metadata and honest terminal state', async ({ page }) => {
+        const { token } = await login(page);
+        const api = adminApi(page, token);
+        const now = new Date();
+        const from = new Date(now.getTime() - 24 * 3600 * 1000);
+        const body = {
+            investigation: {
+                window: { from: from.toISOString(), to: now.toISOString(), timezone: 'UTC', granularity: 'hour' },
+                population: 'all_requests',
+                filters: { project_id: '', backend: '', backend_type: '', model: '', endpoint: '', scenario: '', is_stream: null, is_success: null },
+                aggregation_version: 'v1',
+            },
+            filters: {}, limit: 10000,
+        };
+        const response = await api('POST', '/insights/export', body);
+        expect(response.status()).toBe(200);
+        expect(response.headers()['content-type']).toContain('application/x-ndjson');
+        const text = await response.text();
+        const records = text.trim().split('\n').map((line) => JSON.parse(line));
+        const metadata = records[0];
+        const terminal = records.at(-1);
+        expect(metadata.record_type).toBe('metadata');
+        expect(metadata.version).toBe('fusion.gateway.investigation-export.v1');
+        expect(metadata.investigation.window.from).toBe(from.toISOString());
+        expect(metadata.investigation.window.to).toBe(now.toISOString());
+        expect(metadata.investigation.population).toBe('all_requests');
+        expect(metadata.aggregation_version).toBe('v1');
+        expect(metadata.comparison_mode).toBe('observational');
+        expect(metadata).toHaveProperty('recorded_cost');
+        expect(metadata).toHaveProperty('current_price_estimate');
+        expect(metadata.recorded_cost).not.toBe(metadata.current_price_estimate);
+        expect(terminal.record_type).toBe('terminal');
+        expect(['complete', 'failed']).toContain(terminal.outcome);
+        expect(terminal.rows_written).toBe(records.filter((record) => record.record_type === 'row').length);
+        if (metadata.coverage.truncated) {
+            expect(metadata.coverage.limitations).toContain('row_cap_oldest_matching_rows');
+            expect(metadata.coverage.returned_rows).toBeLessThan(metadata.coverage.total_rows);
+        }
+        expect(text).not.toMatch(/req_body|resp_body|password|authorization|api_key|postgres:\/\//i);
+        for (const row of records.filter((record) => record.record_type === 'row')) {
+            expect(row).not.toHaveProperty('current_price_estimate');
+            expect(row).toHaveProperty('cost');
+        }
+    });
+
+    test('capacity reports hardware coverage without fabricating samples', async ({ page }) => {
+        const { token } = await login(page);
+        const api = adminApi(page, token);
+        const now = new Date();
+        const from = new Date(now.getTime() - 24 * 3600 * 1000);
+        const response = await api('GET', `/insights/hw-samples?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(now.toISOString())}&limit=1`);
+        expect(response.status()).toBe(200);
+        const report = await response.json();
+        expect(report.meta.coverage).toHaveProperty('limitations');
+        expect(report.meta.coverage).toHaveProperty('returned_rows');
+        expect(report.meta.coverage).toHaveProperty('total_rows');
+        const params = new URLSearchParams({ from: from.toISOString(), to: now.toISOString(), timezone: 'UTC', granularity: 'hour', population: 'all_requests' });
+        await openAsAdmin(page, token, `/admin/insights/capacity?${params.toString()}`);
+        await expect(page.getByText('Hardware capacity', { exact: true })).toBeVisible({ timeout: 30_000 });
+        if ((report.samples || []).length === 0 && (report.collection_errors || []).length === 0) {
+            await expect(page.getByText('No hardware samples', { exact: true })).toBeVisible();
+        } else {
+            await expect(page.getByText(/\d+ of \d+ samples/)).toBeVisible();
+        }
+    });
+
     test('absolute window and stream=false filter survive Explorer -> Latency', async ({ page }) => {
         const { token } = await login(page);
         const api = adminApi(page, token);
