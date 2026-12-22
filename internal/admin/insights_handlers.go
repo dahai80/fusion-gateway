@@ -498,18 +498,24 @@ func (h *Handler) handleInsightsEvents(w http.ResponseWriter, r *http.Request) {
 
 // handleInsightsHWSamples — GET /admin/api/insights/hw-samples
 // Hardware snapshot series for the dashboard HW overlay (plan §14).
-// Params: from, to, limit.
+// Params: from, to, timezone, granularity, limit.
 func (h *Handler) handleInsightsHWSamples(w http.ResponseWriter, r *http.Request) {
 	if h.insights == nil {
 		h.insightsUnavailable(w)
 		return
 	}
 	q := r.URL.Query()
+	investigation, _, err := investigationFromValues(q, insights.PopulationAllRequests)
+	if err != nil {
+		slog.Warn("invalid hardware investigation", "error", err)
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	limit := 0
 	if v, err := strconv.Atoi(q.Get("limit")); err == nil {
 		limit = v
 	}
-	response, err := h.insights.HWSamplesResponse(r.Context(), q.Get("from"), q.Get("to"), limit)
+	response, err := h.insights.HWSamplesForInvestigation(r.Context(), investigation, limit)
 	if err != nil {
 		slog.Warn("insights hw samples query failed", "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())

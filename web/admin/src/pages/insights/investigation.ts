@@ -85,7 +85,6 @@ export function viewInvestigationParams(state: InvestigationState, view: Investi
     const query = investigationQueryParams(state);
     query.population = viewPopulations[view];
     if (view === "capacityHeatmap") {
-        query.timezone = "UTC";
         query.granularity = "hour";
     }
     const unsupported: string[] = [];

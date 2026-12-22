@@ -22,7 +22,8 @@ type Service struct {
 	pool *pgxpool.Pool
 	// reportDir is the file-copy destination registered by
 	// StartReportsWorker (before serving); WriteReportFile no-ops on empty.
-	reportDir string
+	reportDir      string
+	reportExecutor reportSectionExecutor
 	// pricing holds the atomic read-time pricing snapshot (#564), swapped by
 	// SetPricing on startup and config hot reload.
 	pricing          atomic.Pointer[pricingSnapshot]

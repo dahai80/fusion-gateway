@@ -72,7 +72,7 @@ describe("InvestigationBar", () => {
     it("marks the exact Capacity heatmap window and keeps request filters explicit", () => {
         const state = parseInvestigationURL("?from=2026-12-01T00%3A00%3A00Z&to=2026-12-08T00%3A00%3A00Z&timezone=America%2FNew_York&population=streaming_generation&backend=mlx-a");
         expect(viewInvestigationParams(state, "capacityHeatmap")).toMatchObject({
-            from: "2026-12-01T00:00:00Z", to: "2026-12-08T00:00:00Z", timezone: "UTC",
+            from: "2026-12-01T00:00:00Z", to: "2026-12-08T00:00:00Z", timezone: "America/New_York",
             granularity: "hour", population: "generation", backend: "mlx-a",
         });
     });

@@ -38,6 +38,11 @@ export interface SourceStatus {
     message?: string;
 }
 
+export interface TimeInterval {
+    from: string;
+    to: string;
+}
+
 export interface Coverage {
     returned_rows: number;
     total_rows: number | null;

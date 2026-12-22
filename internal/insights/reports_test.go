@@ -84,8 +84,8 @@ func reportCostPointer(value float64) *float64 {
 
 func TestRenderReport_Sections(t *testing.T) {
 	d := &reportData{
-		Cur:  totalsRow{Requests: 1200, SuccessPct: 98.5, TTFTP95: 850},
-		Prev: totalsRow{Requests: 1000, SuccessPct: 99.1, TTFTP95: 1000},
+		Cur:  totalsRow{Requests: intPointer(1200), SuccessPct: reportCostPointer(98.5), TTFTP95: reportCostPointer(850)},
+		Prev: totalsRow{Requests: intPointer(1000), SuccessPct: reportCostPointer(99.1), TTFTP95: reportCostPointer(1000)},
 		WorstModels: []worstModelRow{
 			{Model: "glm-5", N: 400, P95: 2100},
 			{Model: "qwen3.5-4b", N: 300, P95: 900},
@@ -110,7 +110,7 @@ func TestRenderReport_Sections(t *testing.T) {
 	for _, want := range []string{
 		"# Fusion Gateway Daily Report",
 		"Requests: **1200** (vs previous +20.0%)",
-		"Success rate: **98.50%** (-0.60 pp)",
+		"Success rate: **98.50%** (vs previous -0.60 pp)",
 		"Global TTFT P95: **850 ms** (vs previous -15.0%)",
 		"| glm-5 | 400 | 2100 |",
 		"Open anomalies now: **3**",
@@ -128,13 +128,22 @@ func TestRenderReport_Sections(t *testing.T) {
 	}
 }
 
+func TestRenderReport_NullablePreviousTotals(t *testing.T) {
+	d := &reportData{Cur: totalsRow{Requests: intPointer(0), SuccessPct: reportCostPointer(0)}}
+	out := renderReport("daily", reportNow, reportNow.Add(24*time.Hour), d)
+	for _, want := range []string{"Requests: **0** (vs previous n/a)", "Success rate: **0.00%** (vs previous n/a)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("nullable previous totals missing %q\n---\n%s", want, out)
+		}
+	}
+}
+
 func TestRenderReport_EmptyData(t *testing.T) {
 	out := renderReport("weekly", reportNow, reportNow.Add(7*24*time.Hour), &reportData{})
 	for _, want := range []string{
 		"No model reached 10 generation samples",
 		"No anomalies detected in this window",
 		"No optimization findings in this window",
-		"vs previous n/a",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("empty report missing %q\n---\n%s", want, out)

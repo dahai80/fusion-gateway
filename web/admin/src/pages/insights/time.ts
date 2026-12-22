@@ -5,6 +5,15 @@ export const bucketDurationMS = (granularity: string): number => {
     throw new Error(`Unsupported granularity: ${granularity}`);
 };
 
+function fixedOffsetDate(timestamp: string, timezone: string): string | null {
+    if (!/^[+-]\d{2}:\d{2}$/.test(timezone)) return null;
+    const hours = Number(timezone.slice(1, 3));
+    const minutes = Number(timezone.slice(4, 6));
+    if (hours > 23 || minutes > 59) throw new Error(`Invalid fixed-offset timezone: ${timezone}`);
+    const offset = (timezone[0] === "+" ? 1 : -1) * (hours * 60 + minutes) * 60_000;
+    return new Date(new Date(timestamp).getTime() + offset).toISOString();
+}
+
 interface DateParts {
     year: number;
     month: number;
@@ -15,6 +24,8 @@ interface DateParts {
 }
 
 function partsAt(timestamp: string, timezone: string): DateParts {
+    const fixed = fixedOffsetDate(timestamp, timezone);
+    if (fixed !== null) return partsAt(fixed, "UTC");
     const values: Record<string, number> = {};
     const parts = new Intl.DateTimeFormat("en-US", {
         timeZone: timezone,
@@ -53,8 +64,8 @@ function localPrefix(parts: DateParts, granularity: string): string {
 
 export function bucketKey(timestamp: string, timezone: string, granularity: string): string {
     if (Number.isNaN(new Date(timestamp).getTime())) throw new Error(`Invalid timestamp: ${timestamp}`);
-    if (timezone === "UTC") {
-        const date = new Date(timestamp);
+    if (timezone === "UTC" || /^[+-]\d{2}:\d{2}$/.test(timezone)) {
+        const date = new Date(fixedOffsetDate(timestamp, timezone) || timestamp);
         const utc = {
             year: date.getUTCFullYear(),
             month: date.getUTCMonth() + 1,

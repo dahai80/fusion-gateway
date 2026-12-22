@@ -1,4 +1,4 @@
-import { Button, Card, Typography, Tooltip } from "antd";
+import { Button, Card, Typography, Tooltip, Alert, Tag } from "antd";
 import { useLocation } from "react-router-dom";
 import {
     ComposedChart,
@@ -13,7 +13,8 @@ import {
 import InvestigationBar, { DrilldownLink, capacityRequestDrilldown } from "./InvestigationBar";
 import { viewInvestigationParams } from "./investigation";
 import { useInvestigationState } from "./useInvestigationState";
-import type { ResponseMeta } from "./contracts";
+import type { ResponseMeta, TimeInterval } from "./contracts";
+import { bucketKey } from "./time";
 import PanelBoundary from "./PanelBoundary";
 import useInsightsQuery from "./useInsightsQuery";
 
@@ -41,6 +42,7 @@ interface HWSample {
 
 interface HWResponse {
     samples: HWSample[];
+    collection_errors: TimeInterval[];
     meta: ResponseMeta;
 }
 
@@ -54,26 +56,26 @@ const heatColor = (v: number, max: number): string => {
     return `rgba(59, 76, 222, ${alpha.toFixed(2)})`;
 };
 
-export const heatmapCounts = (buckets: LatencyBucket[]): Map<string, number> => {
+export const heatmapCounts = (buckets: LatencyBucket[], timezone = "UTC"): Map<string, number> => {
     const counts = new Map<string, number>();
     for (const bucket of buckets) {
-        const at = new Date(bucket.bucket);
-        counts.set(`${at.toISOString().slice(0, 10)}T${at.getUTCHours()}`, bucket.requests);
+        const key = bucketKey(bucket.bucket, timezone, "hour");
+        const date = key.slice(0, 10);
+        const hour = Number(key.slice(11, 13));
+        counts.set(`${date}T${hour}`, bucket.requests);
     }
     return counts;
 };
 
-export const heatmapDays = (buckets: LatencyBucket[], investigationTo: string): string[] => {
-    const lastBucket = buckets.length > 0 ? buckets[buckets.length - 1].bucket : investigationTo;
-    const lastDay = new Date(lastBucket).getTime();
-    return Array.from({ length: DAYS }, (_, index) => new Date(lastDay - (DAYS - 1 - index) * 24 * 3600 * 1000).toISOString().slice(0, 10));
+export const heatmapDays = (_buckets: LatencyBucket[], investigationTo: string, timezone = "UTC"): string[] => {
+    return Array.from({ length: DAYS }, (_, index) => bucketKey(new Date(new Date(investigationTo).getTime() - (DAYS - 1 - index) * 24 * 3600 * 1000).toISOString(), timezone, "day"));
 };
 
 export default function Capacity() {
     const location = useLocation();
     const investigationState = useInvestigationState(location.search);
     const latencyParams = viewInvestigationParams(investigationState, "capacityHeatmap");
-    const hardwareParams = { from: investigationState.from, to: investigationState.to, limit: 10000 };
+    const hardwareParams = { from: investigationState.from, to: investigationState.to, timezone: investigationState.timezone, granularity: "hour", aggregation_version: investigationState.aggregation_version, limit: 10000 };
     const latencyQuery = useInsightsQuery<LatencyResponse>({
         path: "/insights/latency",
         params: latencyParams,
@@ -85,8 +87,8 @@ export default function Capacity() {
         key: JSON.stringify(hardwareParams),
     });
     const buckets = latencyQuery.state.data?.series || [];
-    const counts = heatmapCounts(buckets);
-    const days = heatmapDays(buckets, investigationState.to);
+    const counts = heatmapCounts(buckets, investigationState.timezone);
+    const days = heatmapDays(buckets, investigationState.to, investigationState.timezone);
     const maxCell = Math.max(0, ...Array.from(counts.values()));
     const hwData = (hardwareQuery.state.data?.samples || []).map((sample) => ({
         ...sample,
@@ -95,6 +97,11 @@ export default function Capacity() {
         mlx_mem_pct: Math.round(sample.mlx_mem_ratio * 1000) / 10,
         gpu_util_pct: Math.round(sample.gpu_util * 1000) / 10,
     }));
+    const hardwareResponse = hardwareQuery.state.data;
+    const hardwareCoverage = hardwareResponse?.meta.coverage;
+    const hardwareTotal = hardwareCoverage?.total_rows ?? hardwareResponse?.samples.length ?? 0;
+    const hardwareReturned = hardwareCoverage?.returned_rows ?? hardwareResponse?.samples.length ?? 0;
+    const hardwareErrors = hardwareResponse?.collection_errors || [];
 
     return (
         <div>
@@ -103,7 +110,7 @@ export default function Capacity() {
                 <Button onClick={() => { latencyQuery.refresh(); hardwareQuery.refresh(); }}>Refresh</Button>
             </div>
             <InvestigationBar />
-            <Typography.Text type="secondary">Heatmap is fixed to UTC hourly generation buckets over seven days. Hardware samples use the exact shared window and are not request-filtered.</Typography.Text>
+            <Typography.Text type="secondary">Hourly generation buckets over seven days use the selected investigation timezone: {investigationState.timezone}. Hardware samples use the exact shared window and are not request-filtered.</Typography.Text>
             <div style={{ margin: "12px 0" }}><DrilldownLink {...capacityRequestDrilldown(investigationState)} /></div>
             <PanelBoundary state={latencyQuery.state} meta={latencyQuery.meta} title="Request Volume Heatmap (24h × 7d)">
                 {() => (
@@ -112,7 +119,7 @@ export default function Capacity() {
                             <table style={{ borderCollapse: "collapse", fontSize: 11 }}>
                                 <thead>
                                     <tr>
-                                        <th style={{ padding: "2px 8px", textAlign: "right" }}>day (UTC)</th>
+                                        <th style={{ padding: "2px 8px", textAlign: "right" }}>day ({investigationState.timezone})</th>
                                         {Array.from({ length: HOURS }, (_, hour) => (
                                             <th key={hour} style={{ padding: 2, fontWeight: hour % 6 === 0 ? 600 : 400 }}>{hour}</th>
                                         ))}
@@ -126,7 +133,7 @@ export default function Capacity() {
                                                 const value = counts.get(`${day}T${hour}`) || 0;
                                                 return (
                                                     <td key={hour} style={{ padding: 1 }}>
-                                                        <Tooltip title={`${day} ${String(hour).padStart(2, "0")}:00 UTC — ${value} requests`}>
+                                                        <Tooltip title={`${day} ${String(hour).padStart(2, "0")}:00 ${investigationState.timezone} — ${value} requests`}>
                                                             <div style={{ width: 18, height: 18, borderRadius: 3, background: heatColor(value, maxCell) }} />
                                                         </Tooltip>
                                                     </td>
@@ -143,6 +150,24 @@ export default function Capacity() {
             <PanelBoundary state={hardwareQuery.state} meta={hardwareQuery.meta} title="Hardware Capacity evidence">
                 {() => (
                     <Card title="Hardware Capacity (memory / GPU / loaded models)">
+                        {hardwareQuery.state.error && <Alert type="error" showIcon message="Hardware refresh failed; previous evidence is retained" description={hardwareQuery.state.error} style={{ marginBottom: 12 }} />}
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}>
+                            <Tag>{hardwareReturned} of {hardwareTotal} samples</Tag>
+                            {hardwareCoverage?.truncated && <Tag color="warning">Truncated</Tag>}
+                            <Typography.Text type="secondary">Collection gaps: {hardwareCoverage?.collection_error_intervals ?? hardwareErrors.length}</Typography.Text>
+                        </div>
+                        {hardwareErrors.length > 0 && (
+                            <Alert
+                                type="warning"
+                                showIcon
+                                message={`Known collection gaps: ${hardwareErrors.map((interval) => `${interval.from} to ${interval.to}`).join(", ")}`}
+                                style={{ marginBottom: 12 }}
+                            />
+                        )}
+                        {(hardwareCoverage?.limitations || []).map((limitation) => <Typography.Paragraph key={limitation} type="secondary">{limitation}</Typography.Paragraph>)}
+                        {hardwareReturned === 0 && hardwareTotal === 0 ? (
+                            <Alert type="info" showIcon message="No hardware samples" description="No hardware samples were persisted in this window." />
+                        ) : (
                         <ResponsiveContainer width="100%" height={340}>
                             <ComposedChart data={hwData}>
                                 <CartesianGrid strokeDasharray="3 3" />
@@ -157,6 +182,7 @@ export default function Capacity() {
                                 <Line yAxisId="right" type="stepAfter" dataKey="loaded_models" name="loaded models" stroke="CHART.warning" strokeWidth={1.5} dot={false} />
                             </ComposedChart>
                         </ResponsiveContainer>
+                        )}
                     </Card>
                 )}
             </PanelBoundary>

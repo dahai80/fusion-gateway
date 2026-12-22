@@ -228,6 +228,12 @@ ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS fallback_used boolean NOT N
 -- /metrics series (dspark_serve_* / inkling2_serve_*). jsonb map of
 -- metric-name -> summed value; NULL when spec decoding is inactive.
 ALTER TABLE fg_hw_samples ADD COLUMN IF NOT EXISTS spec_metrics jsonb;
+
+-- Partial report evidence is additive; legacy rows retain their Markdown.
+ALTER TABLE fg_reports ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'current';
+ALTER TABLE fg_reports ADD COLUMN IF NOT EXISTS sections jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE fg_reports ADD COLUMN IF NOT EXISTS coverage jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE fg_reports ADD COLUMN IF NOT EXISTS meta jsonb NOT NULL DEFAULT '{}'::jsonb;
 `
 
 // newCopyWriter connects the pool and provisions the schema.

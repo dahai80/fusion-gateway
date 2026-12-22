@@ -109,6 +109,7 @@ func TestInsightsInvestigationAnalyticalHandlersRejectInvalidBeforeQuery(t *test
 	}{
 		{"latency", "/admin/api/insights/latency", (&Handler{insights: &insights.Service{}}).handleInsightsLatency},
 		{"timeline", "/admin/api/insights/timeline", (&Handler{insights: &insights.Service{}}).handleInsightsTimeline},
+		{"hardware", "/admin/api/insights/hw-samples", (&Handler{insights: &insights.Service{}}).handleInsightsHWSamples},
 		{"anomalies", "/admin/api/anomalies", (&Handler{insights: &insights.Service{}}).handleAnomaliesList},
 		{"findings", "/admin/api/optimization/findings", (&Handler{insights: &insights.Service{}}).handleOptimizationFindingsList},
 	}

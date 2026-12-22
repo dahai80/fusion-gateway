@@ -1,7 +1,14 @@
 import { useState, useEffect, useCallback } from "react";
-import { Card, Typography, Select, Table, Tag, Button, Popconfirm, Modal, message } from "antd";
+import { Card, Typography, Select, Table, Tag, Button, Popconfirm, Modal, Alert, message } from "antd";
 import client from "../../api/client";
+import type { Coverage, ResponseMeta } from "./contracts";
 import { isUnavailable, UnavailableAlert } from "./shared";
+
+interface ReportSection {
+    name: string;
+    status: string;
+    error?: string;
+}
 
 const { Title } = Typography;
 
@@ -13,6 +20,10 @@ interface ReportRow {
     created_at: string;
     content_bytes: number;
     content_md?: string;
+    status: "current" | "partial";
+    sections: ReportSection[];
+    coverage: Coverage;
+    meta?: ResponseMeta;
 }
 
 export default function Reports() {
@@ -23,6 +34,7 @@ export default function Reports() {
     const [period, setPeriod] = useState("");
     const [generating, setGenerating] = useState("");
     const [detail, setDetail] = useState<ReportRow | null>(null);
+    const [detailError, setDetailError] = useState("");
 
     const fetchReports = useCallback(async () => {
         setLoading(true);
@@ -58,11 +70,15 @@ export default function Reports() {
     };
 
     const viewReport = async (r: ReportRow) => {
+        setDetailError("");
         try {
             const res = await client.get(`/reports/${r.id}`);
             setDetail(res.data);
-        } catch {
-            messageApi.error("failed to load report");
+        } catch (err) {
+            const reason = (err as { response?: { data?: { error?: string } } })?.response?.data?.error
+                || (err instanceof Error ? err.message : "failed to load report");
+            setDetailError(reason);
+            if (!detail) messageApi.error(reason);
         }
     };
 
@@ -117,6 +133,12 @@ export default function Reports() {
                             width: 100,
                             render: (v: string) => <Tag color={v === "daily" ? "blue" : "purple"}>{v}</Tag>,
                         },
+                        {
+                            title: "Status",
+                            dataIndex: "status",
+                            width: 100,
+                            render: (v: string) => <Tag color={v === "partial" ? "warning" : "success"}>{v === "partial" ? "Partial" : "Current"}</Tag>,
+                        },
                         { title: "Window", width: 240, render: (_v: unknown, r: ReportRow) => `${r.range_start.slice(0, 10)} → ${r.range_end.slice(0, 10)}` },
                         { title: "Created", dataIndex: "created_at", width: 180, render: (v: string) => v.replace("T", " ").slice(0, 19) },
                         { title: "Size", dataIndex: "content_bytes", width: 100, render: (v: number) => `${v} B` },
@@ -134,10 +156,26 @@ export default function Reports() {
             <Modal
                 open={!!detail}
                 title={detail ? `${detail.period} report — ${detail.range_start.slice(0, 10)}` : ""}
-                onCancel={() => setDetail(null)}
+                onCancel={() => { setDetail(null); setDetailError(""); }}
                 footer={null}
                 width={800}
             >
+                {detailError && <Alert type="error" showIcon message="Report detail failed; previous evidence is retained" description={detailError} style={{ marginBottom: 12 }} />}
+                {detail?.status === "partial" && (
+                    <Alert
+                        type="warning"
+                        showIcon
+                        message="Partial report: unavailable sections are not treated as zero or healthy"
+                        description={(
+                            <ul>
+                                {(detail.sections || []).filter((section) => section.status !== "current").map((section) => (
+                                    <li key={section.name}><strong>{section.name}</strong>: {section.status}{section.error ? ` — ${section.error}` : ""}</li>
+                                ))}
+                            </ul>
+                        )}
+                        style={{ marginBottom: 12 }}
+                    />
+                )}
                 <pre style={{ maxHeight: 600, overflow: "auto", fontSize: 12, whiteSpace: "pre-wrap" }}>
                     {detail?.content_md || ""}
                 </pre>

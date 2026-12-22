@@ -25,9 +25,93 @@ type EventsResponse struct {
 }
 
 type HWSamplesResponse struct {
-	Samples []HWSampleRow `json:"samples"`
-	Total   int           `json:"total"`
-	Meta    ResponseMeta  `json:"meta"`
+	Samples          []HWSampleRow  `json:"samples"`
+	Total            int            `json:"total"`
+	CollectionErrors []TimeInterval `json:"collection_errors"`
+	Meta             ResponseMeta   `json:"meta"`
+}
+
+func (s *Service) HWSamplesForInvestigation(ctx context.Context, raw Investigation, limit int) (*HWSamplesResponse, error) {
+	investigation, err := ParseInvestigation(raw, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	from, _ := time.Parse(time.RFC3339, investigation.Window.From)
+	to, _ := time.Parse(time.RFC3339, investigation.Window.To)
+	response := &HWSamplesResponse{Samples: []HWSampleRow{}, CollectionErrors: []TimeInterval{}, Meta: s.responseMeta(investigation, 0, nil, nil, nil, hardwareSourceStatuses(0))}
+	if limit <= 0 {
+		limit = 2880
+	}
+	if limit > 10000 {
+		limit = 10000
+	}
+	var total int64
+	var watermark *time.Time
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*), max(ts) FROM fg_hw_samples WHERE ts >= $1 AND ts < $2`, from, to).Scan(&total, &watermark); err != nil {
+		response.Meta.Sources = []SourceStatus{{Name: "hardware", Status: "failed", Message: "hardware coverage query failed"}}
+		return response, fmt.Errorf("hw samples coverage query: %w", err)
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT ts, sys_mem_ratio, mlx_mem_ratio, swap_page_rate, gpu_util,
+                loaded_models, collection_error
+         FROM fg_hw_samples
+         WHERE ts >= $1 AND ts < $2
+         ORDER BY ts ASC
+         LIMIT $3`, from, to, limit)
+	if err != nil {
+		response.Meta.Sources = []SourceStatus{{Name: "hardware", Status: "failed", Message: "hardware samples query failed"}}
+		return response, fmt.Errorf("hw samples query: %w", err)
+	}
+	for rows.Next() {
+		var sample HWSampleRow
+		if err := rows.Scan(&sample.TS, &sample.SysMemRatio, &sample.MlxMemRatio, &sample.SwapPageRate,
+			&sample.GpuUtil, &sample.LoadedModels, &sample.CollectionError); err != nil {
+			rows.Close()
+			response.Meta.Sources = []SourceStatus{{Name: "hardware", Status: "failed", Message: "hardware samples scan failed"}}
+			return response, fmt.Errorf("hw samples scan: %w", err)
+		}
+		sample.TS = sample.TS.UTC()
+		response.Samples = append(response.Samples, sample)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		response.Meta.Sources = []SourceStatus{{Name: "hardware", Status: "failed", Message: "hardware samples query failed"}}
+		return response, fmt.Errorf("hw samples query: %w", err)
+	}
+	rows.Close()
+	errorRows, err := s.pool.Query(ctx,
+		`SELECT ts FROM fg_hw_samples WHERE ts >= $1 AND ts < $2 AND collection_error ORDER BY ts ASC LIMIT 10000`, from, to)
+	if err != nil {
+		response.Meta.Sources = []SourceStatus{{Name: "hardware", Status: "failed", Message: "hardware collection-gap query failed"}}
+		return response, fmt.Errorf("hw collection errors query: %w", err)
+	}
+	for errorRows.Next() {
+		var at time.Time
+		if err := errorRows.Scan(&at); err != nil {
+			errorRows.Close()
+			response.Meta.Sources = []SourceStatus{{Name: "hardware", Status: "failed", Message: "hardware collection-gap scan failed"}}
+			return response, fmt.Errorf("hw collection errors scan: %w", err)
+		}
+		response.CollectionErrors = append(response.CollectionErrors, TimeInterval{From: at.UTC(), To: at.UTC().Add(time.Second)})
+	}
+	if err := errorRows.Err(); err != nil {
+		errorRows.Close()
+		response.Meta.Sources = []SourceStatus{{Name: "hardware", Status: "failed", Message: "hardware collection-gap query failed"}}
+		return response, fmt.Errorf("hw collection errors query: %w", err)
+	}
+	errorRows.Close()
+	var earliest, latest *time.Time
+	if len(response.Samples) > 0 {
+		earliest, latest = &response.Samples[0].TS, &response.Samples[len(response.Samples)-1].TS
+	}
+	response.Total = len(response.Samples)
+	response.Meta = s.responseMeta(investigation, int64(len(response.Samples)), earliest, latest, watermark, hardwareSourceStatuses(int64(len(response.Samples))))
+	response.Meta.Coverage = BuildCoverage(int64(len(response.Samples)), total, total > int64(len(response.Samples)), earliest, latest, watermark, nil, response.CollectionErrors, nil)
+	if response.Meta.Coverage.Truncated {
+		response.Meta.Coverage.Limitations = append(response.Meta.Coverage.Limitations, "hardware samples are the oldest capped prefix; later samples are omitted")
+	}
+	return response, nil
 }
 
 // Events lists the structured gateway event stream, newest first. level and
@@ -144,13 +228,5 @@ func (s *Service) HWSamplesResponse(ctx context.Context, fromStr, toStr string, 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.HWSamples(ctx, fromStr, toStr, limit)
-	if err != nil {
-		return nil, err
-	}
-	var earliest, latest *time.Time
-	if len(rows) > 0 {
-		earliest, latest = &rows[0].TS, &rows[len(rows)-1].TS
-	}
-	return &HWSamplesResponse{Samples: rows, Total: len(rows), Meta: s.responseMeta(investigationFor(from, to, "UTC", "", PopulationAllRequests, InvestigationFilters{}), int64(len(rows)), earliest, latest, latest, hardwareSourceStatuses(int64(len(rows))))}, nil
+	return s.HWSamplesForInvestigation(ctx, investigationFor(from, to, "UTC", "", PopulationAllRequests, InvestigationFilters{}), limit)
 }
