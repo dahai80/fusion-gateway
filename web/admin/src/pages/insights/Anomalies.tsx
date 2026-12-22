@@ -16,6 +16,7 @@ import client from "../../api/client";
 import { isUnavailable, UnavailableAlert } from "./shared";
 import InvestigationBar from "./InvestigationBar";
 import { useInvestigationState } from "./useInvestigationState";
+import { investigationQueryParams } from "./investigation";
 
 const { Title } = Typography;
 
@@ -58,6 +59,11 @@ export default function Anomalies() {
     const [timelineLoading, setTimelineLoading] = useState(true);
     const location = useLocation();
     const investigation = useInvestigationState(location.search);
+    const shared = investigationQueryParams(investigation);
+    const supported = ["from", "to", "timezone", "granularity", "population", "aggregation_version", "backend"];
+    const unsupported = Object.keys(shared).filter((name) => !supported.includes(name));
+    const anomalyParams = Object.fromEntries(Object.entries(shared).filter(([name]) => supported.includes(name)));
+    if (unsupported.length > 0) anomalyParams.unsupported_filters = unsupported.join(",");
 
     useEffect(() => {
         let cancelled = false;
@@ -83,7 +89,7 @@ export default function Anomalies() {
 
     const fetchAnomalies = useCallback(async () => {
         setLoading(true);
-        const params: Record<string, unknown> = { limit: 200 };
+        const params: Record<string, unknown> = { ...anomalyParams, limit: 200 };
         if (status) params.status = status;
         if (kind) params.kind = kind;
         try {
@@ -95,7 +101,7 @@ export default function Anomalies() {
         } finally {
             setLoading(false);
         }
-    }, [status, kind]);
+    }, [status, kind, investigation]);
 
     useEffect(() => {
         fetchAnomalies();
@@ -151,6 +157,7 @@ export default function Anomalies() {
                 </div>
             </div>
             <InvestigationBar />
+            {unsupported.length > 0 && <Alert type="warning" showIcon message={`${unsupported.join(", ")} are not supported by Anomalies and were not applied`} style={{ marginBottom: 16 }} />}
             <Card
                 title="Timeline — requests / errors / breaker events / memory"
                 style={{ marginBottom: 24 }}

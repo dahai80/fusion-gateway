@@ -14,7 +14,7 @@ interface PanelBoundaryProps<T> {
 export default function PanelBoundary<T>({ state, children, meta, metric, title }: PanelBoundaryProps<T>) {
     const stale = state.status === "stale" || state.status === "refreshing";
     const failedWithoutData = state.status === "failed" && state.data === null;
-    const empty = state.status === "empty";
+    const empty = state.status === "empty" || (state.status === "partial" && state.data !== null && ((Array.isArray(state.data) && state.data.length === 0)));
     const metricMeta = metric ? meta?.metrics[metric] : undefined;
     return (
         <Card
@@ -24,7 +24,10 @@ export default function PanelBoundary<T>({ state, children, meta, metric, title 
             {failedWithoutData ? (
                 <Alert type="error" showIcon message="Failed" description={state.error || "Source request failed"} />
             ) : empty ? (
-                <Alert type="info" showIcon message="No data for this population and window" />
+                <>
+                    {state.missingSources.length > 0 && <Alert type="warning" showIcon message={`Missing sources: ${state.missingSources.join(", ")}`} style={{ marginBottom: 12 }} />}
+                    <Alert type="info" showIcon message="No data for this population and window" />
+                </>
             ) : (
                 <>
                     {state.missingSources.length > 0 && <Alert type="warning" showIcon message={`Missing sources: ${state.missingSources.join(", ")}`} style={{ marginBottom: 12 }} />}

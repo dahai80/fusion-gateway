@@ -33,6 +33,7 @@ func TestInsightsSLOValidation(t *testing.T) {
 		"zero target":           "insights:\n  slo:\n    ttft:\n      target_ms: 0\n      attainment_pct: 95\n",
 		"nan target":            "insights:\n  slo:\n    ttft:\n      target_ms: .nan\n      attainment_pct: 95\n",
 		"missing attainment":    "insights:\n  slo:\n    ttft:\n      target_ms: 500\n",
+		"missing single stream": "insights:\n  slo:\n    ttft:\n      target_ms: 500\n      attainment_pct: 95\n",
 		"negative attainment":   "insights:\n  slo:\n    ttft:\n      target_ms: 500\n      attainment_pct: -1\n",
 		"high attainment":       "insights:\n  slo:\n    ttft:\n      target_ms: 500\n      attainment_pct: 101\n",
 		"mixed explicit stream": "insights:\n  slo:\n    ttft:\n      target_ms: 500\n      attainment_pct: 95\n      streaming: true\n    tpot:\n      target_ms: 20\n      attainment_pct: 95\n      streaming: false\n",

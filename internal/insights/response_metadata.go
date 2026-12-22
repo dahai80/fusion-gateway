@@ -8,7 +8,7 @@ import (
 func (s *Service) responseMeta(investigation Investigation, returned int64, earliest, latest, watermark *time.Time, sources []SourceStatus) ResponseMeta {
 	now := time.Now().UTC()
 	for index := range sources {
-		if sources[index].LastSuccessAt == nil {
+		if sources[index].LastSuccessAt == nil && sourceQueryCompleted(sources[index].Status) {
 			sources[index].LastSuccessAt = &now
 		}
 	}
@@ -20,6 +20,15 @@ func (s *Service) responseMeta(investigation Investigation, returned int64, earl
 		GeneratedAt: now, Investigation: investigation, Sources: sources,
 		Coverage: BuildCoverage(returned, returned, false, earliest, latest, watermark, persistence, nil, nil),
 		Metrics:  map[string]MetricMeta{},
+	}
+}
+
+func sourceQueryCompleted(status string) bool {
+	switch status {
+	case "current", "empty", "partial":
+		return true
+	default:
+		return false
 	}
 }
 

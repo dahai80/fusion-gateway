@@ -108,10 +108,11 @@ func (re *RulesEngine) runOnce(ctx context.Context) error {
 	} else {
 		fired = append(fired, evalMigrateToCloud(rows, from, to)...)
 	}
-	if rows, err := re.fetchPromptDupes(ctx, from, to); err != nil {
+	promptFrom := to.Add(-24 * time.Hour)
+	if rows, err := re.fetchPromptDupes(ctx, promptFrom, to); err != nil {
 		slog.Warn("rules engine: prompt dupe fetch failed", "error", err)
 	} else {
-		fired = append(fired, evalDedupPrompt(rows, from, to)...)
+		fired = append(fired, evalDedupPrompt(rows, promptFrom, to)...)
 	}
 	if rows, avgMem, err := re.fetchLocalModelDays(ctx, from, to); err != nil {
 		slog.Warn("rules engine: local model fetch failed", "error", err)

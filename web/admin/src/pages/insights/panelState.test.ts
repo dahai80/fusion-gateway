@@ -44,6 +44,13 @@ describe("panel lifecycle", () => {
         expect(failQuery(started, started.requestID, "network failed").status).toBe("failed");
     });
 
+    it("keeps source degradation visible when the response has no rows", () => {
+        const started = startQuery(initial, "a");
+        const result = succeedQuery(started, "a", [], started.requestID, "now", ["hardware"]);
+        expect(result.status).toBe("partial");
+        expect(result.missingSources).toEqual(["hardware"]);
+    });
+
     it("distinguishes empty partial and current", () => {
         const started = startQuery(initial, "a");
         expect(succeedQuery(started, "a", [], started.requestID, "now", []).status).toBe("empty");

@@ -18,8 +18,16 @@ describe("cross-panel drill-down", () => {
         });
     });
 
-    it("preserves the complete Compare tuple", () => {
-        render(<MemoryRouter><DrilldownLink route="/admin/insights/explorer" evidenceLabel="Inspect group" state={{ ...state, backend: "cloud-a", backend_type: "cloud", model: "qwen" }} /></MemoryRouter>);
+    it("uses 23-hour and 25-hour named-zone day boundaries", () => {
+        const spring = latencyDrilldown({ ...state, granularity: "day", timezone: "America/Los_Angeles" }, { bucket: "2026-03-08T00:00:00-08:00" });
+        expect(spring.state.from).toBe("2026-03-08T08:00:00.000Z");
+        expect(spring.state.to).toBe("2026-03-09T07:00:00.000Z");
+        const fall = latencyDrilldown({ ...state, granularity: "day", timezone: "America/Los_Angeles" }, { bucket: "2026-11-01T00:00:00-07:00" });
+        expect(fall.state.from).toBe("2026-11-01T07:00:00.000Z");
+        expect(fall.state.to).toBe("2026-11-02T08:00:00.000Z");
+    });
+
+    it("preserves the complete Compare tuple", () => {        render(<MemoryRouter><DrilldownLink route="/admin/insights/explorer" evidenceLabel="Inspect group" state={{ ...state, backend: "cloud-a", backend_type: "cloud", model: "qwen" }} /></MemoryRouter>);
         const params = new URLSearchParams(screen.getByRole("link", { name: "Inspect group" }).getAttribute("href")?.split("?")[1]);
         expect(params.get("backend")).toBe("cloud-a");
         expect(params.get("backend_type")).toBe("cloud");

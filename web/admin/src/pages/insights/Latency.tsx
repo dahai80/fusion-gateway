@@ -11,7 +11,7 @@ import useInsightsQuery from "./useInsightsQuery";
 import InvestigationBar, { DrilldownLink, latencyDrilldown } from "./InvestigationBar";
 import { investigationURL, parseInvestigationURL, viewInvestigationParams } from "./investigation";
 import { useInvestigationState } from "./useInvestigationState";
-import { anomalyBucketKey, bucketDurationMS } from "./time";
+import { anomalyBucketKey, nextBucketStart } from "./time";
 import { Link } from "react-router-dom";
 
 const { Title } = Typography;
@@ -73,7 +73,7 @@ export default function Latency() {
     const anomalyEvidenceState = (anomaly: AnomalyMark) => {
         const from = anomalyBucketKey(anomaly.ts, "", data?.granularity || "hour", investigationState.timezone);
         const base = parseInvestigationURL(`?${investigationURL({ ...investigationState, from, backend: anomaly.backend || investigationState.backend, model: anomaly.model || investigationState.model })}`);
-        return { ...base, from, to: new Date(new Date(from).getTime() + bucketDurationMS(data?.granularity || "hour")).toISOString() };
+        return { ...base, from, to: nextBucketStart(from, data?.granularity || "hour", investigationState.timezone) };
     };
 
     return (
@@ -84,7 +84,7 @@ export default function Latency() {
             </div>
             <InvestigationBar />
             {anomalyFailure && <Alert type="warning" message="Anomaly source failed" description={anomalyQuery.state.error || "Anomaly evidence is unavailable; latency evidence remains visible."} style={{ marginBottom: 12 }} />}
-            <PanelBoundary state={{ ...combinedState, status: data && series.length === 0 && (combinedState.status === "current" || combinedState.status === "partial") ? "empty" : combinedState.status }} meta={meta} metric="duration_p95_ms" title="Generation latency evidence">
+            <PanelBoundary state={{ ...combinedState, status: data && series.length === 0 && combinedState.status === "current" ? "empty" : combinedState.status }} meta={meta} metric="duration_p95_ms" title="Generation latency evidence">
                 {(response) => (
                     <>
                         {response.meta.coverage.latest_persisted_at && <Typography.Text type="secondary">Persisted through {response.meta.coverage.latest_persisted_at}</Typography.Text>}

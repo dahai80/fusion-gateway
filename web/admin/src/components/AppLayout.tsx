@@ -96,6 +96,7 @@ const INVESTIGATION_ROUTES = new Set([
     "/admin/insights/capacity",
     "/admin/insights/anomalies",
     "/admin/insights/optimize",
+    "/admin/insights/slo",
 ]);
 
 export default function AppLayout() {

@@ -115,7 +115,7 @@ func (h *Handler) handleInsightsOverview(w http.ResponseWriter, r *http.Request)
 	}
 	q := r.URL.Query()
 	resp, err := h.insights.Overview(r.Context(),
-		q.Get("from"), q.Get("to"), q.Get("granularity"), q.Get("scope"))
+		q.Get("from"), q.Get("to"), q.Get("granularity"), q.Get("scope"), q.Get("timezone"))
 	if err != nil {
 		writeInsightsHandlerError(w, err)
 		return

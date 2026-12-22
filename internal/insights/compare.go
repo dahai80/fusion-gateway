@@ -288,10 +288,11 @@ func (s *Service) Compare(ctx context.Context, fromStr, toStr, projectID string,
 	}
 	responseFrom := from.Format(time.RFC3339)
 	responseTo := to.Format(time.RFC3339)
+	generatedAt := time.Now().UTC()
 	response := &CompareResponse{From: responseFrom, To: responseTo,
 		Overlap: overlap, Rows: []CompareRow{}, BreakerTrips: []BreakerTripCount{},
 		SharedBuckets: []time.Time{}, ComparabilityLimits: []string{},
-		Meta: ResponseMeta{GeneratedAt: time.Now().UTC(), Sources: []SourceStatus{{Name: "postgresql", Status: "current"}},
+		Meta: ResponseMeta{GeneratedAt: generatedAt, Sources: []SourceStatus{{Name: "postgresql", Status: "current", LastSuccessAt: &generatedAt}},
 			Investigation: Investigation{Window: InvestigationWindow{From: responseFrom, To: responseTo,
 				Timezone: "UTC", Granularity: "hour"}, Population: PopulationGenerationWithTTFT,
 				AggregationVersion: "compare.v2"}, Metrics: map[string]MetricMeta{}}}

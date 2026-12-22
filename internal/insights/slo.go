@@ -96,6 +96,9 @@ func validateSLOConfig(cfg SLOConfig) (Population, error) {
 		if math.IsNaN(threshold.TargetMS) || math.IsInf(threshold.TargetMS, 0) || threshold.TargetMS <= 0 || threshold.AttainmentPct == nil || *threshold.AttainmentPct < 0 || *threshold.AttainmentPct > 100 || math.IsNaN(*threshold.AttainmentPct) {
 			return "", fmt.Errorf("%w: %s requires a positive finite target and attainment within [0,100]", ErrInvalidSLOConfig, metric.name)
 		}
+		if threshold.Streaming == nil {
+			return "", fmt.Errorf("%w: %s.streaming must be explicit on every enabled threshold", ErrInvalidSLOConfig, metric.name)
+		}
 		if first {
 			stream = threshold.Streaming
 			first = false

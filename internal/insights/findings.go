@@ -134,9 +134,10 @@ func (s *Service) FindingsForInvestigation(ctx context.Context, raw Investigatio
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC()
 	return &FindingResponse{Findings: out, Total: len(out), Meta: ResponseMeta{
-		GeneratedAt: time.Now().UTC(), Investigation: investigation,
-		Sources: []SourceStatus{{Name: "optimization_rules", Status: "current"}},
+		GeneratedAt: now, Investigation: investigation,
+		Sources: []SourceStatus{{Name: "optimization_rules", Status: "current", LastSuccessAt: &now}},
 		Coverage: BuildCoverage(int64(len(out)), total, int64(len(out)) < total, nil, nil, nil, nil, nil,
 			[]string{"finding_recency_uses_generated_at_not_evidence_window"}),
 		Metrics: map[string]MetricMeta{},

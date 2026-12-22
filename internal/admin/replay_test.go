@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
+	"github.com/fusion-gateway/fusion-gateway/internal/middleware"
 )
 
 type replayRecordingExecutor struct {
@@ -137,6 +138,10 @@ func TestReplayExecuteCorrelationAndDeadline(t *testing.T) {
 		request.Header.Get("X-Fusion-Replay-Original-Request-ID") != "original-req" ||
 		request.Header.Get("Authorization") != "Bearer replay-master-key" {
 		t.Fatalf("outbound correlation mismatch: %s %#v", request.URL, request.Header)
+	}
+	entry := middleware.InitRequestLog(request.Clone(request.Context()))
+	if entry.ReplayOriginalRequestID != "original-req" || entry.ReplayID != "replay-new-id" {
+		t.Fatalf("outbound replay must carry trusted server proof: %#v", entry)
 	}
 	deadline, ok := request.Context().Deadline()
 	if !ok || deadline.Sub(now) != 300*time.Second {

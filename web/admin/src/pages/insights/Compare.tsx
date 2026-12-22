@@ -15,6 +15,10 @@ import { isUnavailable, UnavailableAlert } from "./shared";
 import InvestigationBar, { DrilldownLink } from "./InvestigationBar";
 import { investigationQueryParams } from "./investigation";
 import { useInvestigationState } from "./useInvestigationState";
+import {
+    estimatedCostMetric, millisecondMetric, metricOrUnknown, recordedCostMetric,
+    type CurrentPriceEstimate, type RecordedCost,
+} from "./metrics";
 
 const { Title } = Typography;
 
@@ -24,15 +28,16 @@ interface CompareRow {
     model: string;
     requests: number;
     success_rate: number;
-    ttft_p50_ms: number;
-    ttft_p95_ms: number;
-    tpot_p50_ms: number;
-    tpot_p95_ms: number;
-    avg_tokens_per_sec: number;
+    ttft_p50_ms: number | null;
+    ttft_p95_ms: number | null;
+    tpot_p50_ms: number | null;
+    tpot_p95_ms: number | null;
+    avg_tokens_per_sec: number | null;
     avg_input_tokens: number;
     avg_output_tokens: number;
-    cost_total: number;
-    diff_x: number;
+    recorded_cost: RecordedCost;
+    current_price_estimate: CurrentPriceEstimate;
+    diff_x: number | null;
 }
 
 interface BreakerTrip {
@@ -41,7 +46,7 @@ interface BreakerTrip {
     count: number;
 }
 
-type DisplayRow = CompareRow & { label: string; diff_x: number };
+type DisplayRow = CompareRow & { label: string };
 
 interface CompareResponse {
     from: string;
@@ -64,7 +69,14 @@ export default function Compare() {
     useEffect(() => {
         let cancelled = false;
         setLoading(true);
-        const params: Record<string, unknown> = investigationQueryParams(state);
+        const shared = investigationQueryParams(state);
+        const supported = new Set(["from", "to", "project_id"]);
+        const params: Record<string, unknown> = {};
+        for (const [name, value] of Object.entries(shared)) {
+            if (supported.has(name)) params[name] = value;
+        }
+        const unsupported = Object.keys(shared).filter((name) => !supported.has(name) && !["timezone", "granularity", "population", "aggregation_version"].includes(name));
+        if (unsupported.length > 0) params.unsupported_filters = unsupported.join(",");
         if (overlap) params.overlap = "true";
         if (inputMin) params.input_min = inputMin;
         if (inputMax) params.input_max = inputMax;
@@ -92,11 +104,12 @@ export default function Compare() {
     const rawRows = data?.rows || [];
     // Diff auto-annotation (AC4): each row's TTFT p95 as a multiple of the
     // best (lowest) p95 in the window — the fastest row is the baseline.
-    const bestP95 = Math.min(...rawRows.map((r) => r.ttft_p95_ms).filter((v) => v > 0));
+    const p95Samples = rawRows.map((r) => r.ttft_p95_ms).filter((value): value is number => value !== null && value > 0);
+    const bestP95 = p95Samples.length > 0 ? Math.min(...p95Samples) : null;
     const rows: DisplayRow[] = rawRows.map((r) => ({
         ...r,
         label: `${r.backend}/${r.model}`,
-        diff_x: bestP95 > 0 ? r.ttft_p95_ms / bestP95 : 0,
+        diff_x: bestP95 !== null && r.ttft_p95_ms !== null && r.ttft_p95_ms > 0 ? r.ttft_p95_ms / bestP95 : null,
     }));
     const tripsByBackend = new Map<string, number>();
     for (const t of data?.breaker_trips || []) {
@@ -111,7 +124,15 @@ export default function Compare() {
     };
 
     const numSorter = (key: keyof CompareRow) =>
-        (a: DisplayRow, b: DisplayRow) => (a[key] as number) - (b[key] as number);
+        (a: DisplayRow, b: DisplayRow) => {
+            const left = a[key] as number | null;
+            const right = b[key] as number | null;
+            if (left === null || left === undefined) return right === null || right === undefined ? 0 : 1;
+            if (right === null || right === undefined) return -1;
+            return left - right;
+        };
+    const shared = investigationQueryParams(state);
+    const unsupported = Object.keys(shared).filter((name) => !["from", "to", "project_id", "timezone", "granularity", "population", "aggregation_version"].includes(name));
 
     return (
         <div>
@@ -136,6 +157,7 @@ export default function Compare() {
                 </Row>
             </div>
             <InvestigationBar />
+            {unsupported.length > 0 && <Alert type="warning" showIcon message={`${unsupported.join(", ")} are not supported by Compare and were not applied`} style={{ marginBottom: 16 }} />}
             {loading ? (
                 <div style={{ textAlign: "center", padding: 80 }}>
                     <Spin size="large" />
@@ -179,24 +201,26 @@ export default function Compare() {
                                 },
                                 { title: "Requests", dataIndex: "requests", sorter: numSorter("requests"), render: (v: number) => v.toLocaleString() },
                                 { title: "Success %", dataIndex: "success_rate", sorter: numSorter("success_rate"), render: (v: number) => v.toFixed(2) },
-                                { title: "TTFT p50", dataIndex: "ttft_p50_ms", sorter: numSorter("ttft_p50_ms"), render: (v: number) => `${Math.round(v)} ms` },
-                                { title: "TTFT p95", dataIndex: "ttft_p95_ms", sorter: numSorter("ttft_p95_ms"), render: (v: number) => `${Math.round(v)} ms` },
+                                { title: "TTFT p50", dataIndex: "ttft_p50_ms", sorter: numSorter("ttft_p50_ms"), render: millisecondMetric },
+                                { title: "TTFT p95", dataIndex: "ttft_p95_ms", sorter: numSorter("ttft_p95_ms"), render: millisecondMetric },
                                 {
                                     title: "Diff",
                                     dataIndex: "diff_x",
                                     width: 110,
-                                    sorter: (a: DisplayRow, b: DisplayRow) => a.diff_x - b.diff_x,
-                                    render: (v: number) =>
+                                    sorter: (a: DisplayRow, b: DisplayRow) => (a.diff_x ?? Number.POSITIVE_INFINITY) - (b.diff_x ?? Number.POSITIVE_INFINITY),
+                                    render: (v: number | null) =>
+                                        v === null ? "Unknown" :
                                         v > 0 && v < 1.05 ? <Tag color="green">baseline</Tag> :
                                         v >= 2 ? <Tag color="red">{v.toFixed(1)}×</Tag> :
-                                        v > 0 ? <Tag color="orange">{v.toFixed(1)}×</Tag> : "-",
+                                        v > 0 ? <Tag color="orange">{v.toFixed(1)}×</Tag> : "Unknown",
                                 },
-                                { title: "TPOT p50", dataIndex: "tpot_p50_ms", sorter: numSorter("tpot_p50_ms"), render: (v: number) => `${v.toFixed(1)} ms` },
-                                { title: "TPOT p95", dataIndex: "tpot_p95_ms", sorter: numSorter("tpot_p95_ms"), render: (v: number) => `${v.toFixed(1)} ms` },
-                                { title: "Tok/s", dataIndex: "avg_tokens_per_sec", sorter: numSorter("avg_tokens_per_sec"), render: (v: number) => v.toFixed(1) },
-                                { title: "Avg In", dataIndex: "avg_input_tokens", render: (v: number) => Math.round(v).toLocaleString() },
-                                { title: "Avg Out", dataIndex: "avg_output_tokens", render: (v: number) => Math.round(v).toLocaleString() },
-                                { title: "Cost", dataIndex: "cost_total", sorter: numSorter("cost_total"), render: (v: number) => v.toFixed(4) },
+                                { title: "TPOT p50", dataIndex: "tpot_p50_ms", sorter: numSorter("tpot_p50_ms"), render: millisecondMetric },
+                                { title: "TPOT p95", dataIndex: "tpot_p95_ms", sorter: numSorter("tpot_p95_ms"), render: millisecondMetric },
+                                { title: "Tok/s", dataIndex: "avg_tokens_per_sec", sorter: numSorter("avg_tokens_per_sec"), render: (v: number | null) => metricOrUnknown(v, 1) },
+                                { title: "Avg In", dataIndex: "avg_input_tokens", render: (v: number | null) => metricOrUnknown(v, 0) },
+                                { title: "Avg Out", dataIndex: "avg_output_tokens", render: (v: number | null) => metricOrUnknown(v, 0) },
+                                { title: "Recorded cost", dataIndex: "recorded_cost", render: recordedCostMetric },
+                                { title: "Current-price estimate", dataIndex: "current_price_estimate", render: estimatedCostMetric },
                                 {
                                     title: "Breaker Trips",
                                     key: "breaker",

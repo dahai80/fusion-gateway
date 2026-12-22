@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";import { beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import Capacity, { heatmapCounts, heatmapDays } from "./Capacity";
 import client from "../../api/client";
@@ -20,7 +21,7 @@ beforeEach(() => {
 describe("Capacity independent source lifecycle", () => {
     it("keeps request-volume evidence when hardware collection rejects", async () => {
         render(<MemoryRouter initialEntries={["/admin/insights/capacity?from=2026-12-21T00%3A00%3A00Z&to=2026-12-21T02%3A00%3A00Z"]}><Capacity /></MemoryRouter>);
-        await waitFor(() => expect(screen.getByText("Request Volume Heatmap (24h × 7d)")).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText("Request Volume Heatmap (24h × 1d)")).toBeInTheDocument());
         expect(screen.getByText("hardware failed")).toBeInTheDocument();
         expect(screen.queryByText(/Insights data is not available/)).not.toBeInTheDocument();
     });
@@ -34,19 +35,33 @@ describe("Capacity independent source lifecycle", () => {
 
     it("uses a selected IANA timezone for heatmap day and hour keys", () => {
         const counts = heatmapCounts([{ bucket: "2026-12-21T01:00:00Z", requests: 7 }], "Asia/Shanghai");
-        expect(counts.get("2026-12-21T9")).toBe(7);
+        expect(counts.get("2026-12-21T09")).toBe(7);
         expect(counts.size).toBe(1);
     });
 
     it("uses a selected fixed-offset timezone for heatmap day and hour keys", () => {
         const counts = heatmapCounts([{ bucket: "2026-12-20T16:00:00Z", requests: 7 }], "-08:00");
-        expect(counts.get("2026-12-20T8")).toBe(7);
-        expect(heatmapDays([{ bucket: "2026-12-20T16:00:00Z", requests: 7 }], "2026-12-21T00:00:00Z", "-08:00")).toHaveLength(7);
+        expect(counts.get("2026-12-20T08")).toBe(7);
+        expect(heatmapDays("2026-12-21T00:00:00Z", "2026-12-21T01:00:00Z", "-08:00")).toEqual(["2026-12-20"]);
+        expect(heatmapDays("2026-12-21T00:00:00Z", "2026-12-21T08:30:00Z", "-08:00")).toEqual(["2026-12-20", "2026-12-21"]);
     });
 
-    it("preserves empty days in the seven-day selected-timezone grid", () => {
-        const days = heatmapDays([{ bucket: "2026-12-21T01:00:00Z", requests: 7 }], "2026-12-22T00:00:00Z", "Asia/Shanghai");
-        expect(days).toEqual(["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22"]);
+    it("uses actual calendar days for a selected DST window", () => {
+        expect(heatmapDays("2026-03-08T08:00:00Z", "2026-03-10T07:00:00Z", "America/Los_Angeles")).toEqual([
+            "2026-03-08T00:00:00-08:00", "2026-03-09T00:00:00-07:00",
+        ]);
+        expect(heatmapDays("2026-11-01T07:00:00Z", "2026-11-03T08:00:00Z", "America/Los_Angeles")).toEqual([
+            "2026-11-01T00:00:00-07:00", "2026-11-02T00:00:00-08:00",
+        ]);
+    });
+
+    it("aggregates repeated DST hours instead of overwriting evidence", () => {
+        const counts = heatmapCounts([
+            { bucket: "2026-11-01T08:00:00Z", requests: 7 },
+            { bucket: "2026-11-01T09:00:00Z", requests: 5 },
+        ], "America/Los_Angeles");
+        expect(counts.get("2026-11-01T01")).toBe(12);
+        expect(counts.size).toBe(1);
     });
 
     it("renders hardware truncation and collection gaps beyond the returned samples", async () => {
@@ -92,9 +107,9 @@ describe("Capacity independent source lifecycle", () => {
         expect(screen.getByText("latency failed")).toBeInTheDocument();
     });
 
-    it("uses the resolved investigation end instead of wall-clock time for an empty response", () => {
-        expect(heatmapDays([], "2026-12-08T00:00:00Z")).toEqual([
-            "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08",
+    it("uses the resolved investigation bounds instead of a fixed seven-day grid", () => {
+        expect(heatmapDays("2026-12-02T00:00:00Z", "2026-12-08T00:00:00Z")).toEqual([
+            "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07",
         ]);
     });
 });

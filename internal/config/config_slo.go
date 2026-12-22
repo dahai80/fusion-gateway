@@ -22,21 +22,14 @@ func validateInsightsSLO(cfg SLOConfig) error {
 		if threshold.AttainmentPct == nil || *threshold.AttainmentPct < 0 || *threshold.AttainmentPct > 100 || math.IsNaN(*threshold.AttainmentPct) {
 			return fmt.Errorf("insights.slo.%s.attainment_pct must be within [0, 100]", entry.name)
 		}
-		if threshold.Streaming != nil {
-			if stream != nil && *stream != *threshold.Streaming {
-				return fmt.Errorf("insights.slo thresholds must use one consistent streaming population")
-			}
-			value := *threshold.Streaming
-			stream = &value
-		} else if stream != nil {
+		if threshold.Streaming == nil {
 			return fmt.Errorf("insights.slo.%s.streaming must be explicit on every enabled threshold", entry.name)
-		} else {
-			for _, other := range thresholds {
-				if other.value != nil && other.value.Streaming != nil {
-					return fmt.Errorf("insights.slo.%s.streaming must be explicit on every enabled threshold", entry.name)
-				}
-			}
 		}
+		if stream != nil && *stream != *threshold.Streaming {
+			return fmt.Errorf("insights.slo thresholds must use one consistent streaming population")
+		}
+		value := *threshold.Streaming
+		stream = &value
 	}
 	return nil
 }

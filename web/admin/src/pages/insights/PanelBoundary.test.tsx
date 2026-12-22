@@ -50,6 +50,14 @@ describe("PanelBoundary", () => {
         expect(screen.queryByText("42 ms")).not.toBeInTheDocument();
     });
 
+    it("shows no-data and missing-source evidence together", () => {
+        const state = { ...stateWithData([]), status: "partial" as const, missingSources: ["hardware"] };
+        render(<PanelBoundary state={state}>{() => null}</PanelBoundary>);
+        expect(screen.getByText("No data for this population and window")).toBeInTheDocument();
+        expect(screen.getByText("Missing sources: hardware")).toBeInTheDocument();
+        expect(screen.getByText("Partial")).toBeInTheDocument();
+    });
+
     it("renders partial evidence and unknown null percentiles", () => {
         const state = stateWithData([{ value: null }]);
         const partial = { ...state, status: "partial" as const, missingSources: ["hardware"] };

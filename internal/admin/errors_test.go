@@ -90,6 +90,16 @@ func TestInsightsHTTPExportValidationAndUnavailable(t *testing.T) {
 	require.Equal(t, "", recorder.Header().Get("Content-Disposition"))
 }
 
+func TestInsightsOverviewUsesSelectedNamedTimezone(t *testing.T) {
+	h, _, _ := newIsolatedAdminInsightsHandler(t)
+	recorder := httptest.NewRecorder()
+	h.handleInsightsOverview(recorder, insightsHandlerRequest(http.MethodGet, "/admin/api/insights/overview?from=2026-03-08T08:00:00Z&to=2026-03-09T07:00:00Z&granularity=day&timezone=America%2FLos_Angeles", nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response insights.OverviewResponse
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Equal(t, "America/Los_Angeles", response.Meta.Investigation.Window.Timezone)
+}
+
 func TestInsightsHTTPReadHandlersReturnTypedErrors(t *testing.T) {
 	h, _, ctx := newIsolatedAdminInsightsHandler(t)
 	requests := []struct {

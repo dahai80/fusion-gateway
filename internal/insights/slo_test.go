@@ -128,6 +128,13 @@ func TestSLOExplicitStreamPopulation(t *testing.T) {
 	require.Equal(t, "met", response.Attainment.Status)
 }
 
+func TestSLOSingleThresholdRequiresExplicitStreaming(t *testing.T) {
+	_, _, service := newIsolatedInsightsDB(t)
+	service.SetSLOConfig(SLOConfig{TTFT: sloThreshold(500, nil)})
+	_, err := service.SLO(context.Background(), sloInvestigation())
+	require.ErrorIs(t, err, ErrInvalidSLOConfig)
+}
+
 func TestSLOStreamPopulationConflicts(t *testing.T) {
 	_, _, service := newIsolatedInsightsDB(t)
 	service.SetSLOConfig(SLOConfig{TTFT: sloThreshold(500, sloBool(true)), TPOT: sloThreshold(20, sloBool(false))})
@@ -149,6 +156,7 @@ func TestSLOUnconfiguredNeverClaimsHealthOrBreach(t *testing.T) {
 	require.Zero(t, response.Attainment.EligibleRequests)
 	require.Zero(t, response.Attainment.AttainingRequests)
 	require.Equal(t, "not_configured", response.Meta.Sources[0].Status)
+	require.Nil(t, response.Meta.Sources[0].LastSuccessAt)
 	require.Equal(t, "slo", response.Meta.Sources[0].Name)
 	require.Equal(t, ProvenanceNotCollected, response.Attainment.Metrics["queue_wait"].Metric.Provenance)
 }

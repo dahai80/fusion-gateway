@@ -38,6 +38,13 @@ describe("Dashboard source contracts", () => {
         expect(screen.queryByText(/Insights data is not available/)).not.toBeInTheDocument();
     });
 
+    it("sends the selected named timezone to Overview", async () => {
+        render(<MemoryRouter initialEntries={["/admin/?timezone=America%2FLos_Angeles&granularity=day"]}><Dashboard /></MemoryRouter>);
+        await waitFor(() => expect(client.get).toHaveBeenCalledWith("/insights/overview", expect.anything()));
+        const options = vi.mocked(client.get).mock.calls.find(([path]) => path === "/insights/overview")?.[1];
+        expect(options?.params).toMatchObject({ timezone: "America/Los_Angeles", granularity: "day" });
+    });
+
     it("does not turn uncollected percentiles into zero milliseconds", async () => {
         render(<MemoryRouter initialEntries={["/admin/"]}><Dashboard /></MemoryRouter>);
         await waitFor(() => expect(screen.getByText("Duration p95")).toBeInTheDocument());

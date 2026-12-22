@@ -22,7 +22,7 @@ export function startQuery<T>(state: PanelState<T>, key: string): PanelState<T> 
 export function succeedQuery<T>(state: PanelState<T>, key: string, data: T, requestID: number, lastSuccessAt: string | null, missingSources: string[]): PanelState<T> {
     if (requestID !== state.requestID) return state;
     const empty = Array.isArray(data) ? data.length === 0 : data === null || data === undefined;
-    const status: PanelStatus = empty ? "empty" : missingSources.length > 0 ? "partial" : key === state.requestedKey ? "current" : "stale";
+    const status: PanelStatus = missingSources.length > 0 ? "partial" : empty ? "empty" : key === state.requestedKey ? "current" : "stale";
     return { ...state, status, data, displayedKey: key, requestedKey: key, lastSuccessAt, missingSources: [...missingSources], error: null };
 }
 

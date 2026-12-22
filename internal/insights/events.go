@@ -106,7 +106,13 @@ func (s *Service) HWSamplesForInvestigation(ctx context.Context, raw Investigati
 		earliest, latest = &response.Samples[0].TS, &response.Samples[len(response.Samples)-1].TS
 	}
 	response.Total = len(response.Samples)
-	response.Meta = s.responseMeta(investigation, int64(len(response.Samples)), earliest, latest, watermark, hardwareSourceStatuses(int64(len(response.Samples))))
+	sources := hardwareSourceStatuses(int64(len(response.Samples)))
+	sources[0].LastSuccessAt = timePointerFromPointer(watermark)
+	if sources[0].LastSuccessAt == nil {
+		now := time.Now().UTC()
+		sources[0].LastSuccessAt = &now
+	}
+	response.Meta = s.responseMeta(investigation, int64(len(response.Samples)), earliest, latest, watermark, sources)
 	response.Meta.Coverage = BuildCoverage(int64(len(response.Samples)), total, total > int64(len(response.Samples)), earliest, latest, watermark, nil, response.CollectionErrors, nil)
 	if response.Meta.Coverage.Truncated {
 		response.Meta.Coverage.Limitations = append(response.Meta.Coverage.Limitations, "hardware samples are the oldest capped prefix; later samples are omitted")

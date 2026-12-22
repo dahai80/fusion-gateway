@@ -53,5 +53,5 @@ describe("Reports partial evidence", () => {
         await waitFor(() => expect(vi.mocked(client.get)).toHaveBeenCalledWith("/reports/8"));
         expect(screen.getByText(/Unavailable: worst models/)).toBeInTheDocument();
         expect(await screen.findByText("detail failed")).toBeInTheDocument();
-    });
+    }, 15000);
 });

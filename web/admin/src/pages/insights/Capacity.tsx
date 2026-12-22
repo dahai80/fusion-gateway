@@ -14,7 +14,7 @@ import InvestigationBar, { DrilldownLink, capacityRequestDrilldown } from "./Inv
 import { viewInvestigationParams } from "./investigation";
 import { useInvestigationState } from "./useInvestigationState";
 import type { ResponseMeta, TimeInterval } from "./contracts";
-import { bucketKey } from "./time";
+import { absoluteDayStart, bucketKey, nextBucketStart } from "./time";
 import PanelBoundary from "./PanelBoundary";
 import useInsightsQuery from "./useInsightsQuery";
 
@@ -46,7 +46,6 @@ interface HWResponse {
     meta: ResponseMeta;
 }
 
-const DAYS = 7;
 const HOURS = 24;
 
 const heatColor = (v: number, max: number): string => {
@@ -56,19 +55,29 @@ const heatColor = (v: number, max: number): string => {
     return `rgba(59, 76, 222, ${alpha.toFixed(2)})`;
 };
 
+const heatmapCellKey = (timestamp: string, timezone: string): string => {
+    const key = bucketKey(timestamp, timezone, "hour");
+    return `${key.slice(0, 10)}T${key.slice(11, 13)}`;
+};
+
 export const heatmapCounts = (buckets: LatencyBucket[], timezone = "UTC"): Map<string, number> => {
     const counts = new Map<string, number>();
     for (const bucket of buckets) {
-        const key = bucketKey(bucket.bucket, timezone, "hour");
-        const date = key.slice(0, 10);
-        const hour = Number(key.slice(11, 13));
-        counts.set(`${date}T${hour}`, bucket.requests);
+        const key = heatmapCellKey(bucket.bucket, timezone);
+        counts.set(key, (counts.get(key) || 0) + bucket.requests);
     }
     return counts;
 };
 
-export const heatmapDays = (_buckets: LatencyBucket[], investigationTo: string, timezone = "UTC"): string[] => {
-    return Array.from({ length: DAYS }, (_, index) => bucketKey(new Date(new Date(investigationTo).getTime() - (DAYS - 1 - index) * 24 * 3600 * 1000).toISOString(), timezone, "day"));
+export const heatmapDays = (investigationFrom: string, investigationTo: string, timezone = "UTC"): string[] => {
+    const days: string[] = [];
+    let day = absoluteDayStart(investigationFrom, timezone);
+    const end = new Date(investigationTo).getTime();
+    while (new Date(day).getTime() < end) {
+        days.push(bucketKey(day, timezone, "day"));
+        day = nextBucketStart(day, "day", timezone);
+    }
+    return days;
 };
 
 export default function Capacity() {
@@ -88,7 +97,8 @@ export default function Capacity() {
     });
     const buckets = latencyQuery.state.data?.series || [];
     const counts = heatmapCounts(buckets, investigationState.timezone);
-    const days = heatmapDays(buckets, investigationState.to, investigationState.timezone);
+    const days = heatmapDays(investigationState.from, investigationState.to, investigationState.timezone);
+    const heatmapTitle = `Request Volume Heatmap (24h × ${days.length}d)`;
     const maxCell = Math.max(0, ...Array.from(counts.values()));
     const hwData = (hardwareQuery.state.data?.samples || []).map((sample) => ({
         ...sample,
@@ -110,11 +120,11 @@ export default function Capacity() {
                 <Button onClick={() => { latencyQuery.refresh(); hardwareQuery.refresh(); }}>Refresh</Button>
             </div>
             <InvestigationBar />
-            <Typography.Text type="secondary">Hourly generation buckets over seven days use the selected investigation timezone: {investigationState.timezone}. Hardware samples use the exact shared window and are not request-filtered.</Typography.Text>
+            <Typography.Text type="secondary">Hourly generation buckets over the selected {days.length} calendar days use {investigationState.timezone}. Repeated daylight-saving hours are aggregated. Hardware samples use the exact shared window and are not request-filtered.</Typography.Text>
             <div style={{ margin: "12px 0" }}><DrilldownLink {...capacityRequestDrilldown(investigationState)} /></div>
-            <PanelBoundary state={latencyQuery.state} meta={latencyQuery.meta} title="Request Volume Heatmap (24h × 7d)">
+            <PanelBoundary state={latencyQuery.state} meta={latencyQuery.meta} title={heatmapTitle}>
                 {() => (
-                    <Card title="Request Volume Heatmap (24h × 7d)" style={{ marginBottom: 24 }}>
+                    <Card title={heatmapTitle} style={{ marginBottom: 24 }}>
                         <div style={{ overflowX: "auto" }}>
                             <table style={{ borderCollapse: "collapse", fontSize: 11 }}>
                                 <thead>

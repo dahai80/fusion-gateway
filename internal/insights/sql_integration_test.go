@@ -2,6 +2,7 @@ package insights
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -211,6 +212,37 @@ func TestSQL_DetectorFetchesExcludeIncompleteCurrentBuckets(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].Msg != "connection reset" || rows[0].Count != 1 {
 		t.Fatalf("completed-only rows = %+v, want one previous bucket row", rows)
+	}
+}
+
+func TestRulesDuplicatePromptUsesOnlyTrailing24Hours(t *testing.T) {
+	ctx, pool, service := newIsolatedInsightsDB(t)
+	re := &RulesEngine{svc: service}
+	now := time.Now().UTC()
+	body := `{"model":"local-test","messages":[{"role":"user","content":"repeat"}]}`
+	for index := 0; index < 4; index++ {
+		ts := now.Add(-time.Duration(36+index) * time.Hour).Truncate(time.Second)
+		id := fmt.Sprintf("00000000-0000-0000-0000-%012d", 9100+index)
+		_, err := pool.Exec(ctx, `INSERT INTO fg_request_logs
+			(id, request_id, ts, backend, backend_type, model, endpoint, request_type, status_code, is_success, is_stream)
+			VALUES ($1, $2, $3, 'mlx', 'local', 'local-test', '/v1/chat/completions', 'chat', 200, true, false)`, id, "duplicate-old-"+id, ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = pool.Exec(ctx, `INSERT INTO fg_request_payloads (id, ts, req_body) VALUES ($1, $2, $3::jsonb)`, id, ts, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := re.runOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM fg_optimization_findings WHERE rule = $1`, RuleDedupPrompt).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("duplicates older than 24h must not produce DEDUP_PROMPT evidence; count=%d", count)
 	}
 }
 

@@ -167,7 +167,7 @@ export default function Dashboard() {
     const win = { from: investigation.from, to: investigation.to };
     const granularity = investigation.granularity || granularityFor(hoursFor(investigation.from, investigation.to));
     const overviewQuery = useInsightsQuery<OverviewResponse>({
-        path: "/insights/overview", params: { ...win, granularity }, key: `overview-${win.from}-${win.to}-${granularity}`,
+        path: "/insights/overview", params: { ...win, granularity, timezone: investigation.timezone }, key: `overview-${win.from}-${win.to}-${granularity}-${investigation.timezone}`,
     });
     const spendQuery = useInsightsQuery<SpendRow[]>({
         path: "/insights/spend", params: { ...win, limit: 10 }, key: `spend-${win.from}-${win.to}`,

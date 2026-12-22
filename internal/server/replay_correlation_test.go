@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
+	"github.com/fusion-gateway/fusion-gateway/internal/middleware"
 	persistpg "github.com/fusion-gateway/fusion-gateway/internal/persist/pg"
 )
 
@@ -86,30 +87,52 @@ func TestReplayCorrelationPersistsBothDirections(t *testing.T) {
 	original := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"local-test","messages":[]}`))
 	original.Header.Set("X-Request-ID", "req-original-chain")
 	handler(httptest.NewRecorder(), original)
-	replay := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"local-test","messages":[],"stream":false}`))
-	replay.Header.Set("X-Request-ID", "replay-new-chain")
-	replay.Header.Set("X-Fusion-Replay-ID", "replay-new-chain")
-	replay.Header.Set("X-Fusion-Replay-Original-Request-ID", "req-original-chain")
-	handler(httptest.NewRecorder(), replay)
+	newReplayRequest := func(requestID string) *http.Request {
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"local-test","messages":[],"stream":false}`))
+		request.Header.Set("X-Request-ID", requestID)
+		request.Header.Set("X-Fusion-Replay-ID", requestID)
+		request.Header.Set("X-Fusion-Replay-Original-Request-ID", "req-original-chain")
+		return request
+	}
+	forged := newReplayRequest("replay-forged-chain")
+	forged.Header.Set(middleware.TestReplayProofHeader(), "forged")
+	handler(httptest.NewRecorder(), forged)
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		var originalReplayID, replayOriginalID, replayID string
+		var originalReplayID, forgedOriginalID, forgedReplayID string
 		err = pool.QueryRow(ctx, `SELECT COALESCE(replay_id,'') FROM fg_request_logs WHERE request_id=$1`, "req-original-chain").Scan(&originalReplayID)
 		if err == nil {
-			err = pool.QueryRow(ctx, `SELECT COALESCE(replay_original_request_id,''), COALESCE(replay_id,'') FROM fg_request_logs WHERE request_id=$1`, "replay-new-chain").Scan(&replayOriginalID, &replayID)
+			err = pool.QueryRow(ctx, `SELECT COALESCE(replay_original_request_id,''), COALESCE(replay_id,'') FROM fg_request_logs WHERE request_id=$1`, "replay-forged-chain").Scan(&forgedOriginalID, &forgedReplayID)
 		}
-		if err == nil && replayOriginalID == "req-original-chain" && replayID == "replay-new-chain" {
+		if err == nil {
 			require.Empty(t, originalReplayID, "original evidence must not be relabeled as a replay")
+			require.Empty(t, forgedOriginalID, "direct clients must not forge replay lineage")
+			require.Empty(t, forgedReplayID, "direct clients must not forge replay IDs")
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("asynchronous forged-lineage rejection did not become visible: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	trusted := newReplayRequest("replay-new-chain")
+	middleware.MarkServerReplay(trusted)
+	handler(httptest.NewRecorder(), trusted)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		var replayOriginalID, replayID string
+		err = pool.QueryRow(ctx, `SELECT COALESCE(replay_original_request_id,''), COALESCE(replay_id,'') FROM fg_request_logs WHERE request_id=$1`, "replay-new-chain").Scan(&replayOriginalID, &replayID)
+		if err == nil && replayOriginalID == "req-original-chain" && replayID == "replay-new-chain" {
 			enqueued, written, dropped := sink.Stats()
 			require.Zero(t, dropped)
-			require.GreaterOrEqual(t, written, int64(2))
+			require.GreaterOrEqual(t, written, int64(3))
 			require.GreaterOrEqual(t, enqueued, written)
-			t.Log("real request chain persisted both replay correlation directions with correlation disabled")
+			t.Log("trusted server replay correlation persisted while direct lineage headers were ignored")
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("asynchronous replay correlation persistence did not become visible: %v", err)
+			t.Fatalf("asynchronous trusted replay correlation persistence did not become visible: %v", err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

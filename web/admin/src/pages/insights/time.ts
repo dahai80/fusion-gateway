@@ -56,10 +56,52 @@ function pad(value: number): string {
 
 function localPrefix(parts: DateParts, granularity: string): string {
     const date = `${parts.year}-${pad(parts.month)}-${pad(parts.day)}`;
-    if (granularity === "day") return date;
-    if (granularity === "hour") return `${date}T${pad(parts.hour)}`;
-    if (granularity === "minute") return `${date}T${pad(parts.hour)}:${pad(parts.minute)}`;
+    if (granularity === "day") return `${date}T00:00:00`;
+    if (granularity === "hour") return `${date}T${pad(parts.hour)}:00:00`;
+    if (granularity === "minute") return `${date}T${pad(parts.hour)}:${pad(parts.minute)}:00`;
     throw new Error(`Unsupported granularity: ${granularity}`);
+}
+
+function zoneOffset(timestamp: string, timezone: string): string {
+    const parts = partsAt(timestamp, timezone);
+    const local = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+    const instant = Math.floor(new Date(timestamp).getTime() / 1000) * 1000;
+    const offset = local - instant;
+    const sign = offset < 0 ? "-" : "+";
+    const absolute = Math.abs(offset);
+    return `${sign}${pad(Math.floor(absolute / 3_600_000))}:${pad(Math.floor((absolute % 3_600_000) / 60_000))}`;
+}
+
+function namedBucketStart(timestamp: string, timezone: string, granularity: string): string {
+    const parts = partsAt(timestamp, timezone);
+    const prefix = localPrefix(parts, granularity);
+    if (granularity !== "day") return `${prefix}${zoneOffset(timestamp, timezone)}`;
+    const localMidnight = Date.UTC(parts.year, parts.month - 1, parts.day);
+    let candidate = localMidnight;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        const actual = partsAt(new Date(candidate).toISOString(), timezone);
+        const actualLocal = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute, actual.second);
+        const correction = localMidnight - actualLocal;
+        candidate += correction;
+        if (correction === 0) return `${prefix}${zoneOffset(new Date(candidate).toISOString(), timezone)}`;
+    }
+    throw new Error(`Unable to resolve day start in timezone: ${timezone}`);
+}
+
+export function absoluteDayStart(timestamp: string, timezone: string): string {
+    if (Number.isNaN(new Date(timestamp).getTime())) throw new Error(`Invalid timestamp: ${timestamp}`);
+    if (timezone === "UTC") {
+        const date = new Date(timestamp);
+        date.setUTCHours(0, 0, 0, 0);
+        return date.toISOString();
+    }
+    if (/^[+-]\d{2}:\d{2}$/.test(timezone)) {
+        const local = new Date(fixedOffsetDate(timestamp, timezone) as string);
+        local.setUTCHours(0, 0, 0, 0);
+        const offset = new Date(fixedOffsetDate(timestamp, timezone) as string).getTime() - new Date(timestamp).getTime();
+        return new Date(local.getTime() - offset).toISOString();
+    }
+    return namedBucketStart(timestamp, timezone, "day");
 }
 
 export function bucketKey(timestamp: string, timezone: string, granularity: string): string {
@@ -74,20 +116,29 @@ export function bucketKey(timestamp: string, timezone: string, granularity: stri
             minute: date.getUTCMinutes(),
             second: date.getUTCSeconds(),
         };
-        return localPrefix(utc, granularity);
+        if (granularity === "day") return localPrefix(utc, granularity).slice(0, 10);
+        if (granularity === "hour") return localPrefix(utc, granularity).slice(0, 13);
+        return localPrefix(utc, granularity).slice(0, 16);
     }
-    const parts = partsAt(timestamp, timezone);
-    const prefix = localPrefix(parts, granularity);
-    if (granularity === "hour") {
-        const localHour = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour);
-        const offset = new Date(timestamp).getTime() - localHour;
-        const sign = offset < 0 ? "-" : "+";
-        const absolute = Math.abs(offset);
-        const hours = Math.floor(absolute / 3_600_000);
-        const minutes = Math.floor((absolute % 3_600_000) / 60_000);
-        return `${prefix}:00:00${sign}${pad(hours)}:${pad(minutes)}`;
+    return namedBucketStart(timestamp, timezone, granularity);
+}
+
+export function nextBucketStart(bucketStart: string, granularity: string, timezone: string): string {
+    const instant = new Date(bucketStart);
+    if (Number.isNaN(instant.getTime())) throw new Error(`Invalid bucket start: ${bucketStart}`);
+    if (granularity !== "day") return new Date(instant.getTime() + bucketDurationMS(granularity)).toISOString();
+    if (timezone === "UTC" || /^[+-]\d{2}:\d{2}$/.test(timezone)) return new Date(instant.getTime() + 86_400_000).toISOString();
+    const parts = partsAt(bucketStart, timezone);
+    const nextLocal = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
+    let candidate = nextLocal.getTime();
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        const actual = partsAt(new Date(candidate).toISOString(), timezone);
+        const actualLocal = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute, actual.second);
+        const correction = nextLocal.getTime() - actualLocal;
+        candidate += correction;
+        if (correction === 0) return namedBucketStart(new Date(candidate).toISOString(), timezone, "day");
     }
-    return `${prefix}:${granularity === "minute" ? "00" : ""}`.replace(/:$/, "");
+    throw new Error(`Unable to resolve next day in timezone: ${timezone}`);
 }
 
 export function anomalyBucketKey(occurrence: string, _bucketStart: string, granularity: string, timezone: string): string {

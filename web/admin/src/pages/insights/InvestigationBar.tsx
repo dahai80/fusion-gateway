@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import type { Granularity, InvestigationState, Population } from "./contracts";
 import { downloadInvestigationExport, type ExportResult } from "./export";
 import { investigationURL, parseInvestigationURL } from "./investigation";
+import { nextBucketStart } from "./time";
 import { useInvestigationState } from "./useInvestigationState";
 
 export type InvestigationRoute = "/admin/" | "/admin/insights/explorer" | "/admin/insights/latency" | "/admin/insights/compare" | "/admin/insights/capacity" | "/admin/insights/anomalies" | "/admin/insights/optimize" | "/admin/insights/slo";
@@ -51,14 +52,14 @@ export function latencyDrilldown(state: InvestigationState, bucket: {
     endpoint?: string;
 }): DrilldownTarget {
     const from = new Date(bucket.bucket);
-    const next = new Date(from.getTime() + BucketDurationMS[state.granularity]);
+    const next = nextBucketStart(bucket.bucket, state.granularity, state.timezone);
     return {
         route: "/admin/insights/explorer",
         evidenceLabel: "Inspect bucket requests",
         state: {
             ...state,
             from: from.toISOString(),
-            to: next.toISOString(),
+            to: new Date(next).toISOString(),
             backend: bucket.backend || state.backend,
             backend_type: bucket.backend_type || state.backend_type,
             model: bucket.model || state.model,

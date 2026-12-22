@@ -21,6 +21,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
+	"github.com/fusion-gateway/fusion-gateway/internal/middleware"
 )
 
 const replayTimeout = 300 * time.Second
@@ -129,6 +130,7 @@ func executeReplay(ctx context.Context, executor ReplayExecutor, original insigh
 	req.Header.Set("X-Request-ID", newRequestID)
 	req.Header.Set("X-Fusion-Replay-Original-Request-ID", original.OriginalRequestID)
 	req.Header.Set("X-Fusion-Replay-ID", newRequestID)
+	middleware.MarkServerReplay(req)
 	response, err := executor.Do(req)
 	if err != nil {
 		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
