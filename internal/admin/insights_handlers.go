@@ -341,6 +341,29 @@ func isGenerationEndpoint(endpoint string) bool {
 	}
 }
 
+func (h *Handler) handleInsightsSLO(w http.ResponseWriter, r *http.Request) {
+	if h.insights == nil {
+		h.insightsUnavailable(w)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "SLO attainment requires POST")
+		return
+	}
+	var investigation insights.Investigation
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&investigation); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid SLO investigation body: "+err.Error())
+		return
+	}
+	response, err := h.insights.SLO(r.Context(), investigation)
+	if err != nil {
+		slog.Warn("insights SLO attainment failed", "error", err)
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
 // handleInsightsLogSearch — POST /admin/api/insights/logs/search
 // Explorer DSL (plan §8): POST because the filter set is too rich for query
 // params.

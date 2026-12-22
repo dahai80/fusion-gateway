@@ -1641,6 +1641,25 @@ type Config struct {
 	// Default off — zero behavior change until
 	// accounting.attempt_journal.enabled=true.
 	Accounting AccountingConfig `mapstructure:"accounting"`
+	// Insights contains explicit analytics configuration. SLO thresholds
+	// remain unconfigured unless supplied here; no default is inferred.
+	Insights InsightsConfig `mapstructure:"insights"`
+}
+
+type InsightsConfig struct {
+	SLO SLOConfig `mapstructure:"slo"`
+}
+
+type SLOConfig struct {
+	TTFT     *SLOThreshold `mapstructure:"ttft" json:"ttft,omitempty"`
+	TPOT     *SLOThreshold `mapstructure:"tpot" json:"tpot,omitempty"`
+	EndToEnd *SLOThreshold `mapstructure:"end_to_end" json:"end_to_end,omitempty"`
+}
+
+type SLOThreshold struct {
+	TargetMS      float64  `mapstructure:"target_ms" json:"target_ms"`
+	AttainmentPct *float64 `mapstructure:"attainment_pct" json:"attainment_pct"`
+	Streaming     *bool    `mapstructure:"streaming" json:"streaming,omitempty"`
 }
 
 // RoutingEventsConfig points the #832 routing-decision emitter at the
@@ -3089,6 +3108,9 @@ func ValidManifestCategory(c string) bool {
 }
 
 func validate(cfg *Config) error {
+	if err := validateInsightsSLO(cfg.Insights.SLO); err != nil {
+		return err
+	}
 	if cfg.Server.Port <= 0 || cfg.Server.Port > 65535 {
 		return fmt.Errorf("invalid server port: %d", cfg.Server.Port)
 	}

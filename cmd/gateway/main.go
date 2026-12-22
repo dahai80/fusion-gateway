@@ -141,6 +141,16 @@ func mergedPricingTable(p config.PricingConfig) map[string]config.ModelPrice {
 	return merged
 }
 
+func insightsSLOConfig(cfg config.SLOConfig) insights.SLOConfig {
+	convert := func(threshold *config.SLOThreshold) *insights.SLOThreshold {
+		if threshold == nil {
+			return nil
+		}
+		return &insights.SLOThreshold{TargetMS: threshold.TargetMS, AttainmentPct: threshold.AttainmentPct, Streaming: threshold.Streaming}
+	}
+	return insights.SLOConfig{TTFT: convert(cfg.TTFT), TPOT: convert(cfg.TPOT), EndToEnd: convert(cfg.EndToEnd)}
+}
+
 // supervisorActive reports whether fusion-supervisor (fusion-sv) owns the
 // service lifecycle. When active, it starts fusion-mlx in its core layer on
 // `fusion-sv up` and is authoritative for stop on `fusion-sv down`. Gateway's
@@ -602,6 +612,7 @@ func run(configPath string) error {
 		// #564: read-time pricing for the insights aggregations, hot-reload
 		// aware (557 lesson: startup-built config features need a reload path).
 		insightsSvc.SetPricing(mergedPricingTable(snap.Config.Pricing))
+		insightsSvc.SetSLOConfig(insightsSLOConfig(snap.Config.Insights.SLO))
 		// P3b (plan §15.4): 30s hardware snapshots into fg_hw_samples, and
 		// the gateway lifecycle stamp into fg_gateway_events.
 		sink.StartHWSampler(context.Background(), hwCollector.Latest)
@@ -936,6 +947,7 @@ func run(configPath string) error {
 		// #564: re-apply insights pricing so price edits take effect on reload.
 		if insightsSvc != nil {
 			insightsSvc.SetPricing(mergedPricingTable(newSnap.Config.Pricing))
+			insightsSvc.SetSLOConfig(insightsSLOConfig(newSnap.Config.Insights.SLO))
 		}
 		// #453: converge the shell manifest registry's static fallback list —
 		// without this a module added to web_shell.manifests at runtime was

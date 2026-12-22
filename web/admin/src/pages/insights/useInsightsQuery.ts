@@ -6,11 +6,13 @@ import { failQuery, initialPanelState, startQuery, succeedQuery, type PanelState
 interface QueryOptions<T> {
     path: string;
     params?: Record<string, unknown>;
+    body?: Record<string, unknown>;
+    method?: "GET" | "POST";
     key: string;
     select?: (body: Record<string, unknown>) => T;
 }
 
-export default function useInsightsQuery<T>({ path, params, key, select }: QueryOptions<T>) {
+export default function useInsightsQuery<T>({ path, params, body, method = "GET", key, select }: QueryOptions<T>) {
     const [state, setState] = useState<PanelState<T>>(() => initialPanelState<T>());
     const [meta, setMeta] = useState<ResponseMeta | undefined>();
     const [reload, setReload] = useState(0);
@@ -26,7 +28,10 @@ export default function useInsightsQuery<T>({ path, params, key, select }: Query
         requestCounter.current += 1;
         const requestID = requestCounter.current;
         setState((current) => startQuery(current, key));
-        client.get(path, { params, signal: controller.signal }).then((response) => {
+        const request = method === "POST"
+            ? client.post(path, body, { signal: controller.signal })
+            : client.get(path, { params, signal: controller.signal });
+        request.then((response) => {
             const body = response.data as Record<string, unknown>;
             const bodyMeta = body.meta as ResponseMeta | undefined;
             const sourceMeta = Array.isArray(body.sources) ? body as unknown as ResponseMeta : bodyMeta;
@@ -46,7 +51,7 @@ export default function useInsightsQuery<T>({ path, params, key, select }: Query
             }
         });
         return () => controller.abort();
-    }, [path, key, reload]);
+    }, [path, key, reload, method, body]);
 
     return { state, meta, refresh };
 }

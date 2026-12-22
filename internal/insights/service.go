@@ -27,6 +27,7 @@ type Service struct {
 	// SetPricing on startup and config hot reload.
 	pricing          atomic.Pointer[pricingSnapshot]
 	persistenceStats atomic.Pointer[PersistenceStats]
+	sloConfig        atomic.Pointer[SLOConfig]
 	detectorHealthMu sync.Mutex
 	detectorHealth   *SourceHealth
 }

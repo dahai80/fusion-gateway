@@ -71,6 +71,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
     // percentiles, top models/backends, trend). Same strict role + reasoning
     // as the other insights endpoints.
     mux.HandleFunc("/admin/api/insights/overview", h.requireAdminRoleStrict(h.handleInsightsOverview))
+    mux.HandleFunc("/admin/api/insights/slo", h.requireAdminRoleStrict(h.handleInsightsSLO))
     mux.HandleFunc("/admin/api/insights/errors", h.requireAdminRoleStrict(h.handleInsightsErrors))
     mux.HandleFunc("/admin/api/insights/spend", h.requireAdminRoleStrict(h.handleInsightsSpend))
     mux.HandleFunc("/admin/api/insights/summary", h.requireAdminRoleStrict(h.handleInsightsSummary))

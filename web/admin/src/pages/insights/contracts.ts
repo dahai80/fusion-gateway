@@ -72,12 +72,36 @@ export interface ResponseMeta {
             period?: string;
         };
         population: Population;
-        filters: Omit<InvestigationState, "from" | "to" | "timezone" | "granularity" | "population" | "aggregation_version">;
+        filters: Partial<Omit<InvestigationState, "from" | "to" | "timezone" | "granularity" | "population" | "aggregation_version">>;
         aggregation_version: string;
     };
     sources: SourceStatus[];
     coverage: Coverage;
     metrics: Record<string, MetricMeta>;
+}
+
+export type SLOStatus = "met" | "not_met" | "no_eligible_samples" | "not_configured";
+
+export interface SLOMetricAttainment {
+    target_ms: number;
+    target_attainment_pct: number;
+    observed_attainment_pct: number | null;
+    attaining_samples: number;
+    status: Exclude<SLOStatus, "not_configured">;
+    metric: MetricMeta;
+}
+
+export interface SLOResponse {
+    attainment: {
+        status: SLOStatus;
+        joint_attainment_pct: number | null;
+        attaining_requests: number;
+        eligible_requests: number;
+        population: Population;
+        target_attainment_pct: number | null;
+        metrics: Partial<Record<"ttft" | "tpot" | "end_to_end" | "queue_wait", SLOMetricAttainment>>;
+    };
+    meta: ResponseMeta;
 }
 
 export interface ExportMetadata {

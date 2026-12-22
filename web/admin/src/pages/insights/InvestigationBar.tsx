@@ -5,7 +5,7 @@ import type { Granularity, InvestigationState, Population } from "./contracts";
 import { investigationURL, parseInvestigationURL } from "./investigation";
 import { useInvestigationState } from "./useInvestigationState";
 
-export type InvestigationRoute = "/admin/" | "/admin/insights/explorer" | "/admin/insights/latency" | "/admin/insights/compare" | "/admin/insights/capacity" | "/admin/insights/anomalies" | "/admin/insights/optimize";
+export type InvestigationRoute = "/admin/" | "/admin/insights/explorer" | "/admin/insights/latency" | "/admin/insights/compare" | "/admin/insights/capacity" | "/admin/insights/anomalies" | "/admin/insights/optimize" | "/admin/insights/slo";
 
 export type DrilldownTarget = {
     route: InvestigationRoute;
@@ -34,6 +34,7 @@ const routes: { route: InvestigationRoute; label: string }[] = [
     { route: "/admin/insights/capacity", label: "Capacity" },
     { route: "/admin/insights/anomalies", label: "Anomalies" },
     { route: "/admin/insights/optimize", label: "Optimize" },
+    { route: "/admin/insights/slo", label: "SLO" },
 ];
 
 export function DrilldownLink({ route, state, evidenceLabel }: DrilldownTarget) {

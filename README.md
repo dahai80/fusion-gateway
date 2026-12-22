@@ -1410,6 +1410,7 @@ dedicated read pool with a 10s `statement_timeout` and are window-guarded
 |---|---|---|
 | GET | `/admin/api/insights/latency` | TTFT/TPOT p50/p95/p99 timeseries; `granularity=minute\|hour\|day`, filters `backend`/`model`/`project_id` |
 | GET | `/admin/api/insights/compare` | per backend×model side-by-side: latency percentiles, success rate, tokens/sec, cost |
+| POST | `/admin/api/insights/slo` | Explicit-only joint latency attainment for one successful streaming or non-streaming generation population; returns `not_configured` without configured targets. Investigation filters go in the POST body; targets remain server-side. See [Insights investigation and SLO](docs/insights-investigation.md). |
 | GET | `/admin/api/insights/overview` | Dashboard rollup: KPI totals, latency percentiles, gateway cache hit rates, top models/backends, trend series. `scope=llm` (default) aggregates product LLM endpoints only; `scope=all` includes non-LLM traffic (#564) |
 | GET | `/admin/api/insights/errors` | PG error aggregation: endpoint × status_code × message groups, count desc (replaces the deprecated in-memory analytics/errors surface); `scope`, `limit` (#564) |
 | GET | `/admin/api/insights/spend` | per-API-key spend: requests/errors/success rate/tokens/cost, priced at read time from `pricing.model_pricing`; `scope`, `limit` (#564) |

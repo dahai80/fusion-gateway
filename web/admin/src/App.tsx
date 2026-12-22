@@ -46,6 +46,7 @@ import Reports from "./pages/insights/Reports";
 import Governance from "./pages/insights/Governance";
 import Capacity from "./pages/insights/Capacity";
 import Dashboard from "./pages/insights/Dashboard";
+import SLO from "./pages/insights/SLO";
 
 // #471: the console runs in a same-origin iframe inside the shell host, so
 // the HttpOnly shell session cookie rides along. Before bouncing to the
@@ -147,6 +148,7 @@ export default function App() {
                         <Route path="insights/reports" element={<Reports />} />
                         <Route path="insights/governance" element={<Governance />} />
                         <Route path="insights/capacity" element={<Capacity />} />
+                        <Route path="insights/slo" element={<SLO />} />
                         <Route path="settings" element={<Navigate to="/admin/config/providers" replace />} />
                         <Route path="config/providers" element={<Providers />} />
                         <Route path="config/server" element={<ServerConfig />} />
