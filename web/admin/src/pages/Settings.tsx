@@ -2,9 +2,9 @@ import { useState, useEffect, useCallback } from "react";
 import {
     Card, Form, InputNumber, Switch, Button, Spin, Row, Col,
     Typography, message, Divider, Input, Table, Modal, Tag, Space,
-    Select, Popconfirm,
+    Select, Popconfirm, Tooltip,
 } from "antd";
-import { EditOutlined, DeleteOutlined, PlusOutlined } from "@ant-design/icons";
+import { EditOutlined, DeleteOutlined, PlusOutlined, ThunderboltOutlined, CheckCircleOutlined } from "@ant-design/icons";
 import client from "../api/client";
 
 const { Title, Text } = Typography;
@@ -45,13 +45,33 @@ interface BackendEntry {
     api_key: string;
     timeout: string;
     enabled: boolean;
+    models?: string[];
+}
+
+// Provider catalog row (GET /admin/api/config/backends/catalog).
+interface CatalogEntry {
+    type: string;
+    purpose: string;
+    default_base_url: string;
+    discovery: string;
+    editable_base_url: boolean;
+    registered: boolean;
+}
+
+interface VerifyResult {
+    healthy: boolean;
+    model_count: number;
+    checked_at: string;
+    error?: string;
 }
 
 interface BackendFormValues {
+    type: string;
     base_url: string;
     api_key: string;
     enabled: boolean;
     timeout: string;
+    models: string[];
 }
 
 interface RatioTierFormValues {
@@ -76,6 +96,11 @@ export default function Settings() {
     const [backendModalOpen, setBackendModalOpen] = useState(false);
     const [backendForm] = Form.useForm<BackendFormValues>();
     const [backendSaving, setBackendSaving] = useState(false);
+    const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
+    const [discoveredIds, setDiscoveredIds] = useState<string[]>([]);
+    const [discovering, setDiscovering] = useState(false);
+    const [verifyResults, setVerifyResults] = useState<Record<string, VerifyResult>>({});
+    const [verifyingName, setVerifyingName] = useState<string | null>(null);
 
     // RatioTiers state
     const [ratioRules, setRatioRules] = useState<RatioTierRule[]>([]);
@@ -136,9 +161,19 @@ export default function Settings() {
         }
     };
 
+    const fetchCatalog = async () => {
+        try {
+            const res = await client.get("/config/backends/catalog");
+            setCatalog(res.data?.catalog || []);
+        } catch (err) {
+            console.error("Failed to fetch backend catalog:", err);
+        }
+    };
+
     useEffect(() => {
         fetchConfig();
         fetchBackends();
+        fetchCatalog();
     }, []);
 
     const buildPayload = useCallback(() => {
@@ -184,13 +219,71 @@ export default function Settings() {
 
     const handleEditBackend = (record: BackendEntry) => {
         setEditBackend(record);
+        setDiscoveredIds([]);
         backendForm.setFieldsValue({
+            type: record.type,
             base_url: record.base_url,
             api_key: "",
             enabled: record.enabled,
             timeout: record.timeout,
+            models: record.models || [],
         });
         setBackendModalOpen(true);
+    };
+
+    const handleAddBackend = () => {
+        setEditBackend(null);
+        setDiscoveredIds([]);
+        const defaultType = catalog[0]?.type || "openai-compatible";
+        backendForm.setFieldsValue({
+            type: defaultType,
+            base_url: "",
+            api_key: "",
+            enabled: true,
+            timeout: "60s",
+            models: [],
+        });
+        setBackendModalOpen(true);
+    };
+
+    const handleDiscoverModels = async () => {
+        if (!editBackend) return;
+        setDiscovering(true);
+        try {
+            const res = await client.post(`/config/backends/${editBackend.name}/discover-models`);
+            const data = res.data?.data || res.data || {};
+            if (data.unsupported) {
+                message.info("Model discovery unavailable for this provider");
+                return;
+            }
+            if (data.error) {
+                message.error(`Discovery failed: ${data.error}`);
+                return;
+            }
+            const ids: string[] = (data.models || []).map((m: { id: string }) => m.id);
+            backendForm.setFieldsValue({ models: ids });
+            setDiscoveredIds(ids);
+            message.success(`Discovered ${ids.length} models from upstream`);
+        } catch (err) {
+            console.error("Failed to discover models:", err);
+            message.error("Failed to discover models");
+        } finally {
+            setDiscovering(false);
+        }
+    };
+
+    const handleVerifyBackend = async (record: BackendEntry) => {
+        setVerifyingName(record.name);
+        try {
+            const res = await client.post(`/config/backends/${record.name}/verify`);
+            const data: VerifyResult = res.data?.data || res.data;
+            setVerifyResults(prev => ({ ...prev, [record.name]: data }));
+        } catch (err) {
+            console.error("Failed to verify backend:", err);
+            message.error("Failed to verify backend");
+        } finally {
+            setVerifyingName(null);
+        }
     };
 
     const handleToggleBackend = async (record: BackendEntry) => {
@@ -206,7 +299,6 @@ export default function Settings() {
     };
 
     const handleBackendSave = async () => {
-        if (!editBackend) return;
         try {
             const values = await backendForm.validateFields();
             setBackendSaving(true);
@@ -214,12 +306,19 @@ export default function Settings() {
                 base_url: values.base_url,
                 enabled: values.enabled,
                 timeout: values.timeout,
+                models: (values.models || []).map((m: string) => m.trim()).filter(Boolean),
             };
             if (values.api_key && values.api_key.trim() !== "") {
                 payload.api_key = values.api_key;
             }
-            await client.put(`/config/backends/${editBackend.name}`, payload);
-            message.success(`Backend ${editBackend.name} updated, hot reload will apply`);
+            if (editBackend) {
+                await client.put(`/config/backends/${editBackend.name}`, payload);
+                message.success(`Backend ${editBackend.name} updated, hot reload will apply`);
+            } else {
+                payload.type = values.type;
+                await client.post("/config/backends", payload);
+                message.success("Backend created, hot reload will apply");
+            }
             setBackendModalOpen(false);
             fetchBackends();
         } catch (err) {
@@ -456,13 +555,46 @@ export default function Settings() {
             ),
         },
         {
+            title: "Health",
+            key: "health",
+            render: (_: unknown, record: BackendEntry) => {
+                const vr = verifyResults[record.name];
+                if (!vr) return <Text type="secondary">—</Text>;
+                if (vr.healthy) {
+                    return (
+                        <Space size={4}>
+                            <CheckCircleOutlined style={{ color: "#52c41a" }} />
+                            <Text>{vr.model_count} models</Text>
+                            <Text type="secondary">{vr.checked_at}</Text>
+                        </Space>
+                    );
+                }
+                return (
+                    <Space size={4}>
+                        <Tag color="red">{vr.error}</Tag>
+                    </Space>
+                );
+            },
+        },
+        {
             title: "Actions",
             key: "actions",
-            width: 80,
+            width: 160,
             render: (_: unknown, record: BackendEntry) => (
-                <Button type="link" size="small" icon={<EditOutlined />} onClick={() => handleEditBackend(record)}>
-                    Edit
-                </Button>
+                <Space size={4}>
+                    <Button type="link" size="small" icon={<EditOutlined />} onClick={() => handleEditBackend(record)}>
+                        Edit
+                    </Button>
+                    <Button
+                        type="link"
+                        size="small"
+                        icon={<ThunderboltOutlined />}
+                        loading={verifyingName === record.name}
+                        onClick={() => handleVerifyBackend(record)}
+                    >
+                        Verify
+                    </Button>
+                </Space>
             ),
         },
     ];
@@ -480,7 +612,15 @@ export default function Settings() {
                 </Button>
             </div>
 
-            <Card title="Cloud Backends" style={{ marginBottom: 24 }}>
+            <Card
+                title="Cloud Backends"
+                style={{ marginBottom: 24 }}
+                extra={
+                    <Button type="primary" size="small" icon={<PlusOutlined />} onClick={handleAddBackend}>
+                        Add Backend
+                    </Button>
+                }
+            >
                 <Text type="secondary" style={{ display: "block", marginBottom: 16 }}>
                     Configure cloud provider URL and API Key. When routing decides "go cloud", these backends are used.
                     Changes are written to config.yaml and applied via hot reload.
@@ -691,6 +831,22 @@ export default function Settings() {
                 destroyOnClose
             >
                 <Form form={backendForm} layout="vertical">
+                    <Form.Item label="Type" name="type" rules={[{ required: true, message: "Required" }]}>
+                        <Select
+                            placeholder="Provider type"
+                            options={catalog.map(c => ({
+                                value: c.type,
+                                label: (
+                                    <Space size={8}>
+                                        <span>{c.type}</span>
+                                        <Text type="secondary" style={{ fontSize: 12 }}>{c.purpose}</Text>
+                                    </Space>
+                                ),
+                            }))}
+                            showSearch
+                            optionFilterProp="value"
+                        />
+                    </Form.Item>
                     <Form.Item label="Base URL" name="base_url" rules={[{ required: true, message: "Required" }]}>
                         <Input placeholder="https://api.example.com/v1" />
                     </Form.Item>
@@ -700,6 +856,56 @@ export default function Settings() {
                     </Form.Item>
                     <Form.Item label="Timeout" name="timeout">
                         <Input placeholder="60s" />
+                    </Form.Item>
+                    {/* shouldUpdate render prop: type select value drives the
+                        discover button + hint reactively (catalog-driven). */}
+                    <Form.Item noStyle shouldUpdate={(prev, cur) => prev.type !== cur.type}>
+                        {({ getFieldValue }) => {
+                            const entry = catalog.find(c => c.type === getFieldValue("type"));
+                            return (
+                                <Form.Item
+                                    label={
+                                        <Space size={8}>
+                                            <span>Models</span>
+                                            {entry && entry.discovery !== "none" && (
+                                                <Button
+                                                    type="link"
+                                                    size="small"
+                                                    icon={<ThunderboltOutlined />}
+                                                    loading={discovering}
+                                                    onClick={handleDiscoverModels}
+                                                >
+                                                    Discover Models
+                                                </Button>
+                                            )}
+                                        </Space>
+                                    }
+                                >
+                                    {entry && entry.discovery === "none" ? (
+                                        <Text type="secondary">Model discovery unavailable for this provider</Text>
+                                    ) : (
+                                        <>
+                                            <Form.Item name="models" noStyle>
+                                                <Select
+                                                    mode="tags"
+                                                    placeholder="Model ids, or use Discover Models"
+                                                    open={false}
+                                                />
+                                            </Form.Item>
+                                            {discoveredIds.length > 0 && (
+                                                <div style={{ marginTop: 8 }}>
+                                                    {discoveredIds.map(id => (
+                                                        <Tooltip key={id} title="discovered from upstream">
+                                                            <Tag color="geekblue" style={{ marginBottom: 4 }}>{id}</Tag>
+                                                        </Tooltip>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </>
+                                    )}
+                                </Form.Item>
+                            );
+                        }}
                     </Form.Item>
                     <Form.Item name="enabled" valuePropName="checked" label="Enabled">
                         <Switch checkedChildren="ON" unCheckedChildren="OFF" />

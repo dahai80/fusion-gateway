@@ -6,23 +6,29 @@
     "scripts": {
         "dev": "vite",
         "build": "tsc && vite build",
-        "preview": "vite preview"
+        "preview": "vite preview",
+        "test": "vitest run"
     },
     "dependencies": {
+        "@ant-design/icons": "^5.4.0",
+        "antd": "^5.21.0",
+        "axios": "^1.7.7",
+        "lucide-react": "^0.468.0",
         "react": "^18.3.1",
         "react-dom": "^18.3.1",
-        "antd": "^5.21.0",
-        "@ant-design/icons": "^5.4.0",
-        "axios": "^1.7.7",
-        "recharts": "^2.12.7",
         "react-router-dom": "^6.26.2",
-        "lucide-react": "^0.468.0"
+        "recharts": "^2.12.7"
     },
     "devDependencies": {
-        "vite": "^5.4.8",
-        "@vitejs/plugin-react": "^4.3.1",
-        "typescript": "^5.6.2",
+        "@testing-library/dom": "^10.4.2",
+        "@testing-library/jest-dom": "^6.9.1",
+        "@testing-library/react": "^16.3.3",
         "@types/react": "^18.3.5",
-        "@types/react-dom": "^18.3.0"
+        "@types/react-dom": "^18.3.0",
+        "@vitejs/plugin-react": "^4.3.1",
+        "jsdom": "^25.0.1",
+        "typescript": "^5.6.2",
+        "vite": "^5.4.8",
+        "vitest": "^2.1.9"
     }
 }
