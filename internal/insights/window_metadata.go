@@ -35,9 +35,17 @@ func (s *Service) WindowMetadata(ctx context.Context, fromStr, toStr, scope, dim
 	}
 	var rows int64
 	var earliest, latest *time.Time
-	query := `SELECT count(*), min(bucket), max(bucket) FROM (SELECT min(ts) AS bucket FROM fg_request_logs WHERE ts >= $1 AND ts < $2` + scopeClause(scope) + where + groupBy + `) groups`
-	if err := s.pool.QueryRow(ctx, query, from, to).Scan(&rows, &earliest, &latest); err != nil {
-		slog.Error("window metadata query failed", "kind", kind, "error", err)
+	// Group count and row bounds are computed separately: max(min(ts) per
+	// group) is the newest group's earliest row, not the newest sample, and
+	// feeding it in as `latest` corrupted freshness and persistence metadata.
+	countQuery := `SELECT count(*) FROM (SELECT 1 FROM fg_request_logs WHERE ts >= $1 AND ts < $2` + scopeClause(scope) + where + groupBy + `) groups`
+	if err := s.pool.QueryRow(ctx, countQuery, from, to).Scan(&rows); err != nil {
+		slog.Error("window metadata count query failed", "kind", kind, "error", err)
+		return ResponseMeta{}, err
+	}
+	boundsQuery := `SELECT min(ts), max(ts) FROM fg_request_logs WHERE ts >= $1 AND ts < $2` + scopeClause(scope) + where
+	if err := s.pool.QueryRow(ctx, boundsQuery, from, to).Scan(&earliest, &latest); err != nil {
+		slog.Error("window metadata bounds query failed", "kind", kind, "error", err)
 		return ResponseMeta{}, err
 	}
 	meta := s.responseMeta(investigationFor(from, to, "UTC", "", population, InvestigationFilters{}), rows, earliest, latest, latest, sourceStatuses(rows))

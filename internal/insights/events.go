@@ -165,6 +165,14 @@ func (s *Service) Events(ctx context.Context, level, event string, limit int) ([
 }
 
 func (s *Service) EventsResponse(ctx context.Context, level, event string, limit int) (*EventsResponse, error) {
+	// Mirror Events()' normalization so the truncation check below compares
+	// against the limit actually used by the query, not the raw argument.
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
 	rows, err := s.Events(ctx, level, event, limit)
 	if err != nil {
 		return nil, err
@@ -178,7 +186,18 @@ func (s *Service) EventsResponse(ctx context.Context, level, event string, limit
 	if earliest != nil && latest != nil {
 		from, to = *earliest, *latest
 	}
-	return &EventsResponse{Events: rows, Total: len(rows), Meta: s.responseMeta(investigationFor(from, to, "UTC", "", PopulationAllRequests, InvestigationFilters{}), int64(len(rows)), earliest, latest, latest, eventSourceStatuses(int64(len(rows))))}, nil
+	meta := s.responseMeta(investigationFor(from, to, "UTC", "", PopulationAllRequests, InvestigationFilters{}), int64(len(rows)), earliest, latest, latest, eventSourceStatuses(int64(len(rows))))
+	// The events query is unbounded newest-first with a row cap: when the cap
+	// is hit, older matching rows exist but the total is unknown. Mark that
+	// truncation explicitly instead of reporting returned==total as complete.
+	if len(rows) >= limit {
+		meta.Coverage.Truncated = true
+		meta.Coverage.Limitations = append(meta.Coverage.Limitations, "newest_first_cap_total_unknown")
+	}
+	if earliest != nil && latest != nil {
+		meta.Coverage.Limitations = append(meta.Coverage.Limitations, "window_derived_from_returned_rows_not_query_bounds")
+	}
+	return &EventsResponse{Events: rows, Total: len(rows), Meta: meta}, nil
 }
 
 // HWSampleRow is one fg_hw_samples row (dashboard HW overlay, plan §14).

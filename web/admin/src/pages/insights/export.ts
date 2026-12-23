@@ -101,7 +101,7 @@ export async function downloadInvestigationExport(state: InvestigationState): Pr
         const coverage = metadata.coverage;
         return {
             status: "Complete",
-            notice: `Complete with row_cap_oldest_matching_rows: exported ${coverage.returned_rows ?? terminal.rows_written ?? 0} of ${coverage.total_rows ?? "unknown"} matching rows`,
+            notice: `Complete with row_cap_oldest_matching_rows: exported ${terminal.rows_written ?? coverage.returned_rows ?? 0} of ${coverage.total_rows ?? "unknown"} matching rows`,
         };
     }
     return { status: "Complete", notice: "Complete" };

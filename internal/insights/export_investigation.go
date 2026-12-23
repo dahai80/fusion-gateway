@@ -8,8 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -193,6 +193,10 @@ func ExportInvestigation(ctx context.Context, db RowQuery, w io.Writer, req Expo
 		supplied.Coverage.Truncated = true
 		supplied.Coverage.Limitations = append(supplied.Coverage.Limitations, "row_cap_oldest_matching_rows")
 	}
+	// ReturnedRows here is the planned row count before streaming starts; the
+	// terminal record's RowsWritten is the only confirmed count. Scan or write
+	// failures mid-stream make the terminal the authoritative number, so the
+	// metadata carries a limitation saying exactly that.
 	supplied.Coverage.ReturnedRows = min(int64(req.Limit), total)
 	supplied.Coverage.TotalRows = &total
 	supplied.Coverage.EarliestSampleAt = earliest
@@ -200,9 +204,10 @@ func ExportInvestigation(ctx context.Context, db RowQuery, w io.Writer, req Expo
 	supplied.Coverage.LatestPersistedAt = latest
 	supplied.RecordType = "metadata"
 	supplied.Version = ExportVersion
-	if supplied.AggregationVersion == "" {
-		supplied.AggregationVersion = req.Investigation.AggregationVersion
-	}
+	// Aggregation version is a server-side fact: honor the server caller's
+	// supplied metadata, but never inherit it from the client request — the
+	// old empty-fallback to req.Investigation.AggregationVersion let a caller
+	// stamp a false reproducibility version into authoritative exports.
 	if supplied.AggregationVersion == "" {
 		supplied.AggregationVersion = "v1"
 	}
@@ -222,7 +227,7 @@ func ExportInvestigation(ctx context.Context, db RowQuery, w io.Writer, req Expo
 	if supplied.ComparabilityLimits == nil {
 		supplied.ComparabilityLimits = []string{"not_a_controlled_experiment", "correlation_does_not_imply_causation"}
 	}
-	supplied.Coverage.Limitations = append(supplied.Coverage.Limitations, "request_payloads_excluded", "credentials_excluded")
+	supplied.Coverage.Limitations = append(supplied.Coverage.Limitations, "request_payloads_excluded", "credentials_excluded", "metadata_returned_rows_is_expected_count_terminal_rows_written_is_actual")
 	supplied.Coverage.Limitations = append(supplied.Coverage.Limitations, req.CompatibilityLimitations...)
 	encoder := json.NewEncoder(w)
 	if err := encoder.Encode(supplied); err != nil {
@@ -264,12 +269,22 @@ func ExportInvestigation(ctx context.Context, db RowQuery, w io.Writer, req Expo
 	return writeExportTerminal(encoder, "complete", returned, nil)
 }
 
+// renumberFilterPlaceholders shifts every $N placeholder by offset in a single
+// left-to-right pass. The previous highest-first strings.ReplaceAll loop
+// corrupted two-digit results: $8 -> $10, then the $1 pass turned $10 into $30
+// (and $9 -> $11 -> $31). The regex pass never re-scans its own output, so
+// $8 -> $10 and $9 -> $11 survive intact.
 func renumberFilterPlaceholders(filter string, offset int) string {
-	for index := 9; index >= 1; index-- {
-		filter = strings.ReplaceAll(filter, "$"+strconv.Itoa(index), "$"+strconv.Itoa(index+offset))
-	}
-	return filter
+	return filterPlaceholderRe.ReplaceAllStringFunc(filter, func(match string) string {
+		number, err := strconv.Atoi(match[1:])
+		if err != nil {
+			return match
+		}
+		return "$" + strconv.Itoa(number+offset)
+	})
 }
+
+var filterPlaceholderRe = regexp.MustCompile(`\$\d+`)
 
 func writeExportTerminal(encoder *json.Encoder, outcome string, rows int64, streamErr error) error {
 	record := ExportTerminal{RecordType: "terminal", Outcome: outcome, RowsWritten: rows}
@@ -336,7 +351,7 @@ func (s *Service) ExportInvestigation(ctx context.Context, w io.Writer, req Expo
 	costRows.Close()
 	metadata := ExportMetadata{
 		GatewayVersion: "dev", GatewayCommit: "unknown",
-		AggregationVersion: req.Investigation.AggregationVersion,
+		AggregationVersion: "v1",
 		RecordedCost:       recorded, CurrentPriceEstimate: estimate,
 		ComparisonMode:      "observational",
 		ComparabilityLimits: []string{"not_a_controlled_experiment", "correlation_does_not_imply_causation"},

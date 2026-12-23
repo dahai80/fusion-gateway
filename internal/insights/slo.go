@@ -176,12 +176,18 @@ func (s *Service) SLO(ctx context.Context, raw Investigation) (*SLOResponse, err
 	status := "no_eligible_samples"
 	if joint != nil {
 		status = "not_met"
-		if *joint >= *target {
+		// Joint attainment is only "met" when the joint percentage clears the
+		// strictest configured target AND every sampled metric clears its own
+		// target. Comparing the joint percentage against the minimum target
+		// alone let a joint result report "met" while a stricter metric
+		// objective was failing.
+		if *joint >= *target && allSampledMetricsMet(metrics) {
 			status = "met"
 		}
 	} else {
 		limitations = append(limitations, "no_eligible_samples")
 	}
+	limitations = append(limitations, "joint_met_requires_every_sampled_metric_target")
 	source := "current"
 	if aggregate.denominator == 0 {
 		source = "empty"
@@ -193,6 +199,18 @@ func (s *Service) SLO(ctx context.Context, raw Investigation) (*SLOResponse, err
 		meta.Metrics[name] = metric.Metric
 	}
 	return &SLOResponse{Attainment: SLOAttainment{Status: status, JointAttainmentPct: joint, AttainingRequests: aggregate.attainingJoint, EligibleRequests: aggregate.eligible, Population: population, TargetAttainmentPct: target, Metrics: metrics}, Meta: meta}, nil
+}
+
+func allSampledMetricsMet(metrics map[string]SLOMetricAttainment) bool {
+	for _, metric := range metrics {
+		if metric.ObservedAttainmentPct == nil {
+			continue
+		}
+		if metric.Status != "met" {
+			return false
+		}
+	}
+	return true
 }
 
 func attainmentPercentage(denominator, numerator int64) *float64 {
