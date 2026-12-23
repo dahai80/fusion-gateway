@@ -66,6 +66,7 @@ interface VerifyResult {
 }
 
 interface BackendFormValues {
+    name: string;
     type: string;
     base_url: string;
     api_key: string;
@@ -236,6 +237,7 @@ export default function Settings() {
         setDiscoveredIds([]);
         const defaultType = catalog[0]?.type || "openai-compatible";
         backendForm.setFieldsValue({
+            name: "",
             type: defaultType,
             base_url: "",
             api_key: "",
@@ -316,6 +318,7 @@ export default function Settings() {
                 message.success(`Backend ${editBackend.name} updated, hot reload will apply`);
             } else {
                 payload.type = values.type;
+                payload.name = values.name;
                 await client.post("/config/backends", payload);
                 message.success("Backend created, hot reload will apply");
             }
@@ -831,10 +834,20 @@ export default function Settings() {
                 destroyOnClose
             >
                 <Form form={backendForm} layout="vertical">
+                    {!editBackend && (
+                        <Form.Item label="Name" name="name"
+                            rules={[
+                                { required: true, message: "Required" },
+                                { pattern: /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/, message: "Letters, digits, _ . - (max 64)" },
+                            ]}
+                        >
+                            <Input placeholder="Backend name, e.g. my-openai" />
+                        </Form.Item>
+                    )}
                     <Form.Item label="Type" name="type" rules={[{ required: true, message: "Required" }]}>
                         <Select
                             placeholder="Provider type"
-                            options={catalog.map(c => ({
+                            options={catalog.filter(c => c.registered).map(c => ({
                                 value: c.type,
                                 label: (
                                     <Space size={8}>

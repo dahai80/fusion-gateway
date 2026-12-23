@@ -33,6 +33,7 @@ const routingConfig = {
 const catalog = [
     { type: "openai-compatible", purpose: "inference", default_base_url: "", discovery: "openai-models", editable_base_url: true, registered: true },
     { type: "deepseek", purpose: "inference", default_base_url: "https://api.deepseek.com", discovery: "none", editable_base_url: false, registered: true },
+    { type: "openai", purpose: "inference", default_base_url: "https://api.openai.com", discovery: "openai-models", editable_base_url: false, registered: false },
 ];
 
 const backends = [
@@ -128,8 +129,36 @@ describe("Settings catalog-driven backend form", () => {
         render(<Settings />);
         await screen.findByText("probe");
         fireEvent.click(screen.getByRole("button", { name: /verify/i }));
-        expect(await screen.findByText(/2 models/i)).toBeInTheDocument();
-        expect(await screen.findByText(/2026-12-23T12:00:00Z/i)).toBeInTheDocument();
+        // waitFor re-queries each tick — the badge node is replaced by the
+        // verifyingName setState re-render.
+        await waitFor(() => expect(screen.getByText(/2 models/i)).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText(/2026-12-23T12:00:00Z/i)).toBeInTheDocument());
+    });
+
+    it("create backend posts a name and only instantiable (registered) types", async () => {
+        render(<Settings />);
+        await screen.findByText("probe");
+        fireEvent.click(screen.getByRole("button", { name: /add backend/i }));
+        await screen.findAllByText("Base URL");
+        const typeSelect = document.querySelector(".ant-modal .ant-select .ant-select-selector");
+        fireEvent.mouseDown(typeSelect!);
+        await waitFor(() => {
+            const opts = Array.from(document.querySelectorAll(".ant-select-item-option"));
+            // openai is registered:false — no factory can instantiate it, the
+            // select must not offer it.
+            expect(opts.some(o => o.textContent?.includes("openai-compatible"))).toBe(true);
+            expect(opts.every(o => !(o.textContent?.includes("openai") && !o.textContent?.includes("compatible")))).toBe(true);
+        });
+        // close the dropdown by picking the already-selected type
+        const ocOption = Array.from(document.querySelectorAll(".ant-select-item-option"))
+            .find(o => o.textContent?.includes("openai-compatible"));
+        fireEvent.click(ocOption!);
+        const nameInput = await screen.findByPlaceholderText(/name/i);
+        fireEvent.change(nameInput, { target: { value: "new-backend" } });
+        const urlInputs = await screen.findAllByPlaceholderText("https://api.example.com/v1");
+        fireEvent.change(urlInputs[urlInputs.length - 1], { target: { value: "https://api.new.com" } });
+        fireEvent.click(screen.getByRole("button", { name: /^ok$/i }));
+        await waitFor(() => expect(postMock).toHaveBeenCalledWith("/config/backends", expect.objectContaining({ name: "new-backend" })), { timeout: 3000 });
     });
 
     it("renders verify error state with the API error text", async () => {

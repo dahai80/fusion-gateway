@@ -2471,6 +2471,135 @@ backends:
     }
 }
 
+func TestDiscoverModelsMaskedKeyResolvesFromEnv(t *testing.T) {
+    var mu sync.Mutex
+    seenAuth := ""
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        mu.Lock()
+        seenAuth = r.Header.Get("Authorization")
+        mu.Unlock()
+        w.Header().Set("Content-Type", "application/json")
+        fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "****abcd"
+    api_key_env: TEST_DISCOVER_KEY
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    t.Setenv("TEST_DISCOVER_KEY", "sk-from-env-9876543210")
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/probe/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    mu.Lock()
+    defer mu.Unlock()
+    if seenAuth != "Bearer sk-from-env-9876543210" {
+        t.Fatalf("upstream got Authorization %q, want env-resolved key", seenAuth)
+    }
+    if strings.Contains(seenAuth, "****") {
+        t.Fatal("masked key literal leaked upstream on discover")
+    }
+}
+
+func TestDiscoverModelsMaskedKeyUnresolvable(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        t.Error("upstream must not be called with an unresolvable masked key")
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "****abcd"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/probe/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Discovered bool   `json:"discovered"`
+        Error      string `json:"error"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v", err)
+    }
+    if resp.Discovered || resp.Error == "" {
+        t.Fatalf("expected discovered=false with error, got %+v", resp)
+    }
+}
+
+func TestVerifyLocalBudgetAndModelsError(t *testing.T) {
+    // Local engine budget is 3s (models.go precedent): /health takes 1.2s,
+    // which a 1s cloud budget would fail. /v1/models fails afterwards — the
+    // response must surface the models error instead of a green 0-models badge.
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if r.URL.Path == "/health" {
+            time.Sleep(1200 * time.Millisecond)
+            w.WriteHeader(http.StatusOK)
+            return
+        }
+        http.Error(w, "models down", http.StatusInternalServerError)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  mlx:
+    type: fusion-mlx
+    base_url: %q
+    timeout: 30s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    resp := verifyTestConfig(t, h, auth, "mlx")
+    // A 1s cloud budget would fail the 1.2s health check; only the 3s local
+    // budget gets past it — healthy here proves the budget branch.
+    if resp["healthy"] != false {
+        t.Fatalf("expected unhealthy after models failure, got %v", resp)
+    }
+    if e, _ := resp["error"].(string); !strings.Contains(e, "model listing failed") {
+        t.Fatalf("expected models error surfaced verbatim, got %v", resp)
+    }
+}
+
 func TestVerifyUnknownBackend(t *testing.T) {
     auth, ms, configPath := setupConfigTestWithFile(t)
     h := newTestHandler(t, ms, auth, configPath)

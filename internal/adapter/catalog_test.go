@@ -77,3 +77,13 @@ func TestCatalogEntrySynthesizedForRegistryOnly(t *testing.T) {
         t.Errorf("synthesized entry DefaultBaseURL = %q, want empty", bedrock.DefaultBaseURL)
     }
 }
+
+func TestCatalogEntryVolcengineIsLiveDiscovery(t *testing.T) {
+    entry, err := CatalogEntry("volcengine")
+    if err != nil {
+        t.Fatalf("volcengine not in catalog: %v", err)
+    }
+    if entry.Discovery != config.DiscoveryOpenAIModels {
+        t.Fatalf("volcengine discovery = %q, want %q (its ListModels probes the live upstream)", entry.Discovery, config.DiscoveryOpenAIModels)
+    }
+}

@@ -1717,6 +1717,15 @@ func (h *Handler) handleBackendDiscoverModels(w http.ResponseWriter, r *http.Req
 		})
 		return
 	}
+	if resolved, rerr := resolveMaskedAPIKey(bc); rerr != nil {
+		slog.Info("model discovery refused: unresolvable masked key", "backend", name, "error", rerr)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"discovered": false, "unsupported": false, "models": empty, "error": rerr.Error(),
+		})
+		return
+	} else {
+		bc.APIKey = resolved
+	}
 	factory, err := adapter.LookupProviderFactory(bc.Type)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1749,6 +1758,24 @@ func (h *Handler) handleBackendDiscoverModels(w http.ResponseWriter, r *http.Req
 // ("****" + up to 4 suffix chars). A masked key must never travel upstream.
 var maskedKeyPattern = regexp.MustCompile(`^\*{4}.{0,4}$`)
 
+// resolveMaskedAPIKey returns the upstream-safe API key for a backend config:
+// a masked stored key is re-resolved from api_key_env exactly like startup;
+// an unresolvable mask refuses with an error instead of leaking the literal
+// mask upstream. Non-masked keys pass through unchanged.
+func resolveMaskedAPIKey(bc config.BackendConfig) (string, error) {
+	if !maskedKeyPattern.MatchString(bc.APIKey) {
+		return bc.APIKey, nil
+	}
+	if bc.APIKeyEnv == "" {
+		return "", fmt.Errorf("masked api_key without api_key_env cannot be resolved")
+	}
+	v := strings.TrimSpace(os.Getenv(bc.APIKeyEnv))
+	if v == "" {
+		return "", fmt.Errorf("api key env %s is empty", bc.APIKeyEnv)
+	}
+	return v, nil
+}
+
 // handleBackendVerify runs a stateless health probe of one configured backend
 // (resolve-by-name SSRF guard as discover-models). Masked-key guard: a masked
 // stored key is re-resolved from api_key_env exactly like startup — the
@@ -1777,17 +1804,11 @@ func (h *Handler) handleBackendVerify(w http.ResponseWriter, r *http.Request) {
 			"checked_at": time.Now().UTC().Format(time.RFC3339), "error": errMsg,
 		})
 	}
-	if maskedKeyPattern.MatchString(bc.APIKey) {
-		if bc.APIKeyEnv == "" {
-			unhealthy("masked api_key without api_key_env cannot be verified")
-			return
-		}
-		v := strings.TrimSpace(os.Getenv(bc.APIKeyEnv))
-		if v == "" {
-			unhealthy(fmt.Sprintf("api key env %s is empty", bc.APIKeyEnv))
-			return
-		}
-		bc.APIKey = v
+	if resolved, rerr := resolveMaskedAPIKey(bc); rerr != nil {
+		unhealthy(rerr.Error())
+		return
+	} else {
+		bc.APIKey = resolved
 	}
 	factory, err := adapter.LookupProviderFactory(bc.Type)
 	if err != nil {
@@ -1795,20 +1816,24 @@ func (h *Handler) handleBackendVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	provider := factory(name, bc, snap)
-	ctx, cancel := context.WithTimeout(r.Context(), discoverModelsCloudTimeout)
+	budget := discoverModelsCloudTimeout
+	if adapter.IsLocalBackend(bc) {
+		budget = discoverModelsLocalTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	start := time.Now()
 	if err := provider.HealthCheck(ctx); err != nil {
 		unhealthy(fmt.Sprintf("health check: %v", err))
 		return
 	}
-	modelCount := 0
 	models, err := provider.ListModels(ctx)
 	if err != nil {
 		slog.Warn("verify ListModels failed after healthy check", "backend", name, "error", err)
-	} else {
-		modelCount = len(models)
+		unhealthy(fmt.Sprintf("health check passed but model listing failed: %v", err))
+		return
 	}
+	modelCount := len(models)
 	elapsed := time.Since(start)
 	slog.Info("backend verify completed", "backend", name, "healthy", true, "model_count", modelCount, "elapsed", elapsed)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
