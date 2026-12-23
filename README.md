@@ -669,6 +669,35 @@ cannot be left with no upstream.
 
 Real structured-output acceptance is available through `go test ./internal/server/ -run TestLiveStructuredOutputGoldenCorpus -v` with `FUSION_GATEWAY_LIVE_BASE_URL`, `FUSION_GATEWAY_LIVE_MODEL`, `FUSION_GATEWAY_LIVE_CORPUS` (a non-empty JSON array of `{prompt,schema}`), and optional `FUSION_GATEWAY_LIVE_API_KEY`/`FUSION_GATEWAY_LIVE_RUNS`. The default is 1000 runs; the test fails when measured acceptance is below 99% or the gateway health endpoint reports no loaded model. It never simulates a loaded model or an acceptance result.
 
+## Provider Catalog & Discovery
+
+The admin surface is catalog-driven: `GET /admin/api/config/backends/catalog`
+returns every backend type the gateway can host — vendor defaults (pinned base
+URLs, honest discovery classification) plus every registry-only factory type —
+as `{catalog: [{type, purpose, default_base_url, discovery, editable_base_url,
+registered}]}` sorted by type. `discovery` is `openai-models` when the type
+probes the live upstream `GET {base_url}/models` (`openai-compatible`), or
+`none` for fixed-catalog shims.
+
+Two admin actions operate on a configured backend by name (URL resolved from
+config only — no URL parameter, SSRF-safe):
+
+- `POST /admin/api/config/backends/{name}/discover-models` — probes the live
+  model list with the same 3s local / 1s cloud budget as `/v1/models`.
+  Responds `{discovered, unsupported, models, source, error}`; `unsupported`
+  types short-circuit without an upstream call, upstream failures return
+  `error` with empty models (never fabricated data).
+- `POST /admin/api/config/backends/{name}/verify` — runs a health check then a
+  model count. Responds `{healthy, model_count, checked_at, error}`;
+  `checked_at` is the server time of this completed check. Masked stored keys
+  (`****xxxx`) resolve from `api_key_env` like startup — the mask never
+  travels upstream.
+
+In the admin UI (Settings → Cloud Backends) the provider type select renders
+catalog purposes, discovery-capable types get a "Discover Models" button on
+the models field (fixed-catalog types show a hint instead), and each backend
+row has a Verify action with a healthy/model-count/checked-time badge.
+
 ## API Endpoints
 
 | Endpoint | Method | Description |

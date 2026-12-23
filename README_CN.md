@@ -162,6 +162,30 @@ Union web shell 的管理密钥(`web_shell.admin_key`)从 **`FG_SHELL_ADMIN_KEY`
 | `mcp.node_port` | 11445 | 转发用的远端节点端口 |
 | `mcp.local_port` | 9000 | 本地插件服务端口 |
 
+## Provider 目录与发现
+
+管理面由 Provider 目录驱动：`GET /admin/api/config/backends/catalog` 返回网关
+可承载的所有后端类型 —— 厂商默认项（固定 base URL、真实的发现能力分类）加上
+所有仅在注册表中的工厂类型 —— 以 `{catalog: [{type, purpose, default_base_url,
+discovery, editable_base_url, registered}]}` 按 type 排序返回。当该类型的
+`ListModels` 会探测上游真实 `GET {base_url}/models` 时 `discovery` 为
+`openai-models`（目前仅 `openai-compatible`）；固定目录的 shim 类型为 `none`。
+
+两个管理接口按名称操作已配置的后端（URL 只从配置解析 —— 无 URL 参数，防 SSRF）：
+
+- `POST /admin/api/config/backends/{name}/discover-models` —— 以与 `/v1/models`
+  相同的 3s 本地 / 1s 云端预算探测实时模型列表。响应
+  `{discovered, unsupported, models, source, error}`；`unsupported` 类型不发起
+  上游调用直接短路；上游失败返回 `error` 且 models 为空（绝不伪造数据）。
+- `POST /admin/api/config/backends/{name}/verify` —— 先健康检查再统计模型数。
+  响应 `{healthy, model_count, checked_at, error}`；`checked_at` 是本次完成的
+  检查的服务器时间。脱敏存储的密钥（`****xxxx`）与启动时一样从 `api_key_env`
+  解析 —— 脱敏串绝不会被发往上游。
+
+管理 UI（Settings → Cloud Backends）中：类型下拉展示目录 purpose；支持发现的
+类型在模型字段旁显示 "Discover Models" 按钮（固定目录类型显示提示文案）；每个
+后端行有 Verify 操作并展示 healthy / 模型数 / 检查时间徽标。
+
 ## API 端点
 
 | 端点 | 方法 | 说明 |
