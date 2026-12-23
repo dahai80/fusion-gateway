@@ -116,6 +116,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/api/config/backends/catalog", h.requireAdminRole(h.handleBackendsCatalog))
 	// More specific than the /backends/ prefix route, so ServeMux routes it here.
 	mux.HandleFunc("/admin/api/config/backends/{name}/discover-models", h.requireAdminRole(h.handleBackendDiscoverModels))
+	mux.HandleFunc("/admin/api/config/backends/{name}/verify", h.requireAdminRole(h.handleBackendVerify))
 	mux.HandleFunc("/admin/api/config/backends/", h.requireAdminRole(h.handleBackendByName))
 	mux.HandleFunc("/admin/api/config/full", h.requireAdminRole(h.handleFullConfig))
 	mux.HandleFunc("/admin/api/config/server", h.requireAdminRole(h.handleServerConfig))
@@ -1741,6 +1742,78 @@ func (h *Handler) handleBackendDiscoverModels(w http.ResponseWriter, r *http.Req
 	slog.Info("model discovery completed", "backend", name, "count", len(models), "elapsed", elapsed)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"discovered": true, "unsupported": false, "models": models, "source": "upstream",
+	})
+}
+
+// maskedKeyPattern matches the masked api_key persisted by the config writer
+// ("****" + up to 4 suffix chars). A masked key must never travel upstream.
+var maskedKeyPattern = regexp.MustCompile(`^\*{4}.{0,4}$`)
+
+// handleBackendVerify runs a stateless health probe of one configured backend
+// (resolve-by-name SSRF guard as discover-models). Masked-key guard: a masked
+// stored key is re-resolved from api_key_env exactly like startup — the
+// literal mask never reaches the upstream. checked_at is server time of THIS
+// completed check, matching insights source-health freshness semantics.
+func (h *Handler) handleBackendVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	name := r.PathValue("name")
+	if name == "" {
+		rest := strings.TrimPrefix(r.URL.Path, "/admin/api/config/backends/")
+		name = strings.TrimSuffix(rest, "/verify")
+	}
+	snap := config.GetSnapshot()
+	bc, ok := snap.Config.Backends[name]
+	if !ok {
+		writeError(w, http.StatusNotFound, "backend not found")
+		return
+	}
+	unhealthy := func(errMsg string) {
+		slog.Info("backend verify failed", "backend", name, "error", errMsg)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"healthy": false, "model_count": 0,
+			"checked_at": time.Now().UTC().Format(time.RFC3339), "error": errMsg,
+		})
+	}
+	if maskedKeyPattern.MatchString(bc.APIKey) {
+		if bc.APIKeyEnv == "" {
+			unhealthy("masked api_key without api_key_env cannot be verified")
+			return
+		}
+		v := strings.TrimSpace(os.Getenv(bc.APIKeyEnv))
+		if v == "" {
+			unhealthy(fmt.Sprintf("api key env %s is empty", bc.APIKeyEnv))
+			return
+		}
+		bc.APIKey = v
+	}
+	factory, err := adapter.LookupProviderFactory(bc.Type)
+	if err != nil {
+		unhealthy(err.Error())
+		return
+	}
+	provider := factory(name, bc, snap)
+	ctx, cancel := context.WithTimeout(r.Context(), discoverModelsCloudTimeout)
+	defer cancel()
+	start := time.Now()
+	if err := provider.HealthCheck(ctx); err != nil {
+		unhealthy(fmt.Sprintf("health check: %v", err))
+		return
+	}
+	modelCount := 0
+	models, err := provider.ListModels(ctx)
+	if err != nil {
+		slog.Warn("verify ListModels failed after healthy check", "backend", name, "error", err)
+	} else {
+		modelCount = len(models)
+	}
+	elapsed := time.Since(start)
+	slog.Info("backend verify completed", "backend", name, "healthy", true, "model_count", modelCount, "elapsed", elapsed)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"healthy": true, "model_count": modelCount,
+		"checked_at": time.Now().UTC().Format(time.RFC3339),
 	})
 }
 

@@ -8,7 +8,9 @@ import (
     "os"
     "path/filepath"
     "strings"
+    "sync"
     "testing"
+    "time"
 
     "github.com/fusion-gateway/fusion-gateway/internal/config"
 )
@@ -2326,5 +2328,156 @@ backends:
     }
     if resp.Discovered || len(resp.Models) != 0 || resp.Error == "" {
         t.Fatalf("expected discovered=false, empty models, error set; got %+v", resp)
+    }
+}
+
+func verifyTestConfig(t *testing.T, h *Handler, auth *AdminAuth, name string) map[string]interface{} {
+    t.Helper()
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/"+name+"/verify", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendVerify(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp map[string]interface{}
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v; body: %s", err, rec.Body.String())
+    }
+    return resp
+}
+
+func TestVerifyHealthyBackend(t *testing.T) {
+    var mu sync.Mutex
+    seenAuth := ""
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        mu.Lock()
+        seenAuth = r.Header.Get("Authorization")
+        mu.Unlock()
+        w.Header().Set("Content-Type", "application/json")
+        fmt.Fprint(w, `{"data":[{"id":"m1"},{"id":"m2"}]}`)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "sk-live-1234567890"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    resp := verifyTestConfig(t, h, auth, "probe")
+    if resp["healthy"] != true {
+        t.Fatalf("expected healthy, got %v", resp)
+    }
+    count, _ := resp["model_count"].(float64)
+    if count != 2 {
+        t.Fatalf("expected model_count 2, got %v", resp["model_count"])
+    }
+    at, _ := resp["checked_at"].(string)
+    if _, err := time.Parse(time.RFC3339, at); err != nil {
+        t.Fatalf("checked_at not RFC3339: %q (%v)", at, err)
+    }
+    mu.Lock()
+    defer mu.Unlock()
+    if seenAuth != "Bearer sk-live-1234567890" {
+        t.Fatalf("upstream got Authorization %q", seenAuth)
+    }
+}
+
+func TestVerifyUnhealthyBackend(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        http.Error(w, "down", http.StatusInternalServerError)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "sk-live-1234567890"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    resp := verifyTestConfig(t, h, auth, "probe")
+    if resp["healthy"] != false {
+        t.Fatalf("expected unhealthy, got %v", resp)
+    }
+    if e, _ := resp["error"].(string); e == "" {
+        t.Fatalf("expected error set, got %v", resp)
+    }
+}
+
+func TestVerifyMaskedKeyResolvesFromEnv(t *testing.T) {
+    var mu sync.Mutex
+    seenAuth := ""
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        mu.Lock()
+        seenAuth = r.Header.Get("Authorization")
+        mu.Unlock()
+        w.Header().Set("Content-Type", "application/json")
+        fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "****abcd"
+    api_key_env: TEST_VERIFY_KEY
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    t.Setenv("TEST_VERIFY_KEY", "sk-from-env-9876543210")
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    resp := verifyTestConfig(t, h, auth, "probe")
+    if resp["healthy"] != true {
+        t.Fatalf("expected healthy with env-resolved key, got %v", resp)
+    }
+    mu.Lock()
+    defer mu.Unlock()
+    if seenAuth != "Bearer sk-from-env-9876543210" {
+        t.Fatalf("upstream got Authorization %q, want env-resolved key", seenAuth)
+    }
+    if strings.Contains(seenAuth, "****") {
+        t.Fatal("masked key literal leaked upstream")
+    }
+}
+
+func TestVerifyUnknownBackend(t *testing.T) {
+    auth, ms, configPath := setupConfigTestWithFile(t)
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/nope/verify", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendVerify(rec, req)
+    if rec.Code != http.StatusNotFound {
+        t.Fatalf("expected 404, got %d; body: %s", rec.Code, rec.Body.String())
     }
 }
