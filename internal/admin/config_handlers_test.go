@@ -2135,3 +2135,56 @@ func TestHandlePersistenceConfig(t *testing.T) {
         }
     })
 }
+
+func TestCatalogEndpointListsEntries(t *testing.T) {
+    auth, ms, configPath := setupConfigTestWithFile(t)
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodGet, "/admin/api/config/backends/catalog", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendsCatalog(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Catalog []map[string]interface{} `json:"catalog"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode failed: %v; body: %s", err, rec.Body.String())
+    }
+    if len(resp.Catalog) == 0 {
+        t.Fatal("expected non-empty catalog")
+    }
+    byType := map[string]map[string]interface{}{}
+    var prev string
+    for i, e := range resp.Catalog {
+        typ, _ := e["type"].(string)
+        if typ == "" {
+            t.Fatalf("entry %d missing type key", i)
+        }
+        if prev != "" && typ < prev {
+            t.Fatalf("catalog not sorted by type: %q after %q", typ, prev)
+        }
+        prev = typ
+        byType[typ] = e
+    }
+    mlx, ok := byType["fusion-mlx"]
+    if !ok {
+        t.Fatal("expected fusion-mlx (registered, not a vendor default) in catalog")
+    }
+    if mlx["registered"] != true {
+        t.Fatalf("fusion-mlx should be registered: %v", mlx)
+    }
+    oa, ok := byType["openai"]
+    if !ok {
+        t.Fatal("expected openai vendor entry in catalog")
+    }
+    if oa["discovery"] != "openai-models" {
+        t.Fatalf("openai discovery = %v, want openai-models", oa["discovery"])
+    }
+    if _, ok := resp.Catalog[0]["default_base_url"]; !ok {
+        t.Fatalf("expected snake_case default_base_url key, keys: %v", resp.Catalog[0])
+    }
+    if _, ok := resp.Catalog[0]["editable_base_url"]; !ok {
+        t.Fatalf("expected snake_case editable_base_url key, keys: %v", resp.Catalog[0])
+    }
+}

@@ -42,6 +42,7 @@ func CatalogEntries() []config.BackendCatalogEntry {
             Registered:      true,
         })
     }
+    sort.Slice(entries, func(i, j int) bool { return entries[i].Type < entries[j].Type })
     return entries
 }
 
