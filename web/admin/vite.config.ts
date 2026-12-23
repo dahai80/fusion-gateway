@@ -8,6 +8,10 @@ export default defineConfig({
         outDir: "../../internal/admin/ui/dist",
         emptyOutDir: true,
     },
+    test: {
+        minWorkers: 2,
+        maxWorkers: 2,
+    },
     server: {
         port: 11431,
         proxy: {
