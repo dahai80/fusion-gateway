@@ -291,6 +291,12 @@ type ChatRequest struct {
     StreamOptions *StreamOptions `json:"stream_options,omitempty"`
     Stop          []string       `json:"stop,omitempty"`
     TopP          *float64       `json:"top_p,omitempty"`
+    // N passes the OpenAI `n` (multi-choice sampling count) through to
+    // backends that support it (fusion-mlx fan-out, OpenAI-compatible cloud).
+    // Issue #931: without this field the gateway rebuilt the upstream body
+    // from the struct and silently dropped n, so GRPO trainers and other
+    // n>1 callers received 1 choice instead of N. Nil = omit (legacy shape).
+    N             *int           `json:"n,omitempty"`
     Tools         interface{}    `json:"tools,omitempty"`
     ToolChoice    interface{}    `json:"tool_choice,omitempty"`
     // Adapters passes one or more LoRA adapter names to fusion-mlx so it
