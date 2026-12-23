@@ -80,6 +80,11 @@ type RequestLog struct {
     // (OpenAI prompt_tokens_details.cached_tokens / Anthropic
     // cache_read_input_tokens). Zero when the backend reports none.
     CachedTokens int `json:"cached_tokens,omitempty"`
+    // CacheWriteInputTokens (CE-2, survey 2026-12-23) carries the cache
+    // WRITE side (Anthropic cache_creation_input_tokens; OpenAI has no
+    // equivalent — zero there). Writes cost 1.25-2x base input while reads
+    // cost 0.1x: recording only the read side blurred a 10x+ cost swing.
+    CacheWriteInputTokens int `json:"cache_write_input_tokens,omitempty"`
 
     Cost         float64 `json:"cost"`
     CostUSD      float64 `json:"cost_usd"`
