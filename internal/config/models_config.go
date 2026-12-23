@@ -6,6 +6,7 @@ import (
     "os"
     "strings"
     "time"
+	"sort"
 )
 
 // ModelsConfig is the models.* namespace (plan §13.3): the single
@@ -122,6 +123,31 @@ type vendorDefault struct {
     Timeout time.Duration
 }
 
+// DiscoveryStrategy classifies how a provider's model list is obtained
+// (provider catalog, operation-task plan Task 1): OpenAIModels = the adapter
+// probes GET {base_url}/models; None = ListModels is a preset/stub, so
+// discovery endpoints must refuse instead of returning a fake list.
+type DiscoveryStrategy string
+
+const (
+    DiscoveryOpenAIModels DiscoveryStrategy = "openai_models"
+    DiscoveryNone         DiscoveryStrategy = "none"
+)
+
+// BackendCatalogEntry is one row of the provider catalog: what a backend of
+// this type can do and which defaults it inherits. Vendor-derived entries
+// (from vendorDefaults) carry the pinned base URL; registry-only entries
+// (factory registered, no vendor default) are synthesized with an empty
+// default URL and EditableBaseURL — their base_url is deployment-specific.
+type BackendCatalogEntry struct {
+    Type            string
+    Purpose         string
+    DefaultBaseURL  string
+    Discovery       DiscoveryStrategy
+    EditableBaseURL bool
+    Registered      bool
+}
+
 // vendorDefaults is the builtin vendor table. Resource/region-specific
 // providers (bedrock, foundry) are absent on purpose — their base_url is
 // deployment-specific and must be written explicitly.
@@ -140,6 +166,60 @@ var vendorDefaults = map[string]vendorDefault{
     "lingyiwanwu": {"https://api.lingyiwanwu.com/v1", 60 * time.Second},
     "siliconflow": {"https://api.siliconflow.cn/v1", 60 * time.Second},
     "openrouter": {"https://openrouter.ai/api/v1", 60 * time.Second},
+}
+
+// vendorCatalogMeta carries the catalog-facing metadata for a vendorDefaults
+// entry, honest to each adapter's ListModels implementation: vendors whose
+// ListModels returns a hardcoded preset (deepseek, dashscope, ...) are
+// DiscoveryNone; only adapters that really probe GET {base_url}/models
+// (qianfan, volcengine, openrouter, openai-compatible, ...) are OpenAIModels.
+// EditableBaseURL is false only where the pinned URL matches what
+// normalizeBackends would write back anyway.
+var vendorCatalogMeta = map[string]struct {
+    Discovery       DiscoveryStrategy
+    Purpose         string
+    EditableBaseURL bool
+}{
+    "anthropic":   {DiscoveryNone, "inference", false},
+    "openai":      {DiscoveryOpenAIModels, "inference", false},
+    "deepseek":    {DiscoveryNone, "inference", false},
+    "dashscope":   {DiscoveryNone, "inference", false},
+    "baichuan":    {DiscoveryNone, "inference", false},
+    "moonshot":    {DiscoveryNone, "inference", false},
+    "minimax":     {DiscoveryNone, "inference", false},
+    "hunyuan":     {DiscoveryNone, "inference", false},
+    "qianfan":     {DiscoveryOpenAIModels, "inference", false},
+    "zhipu":       {DiscoveryNone, "inference", false},
+    "glm":         {DiscoveryOpenAIModels, "inference", false},
+    "lingyiwanwu": {DiscoveryOpenAIModels, "inference", false},
+    "siliconflow": {DiscoveryOpenAIModels, "inference", false},
+    "openrouter":  {DiscoveryOpenAIModels, "inference+embeddings", false},
+}
+
+// VendorCatalogEntries returns the vendorDefaults half of the provider
+// catalog. The union with the adapter factory registry is built in
+// internal/adapter (config cannot import adapter — import cycle) via
+// adapter.CatalogEntries().
+func (c *Config) VendorCatalogEntries() []BackendCatalogEntry {
+    types := make([]string, 0, len(vendorDefaults))
+    for t := range vendorDefaults {
+        types = append(types, t)
+    }
+    sort.Strings(types)
+    entries := make([]BackendCatalogEntry, 0, len(types))
+    for _, t := range types {
+        vd := vendorDefaults[t]
+        meta := vendorCatalogMeta[t] // every vendorDefaults key must have meta
+        entries = append(entries, BackendCatalogEntry{
+            Type:            t,
+            Purpose:         meta.Purpose,
+            DefaultBaseURL:  vd.BaseURL,
+            Discovery:       meta.Discovery,
+            EditableBaseURL: meta.EditableBaseURL,
+            Registered:      false,
+        })
+    }
+    return entries
 }
 
 // legacyEnvAliases (#409) maps canonical api_key_env names to their legacy
