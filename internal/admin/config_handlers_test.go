@@ -2188,3 +2188,143 @@ func TestCatalogEndpointListsEntries(t *testing.T) {
         t.Fatalf("expected snake_case editable_base_url key, keys: %v", resp.Catalog[0])
     }
 }
+
+func TestDiscoverModelsOpenAIUpstream(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("Content-Type", "application/json")
+        fmt.Fprint(w, `{"data":[{"id":"m1"},{"id":"m2"}]}`)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "sk-test-1234567890"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/probe/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Discovered  bool     `json:"discovered"`
+        Unsupported bool     `json:"unsupported"`
+        Models      []struct {
+            ID string `json:"id"`
+        } `json:"models"`
+        Source string `json:"source"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v; body: %s", err, rec.Body.String())
+    }
+    if !resp.Discovered || resp.Unsupported || resp.Source != "upstream" {
+        t.Fatalf("unexpected flags: %+v", resp)
+    }
+    if len(resp.Models) != 2 || resp.Models[0].ID != "m1" || resp.Models[1].ID != "m2" {
+        t.Fatalf("expected [m1 m2], got %+v", resp.Models)
+    }
+}
+
+func TestDiscoverModelsUnsupportedType(t *testing.T) {
+    yamlContent := `
+server:
+  port: 8100
+backends:
+  ds:
+    type: deepseek
+    base_url: "https://api.deepseek.com"
+    api_key: "sk-test-1234567890"
+    timeout: 5s
+    enabled: true
+`
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/ds/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Discovered  bool     `json:"discovered"`
+        Unsupported bool     `json:"unsupported"`
+        Models      []string `json:"models"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v; body: %s", err, rec.Body.String())
+    }
+    if !resp.Unsupported || resp.Discovered || len(resp.Models) != 0 {
+        t.Fatalf("expected unsupported with empty models, got %+v", resp)
+    }
+}
+
+func TestDiscoverModelsUnknownBackend(t *testing.T) {
+    auth, ms, configPath := setupConfigTestWithFile(t)
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/nope/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusNotFound {
+        t.Fatalf("expected 404, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+}
+
+func TestDiscoverModelsUpstreamError(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        http.Error(w, "boom", http.StatusInternalServerError)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "sk-test-1234567890"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/probe/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Discovered bool   `json:"discovered"`
+        Models     []string `json:"models"`
+        Error      string `json:"error"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v; body: %s", err, rec.Body.String())
+    }
+    if resp.Discovered || len(resp.Models) != 0 || resp.Error == "" {
+        t.Fatalf("expected discovered=false, empty models, error set; got %+v", resp)
+    }
+}

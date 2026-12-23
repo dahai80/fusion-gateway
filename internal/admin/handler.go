@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -113,6 +114,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/api/config/routing", h.requireAdminRole(h.handleRoutingConfig))
 	mux.HandleFunc("/admin/api/config/backends", h.requireAdminRole(h.handleBackendsConfig))
 	mux.HandleFunc("/admin/api/config/backends/catalog", h.requireAdminRole(h.handleBackendsCatalog))
+	// More specific than the /backends/ prefix route, so ServeMux routes it here.
+	mux.HandleFunc("/admin/api/config/backends/{name}/discover-models", h.requireAdminRole(h.handleBackendDiscoverModels))
 	mux.HandleFunc("/admin/api/config/backends/", h.requireAdminRole(h.handleBackendByName))
 	mux.HandleFunc("/admin/api/config/full", h.requireAdminRole(h.handleFullConfig))
 	mux.HandleFunc("/admin/api/config/server", h.requireAdminRole(h.handleServerConfig))
@@ -1668,6 +1671,77 @@ func (h *Handler) handleBackendsCatalog(w http.ResponseWriter, r *http.Request) 
 	entries := adapter.CatalogEntries()
 	slog.Debug("backend catalog requested", "entries", len(entries))
 	writeJSON(w, http.StatusOK, map[string]interface{}{"catalog": entries})
+}
+
+// discoverModelsLocalTimeout bounds ListModels for local engines: their
+// catalog is on the health-check critical path (models.go precedent).
+const discoverModelsLocalTimeout = 3 * time.Second
+
+// discoverModelsCloudTimeout bounds cloud backends — not on any local
+// critical path, shorter window per models.go #914.
+const discoverModelsCloudTimeout = 1 * time.Second
+
+// handleBackendDiscoverModels probes one configured backend for its live model
+// list. SSRF guard: the URL comes from the named backend's config only — no
+// URL parameter exists on this endpoint. Types whose catalog marks discovery
+// unsupported short-circuit without an upstream call.
+func (h *Handler) handleBackendDiscoverModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	name := r.PathValue("name")
+	if name == "" {
+		// Direct handler dispatch (tests, non-mux callers) never binds {name};
+		// parse the segment the same way handleBackendByName does.
+		rest := strings.TrimPrefix(r.URL.Path, "/admin/api/config/backends/")
+		name = strings.TrimSuffix(rest, "/discover-models")
+	}
+	snap := config.GetSnapshot()
+	bc, ok := snap.Config.Backends[name]
+	if !ok {
+		writeError(w, http.StatusNotFound, "backend not found")
+		return
+	}
+	entry, err := adapter.CatalogEntry(bc.Type)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	empty := []adapter.ModelInfo{}
+	if entry.Discovery == config.DiscoveryNone {
+		slog.Debug("model discovery unsupported for backend type", "backend", name, "type", bc.Type)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"discovered": false, "unsupported": true, "models": empty, "source": "",
+		})
+		return
+	}
+	factory, err := adapter.LookupProviderFactory(bc.Type)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	provider := factory(name, bc, snap)
+	budget := discoverModelsCloudTimeout
+	if adapter.IsLocalBackend(bc) {
+		budget = discoverModelsLocalTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
+	defer cancel()
+	start := time.Now()
+	models, err := provider.ListModels(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		slog.Info("model discovery failed", "backend", name, "elapsed", elapsed, "error", err)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"discovered": false, "unsupported": false, "models": empty, "error": err.Error(),
+		})
+		return
+	}
+	slog.Info("model discovery completed", "backend", name, "count", len(models), "elapsed", elapsed)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"discovered": true, "unsupported": false, "models": models, "source": "upstream",
+	})
 }
 
 func (h *Handler) handleBackendsConfig(w http.ResponseWriter, r *http.Request) {

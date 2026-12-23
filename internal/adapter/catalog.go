@@ -37,13 +37,26 @@ func CatalogEntries() []config.BackendCatalogEntry {
             Type:            t,
             Purpose:         "inference",
             DefaultBaseURL:  "",
-            Discovery:       config.DiscoveryNone,
+            Discovery:       discoveryForFactoryType(t),
             EditableBaseURL: true,
             Registered:      true,
         })
     }
     sort.Slice(entries, func(i, j int) bool { return entries[i].Type < entries[j].Type })
     return entries
+}
+
+// discoveryForFactoryType classifies registry-only factory types by how their
+// ListModels actually behaves. Only openai-compatible probes the live upstream
+// GET {base_url}/models against the configured base_url; every other shim
+// (anthropic, azure-openai, deepseek, ...) returns a fixed in-process catalog,
+// which is a preset, not upstream discovery — classified None until preset
+// discovery gets its own strategy.
+func discoveryForFactoryType(typ string) config.DiscoveryStrategy {
+    if typ == "openai-compatible" {
+        return config.DiscoveryOpenAIModels
+    }
+    return config.DiscoveryNone
 }
 
 // CatalogEntry resolves one catalog row by type (operation-task plan Task 2
