@@ -96,7 +96,16 @@ ensure_binary() {
     else
         return 0
     fi
-    if ! go build -o "$BINARY" ./cmd/gateway; then
+    # R4: stamp the binary identity from this checkout's git state so
+    # --version and the startup log report what is running, not "dev".
+    # Outside a git checkout (tarball deploy) fall back to plain build.
+    local_ldflags=""
+    if git -C "$SCRIPT_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+        stamp_ver="$(git -C "$SCRIPT_DIR" describe --tags --always --match 'v*' 2>/dev/null || echo dev)"
+        stamp_commit="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        local_ldflags="-X main.version=$stamp_ver -X main.commit=$stamp_commit"
+    fi
+    if ! go build -ldflags "$local_ldflags" -o "$BINARY" ./cmd/gateway; then
         echo "ERROR: build failed" >&2
         exit 1
     fi

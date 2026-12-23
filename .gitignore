@@ -6,6 +6,7 @@
 /gateway.log
 
 # Local only
+.worktrees/
 CLAUDE.md
 .claude/
 .remember/
