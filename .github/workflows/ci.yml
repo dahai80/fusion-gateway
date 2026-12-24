@@ -32,6 +32,10 @@ jobs:
               - 'go.mod'
               - 'go.sum'
               - 'scripts/**'
+              - 'web/admin/**'
+              - 'tests/e2e/**'
+              - 'internal/admin/ui/dist/**'
+              - 'docs/insights-investigation.md'
               - 'config.container.yaml'
               - '.github/workflows/ci.yml'
 
@@ -80,6 +84,48 @@ jobs:
       # release itself).
       - name: Test
         run: go test ./... -count=1
+
+  frontend:
+    name: Admin Frontend and Embedded Assets
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.19.0'
+          cache: npm
+          cache-dependency-path: web/admin/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test and build frontend
+        working-directory: web/admin
+        run: npm ci && npm test -- --run && npm run build
+      - name: Verify embedded assets match fresh build
+        run: |
+          go test ./internal/admin/ui -run 'Test(InvestigationEmbeddedAssets|Handler)' -count=1
+          git diff --exit-code -- internal/admin/ui/dist
+
+  insights-postgres:
+    name: Isolated Insights PostgreSQL
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install PostgreSQL server binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql postgresql-client
+      - name: Run isolated integration tests
+        run: scripts/test-postgres-isolated.sh go test ./internal/insights ./internal/admin ./internal/persist/pg -count=1
 
   # Enterprise SCA gate: govulncheck scans the 56 direct + transitive Go
   # dependencies against the Go vulnerability database (https://vuln.go.dev).

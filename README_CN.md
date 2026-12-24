@@ -1396,18 +1396,23 @@ fusion-mlx 排队,而非持久化链路。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
+| POST | `/admin/api/insights/slo` | 显式配置的同一批生成请求联合延迟达标率；未配置阈值返回 `not_configured`。目标仅存服务端，调查过滤条件走 POST body。详见[调查与 SLO 契约](docs/insights-investigation.md) |
 | GET | `/admin/api/insights/latency` | TTFT/TPOT p50/p95/p99 时序;`granularity=minute\|hour\|day`,过滤 `backend`/`model`/`project_id` |
 | GET | `/admin/api/insights/compare` | backend×model 横向对比:延迟分位、成功率、tokens/sec、成本 |
 | POST | `/admin/api/insights/logs/search` | Explorer 检索 DSL:时间窗、`q` (model/错误/request-id 子串)、endpoint/backend/model/project/key/状态/流式/成功/最小时长、分页 (limit ≤ 200) |
 | GET | `/admin/api/insights/logs/{id}/payload` | 单条日志的捕获请求/响应体 (jsonb + raw 双列) |
 | GET | `/admin/api/insights/logs/{id}/chunks` | 单条请求的逐分片流式时序,来自 `fg_stream_chunks` (空列表表示该请求未开启分片捕获,非错误) |
-| POST | `/admin/api/insights/logs/{id}/replay` | 服务端重放:把存储的请求体重新发往网关自身的 `/v1` 端点 (强制关闭流式,master-key 鉴权,300s 上限),完整生产链路 (鉴权 → 路由 → 适配 → 日志) 真实执行;重放本身会作为新行出现在 Explorer 中 |
+| POST | `/admin/api/insights/logs/{id}/replay` | 显式确认重放 (`confirm_live:true`):仅重放合格的捕获 JSON 请求体，强制 `stream=false`，剥离凭据字段，以新的 replay/original ID 关联新持久化行。存在真实上游副作用；浏览器断开时结果不确定。详见[调查与 SLO 契约](docs/insights-investigation.md) |
+| POST | `/admin/api/insights/export` | 版本化 NDJSON 调查导出：metadata → row → terminal，保留规范化绝对时间窗、来源/覆盖率、已记录成本与当前价格估算；确定性排序，默认 10000 行、上限 100000 行 |
+| GET | `/admin/api/insights/export` | 兼容导出：`window_hours` 默认 24、上限 720（30 天）；新的绝对调查窗口上限为 31 天 |
 | GET | `/admin/api/persistence/test` | 5s 连通性 ping |
 
 生成类请求以 `ttft_ms > 0` 隔离——Go 零值落库为 `0.0` (非 NULL),否则
-`/v1/models` 等探针会把 TTFT 分位拖到零。SQL 集成测试
-(`internal/insights/sql_integration_test.go`) 由 `FUSION_GW_INSIGHTS_TEST_DSN`
-门控,CI 无 PG 自动跳过。
+`/v1/models` 等探针会把 TTFT 分位拖到零。标准 SQL 集成测试通过
+`scripts/test-postgres-isolated.sh` 启动一次性 loopback PostgreSQL，只使用
+`FUSION_GW_TEST_POSTGRES_DSN`，不读取生产 `FUSION_GW_PG_DSN`；CI 必须执行该测试。
+调查绝对窗口、四类 population、覆盖率/新鲜度、异常发生时间、重放与导出契约见
+[调查与 SLO 契约](docs/insights-investigation.md)。
 
 **硬件采样 + 网关事件 (P3b)**:随持久化 schema 一并建的两张低量级普通表
 (`internal/persist/pg/copy.go`),保留期由小时级 sweep 的 DELETE 清理:

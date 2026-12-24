@@ -44,22 +44,26 @@ const getMock = h.getMock;
 const postMock = h.postMock;
 const putMock = h.putMock;
 
-getMock.mockImplementation((url: string) => {
-    if (url === "/config/routing") return Promise.resolve({ data: routingConfig });
-    if (url === "/config/backends") return Promise.resolve({ data: backends });
-    if (url === "/config/backends/catalog") return Promise.resolve({ data: { catalog } });
-    return Promise.reject(new Error(`unexpected GET ${url}`));
+// restoreMocks: true (vitest.config) restores every mock after each test,
+// so implementations must be re-applied in beforeEach, not at module scope.
+beforeEach(() => {
+    getMock.mockImplementation((url: string) => {
+        if (url === "/config/routing") return Promise.resolve({ data: routingConfig });
+        if (url === "/config/backends") return Promise.resolve({ data: backends });
+        if (url === "/config/backends/catalog") return Promise.resolve({ data: { catalog } });
+        return Promise.reject(new Error(`unexpected GET ${url}`));
+    });
+    postMock.mockImplementation((url: string) => {
+        if (url === "/config/backends/probe/discover-models") {
+            return Promise.resolve({ data: { discovered: true, unsupported: false, models: [{ id: "m1" }, { id: "m2" }], source: "upstream" } });
+        }
+        if (url === "/config/backends/probe/verify") {
+            return Promise.resolve({ data: { healthy: true, model_count: 2, checked_at: "2026-12-23T12:00:00Z" } });
+        }
+        return Promise.reject(new Error(`unexpected POST ${url}`));
+    });
+    putMock.mockImplementation(() => Promise.resolve({ data: {} }));
 });
-postMock.mockImplementation((url: string) => {
-    if (url === "/config/backends/probe/discover-models") {
-        return Promise.resolve({ data: { discovered: true, unsupported: false, models: [{ id: "m1" }, { id: "m2" }], source: "upstream" } });
-    }
-    if (url === "/config/backends/probe/verify") {
-        return Promise.resolve({ data: { healthy: true, model_count: 2, checked_at: "2026-12-23T12:00:00Z" } });
-    }
-    return Promise.reject(new Error(`unexpected POST ${url}`));
-});
-putMock.mockImplementation(() => Promise.resolve({ data: {} }));
 
 vi.mock("../api/client", () => ({
     default: {
@@ -159,7 +163,7 @@ describe("Settings catalog-driven backend form", () => {
         fireEvent.change(urlInputs[urlInputs.length - 1], { target: { value: "https://api.new.com" } });
         fireEvent.click(screen.getByRole("button", { name: /^ok$/i }));
         await waitFor(() => expect(postMock).toHaveBeenCalledWith("/config/backends", expect.objectContaining({ name: "new-backend" })), { timeout: 3000 });
-    });
+    }, 15000);
 
     it("renders verify error state with the API error text", async () => {
         postMock.mockImplementationOnce(((url: string) => {

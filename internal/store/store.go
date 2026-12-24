@@ -22,6 +22,9 @@ type RequestLog struct {
     // become a first-class join, not a separate silo.
     CorrelationID string `json:"correlation_id,omitempty"`
 
+    ReplayOriginalRequestID string `json:"replay_original_request_id,omitempty"`
+    ReplayID                string `json:"replay_id,omitempty"`
+
     APIKeyName   string `json:"api_key_name"`
     Model        string `json:"model"`
     // ModelMapped carries the client-facing qualified ("backend/model")

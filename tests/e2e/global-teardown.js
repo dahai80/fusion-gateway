@@ -12,6 +12,10 @@ const CFG = process.env.FG_CONFIG || path.resolve(__dirname, '../../config.yaml'
 const BAK = path.resolve(__dirname, '.config-backup.yaml');
 
 async function globalTeardown() {
+    if (process.env.FG_DISPOSABLE_HARNESS) {
+        console.log('[global-teardown] disposable harness owns config and cleanup');
+        return;
+    }
     if (fs.existsSync(BAK)) {
         fs.copyFileSync(BAK, CFG);
         fs.unlinkSync(BAK);

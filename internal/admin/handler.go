@@ -72,6 +72,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// percentiles, top models/backends, trend). Same strict role + reasoning
 	// as the other insights endpoints.
 	mux.HandleFunc("/admin/api/insights/overview", h.requireAdminRoleStrict(h.handleInsightsOverview))
+	mux.HandleFunc("/admin/api/insights/slo", h.requireAdminRoleStrict(h.handleInsightsSLO))
 	mux.HandleFunc("/admin/api/insights/errors", h.requireAdminRoleStrict(h.handleInsightsErrors))
 	mux.HandleFunc("/admin/api/insights/spend", h.requireAdminRoleStrict(h.handleInsightsSpend))
 	mux.HandleFunc("/admin/api/insights/summary", h.requireAdminRoleStrict(h.handleInsightsSummary))
@@ -1665,9 +1666,6 @@ func maskAPIKey(key string) string {
 	return "****" + key[len(key)-4:]
 }
 
-// handleBackendsCatalog serves the read-only provider catalog: every backend
-// type the gateway can host, vendor defaults plus registry-only types. Sits
-// under the existing admin middleware (no auth change).
 func (h *Handler) handleBackendsCatalog(w http.ResponseWriter, r *http.Request) {
 	entries := adapter.CatalogEntries()
 	slog.Debug("backend catalog requested", "entries", len(entries))

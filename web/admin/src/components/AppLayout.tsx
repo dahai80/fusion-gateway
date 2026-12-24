@@ -85,6 +85,20 @@ function useMenuItems() {
     ];
 }
 
+// Investigation routes share the absolute investigation URL state. Navigating
+// between these routes preserves the full query string; unrelated admin routes
+// must not inherit investigation parameters.
+const INVESTIGATION_ROUTES = new Set([
+    "/admin/",
+    "/admin/insights/explorer",
+    "/admin/insights/latency",
+    "/admin/insights/compare",
+    "/admin/insights/capacity",
+    "/admin/insights/anomalies",
+    "/admin/insights/optimize",
+    "/admin/insights/slo",
+]);
+
 export default function AppLayout() {
     const [collapsed, setCollapsed] = useState(false);
     const navigate = useNavigate();
@@ -92,6 +106,14 @@ export default function AppLayout() {
     const { token: themeToken } = theme.useToken();
     const { t, locale, setLocale } = useLocale();
     const menuItems = useMenuItems();
+
+    const handleNavigate = (key: string) => {
+        if (INVESTIGATION_ROUTES.has(key) && INVESTIGATION_ROUTES.has(location.pathname) && location.search) {
+            navigate({ pathname: key, search: location.search });
+        } else {
+            navigate(key);
+        }
+    };
 
     const handleLogout = async () => {
         try {
@@ -121,7 +143,7 @@ export default function AppLayout() {
                     mode="inline"
                     selectedKeys={[location.pathname]}
                     items={menuItems}
-                    onClick={({ key }) => navigate(key)}
+                    onClick={({ key }) => handleNavigate(key)}
                     style={{ borderRight: "none" }}
                 />
             </Sider>
