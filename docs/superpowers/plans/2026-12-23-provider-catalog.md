@@ -1,3 +1,19 @@
+---
+doc_id: fusion-gateway/plan
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "Provider 目录与发现实施计划", en: "Provider Catalog Implementation Plan" }
+audience: engineer
+status: stable
+version: 0.1.0
+updated: 2026-12-23
+owner: "@dahai"
+source_of_truth:
+    - docs/superpowers/plans/2026-12-23-provider-catalog.md
+---
+
 # Provider Catalog Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]` syntax for tracking).
