@@ -484,6 +484,10 @@ type ModelInfo struct {
     // models so downstream consumers can distinguish "listed" from "servable"
     // (#59). Omitted for cloud models where the concept does not apply.
     Loaded bool `json:"loaded,omitempty"`
+    // Local marks a model served by a local backend (fusion-mlx/kb/hub or a
+    // loopback endpoint) so offline-boundary consumers can filter the merged
+    // catalog without probing the engine (#940). Omitted for cloud entries.
+    Local bool `json:"local,omitempty"`
     // Modality is the engine-level model kind surfaced by fusion-mlx
     // /v1/models ("text" | "image" | "video" | "audio" | "draft") so
     // downstream chat-model filters can exclude non-chat entries (#245).
