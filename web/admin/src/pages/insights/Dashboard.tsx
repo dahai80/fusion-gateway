@@ -2,8 +2,8 @@
 // latency percentiles, top models/backends and the request/token trend.
 // Reads /admin/api/insights/overview; survives restarts (unlike the removed
 // in-memory legacy Dashboard).
-import { useState, useEffect } from "react";
-import { Card, Spin, Select, Typography, Row, Col, Alert, Statistic, Table, theme } from "antd";
+import { useState } from "react";
+import { Button, Card, Select, Typography, Row, Col, Alert, Statistic, Table, theme } from "antd";
 import {
     ComposedChart,
     Line,
@@ -23,8 +23,16 @@ import {
     ClockCircleOutlined,
     DatabaseOutlined,
 } from "@ant-design/icons";
-import client from "../../api/client";
-import { isUnavailable, UnavailableAlert, PERIOD_OPTIONS, windowFor } from "./shared";
+import { useLocation } from "react-router-dom";
+import type { ResponseMeta } from "./contracts";
+import PanelBoundary from "./PanelBoundary";
+import useInsightsQuery from "./useInsightsQuery";
+import InvestigationBar from "./InvestigationBar";
+import { useInvestigationState } from "./useInvestigationState";
+import {
+    estimatedCostMetric, millisecondMetric, optionalTotal, recordedCostMetric,
+    type CurrentPriceEstimate, type RecordedCost,
+} from "./metrics";
 
 const { Title } = Typography;
 
@@ -37,18 +45,19 @@ interface OverviewTotals {
     output_tokens: number;
     cached_tokens: number;
     total_tokens: number;
-    cost: number;
+    recorded_cost: RecordedCost;
+    current_price_estimate: CurrentPriceEstimate;
     local_savings: number;
     cache_savings: number;
 }
 
 interface OverviewLatency {
-    duration_p50_ms: number;
-    duration_p95_ms: number;
-    duration_p99_ms: number;
-    ttft_p50_ms: number;
-    ttft_p95_ms: number;
-    ttft_p99_ms: number;
+    duration_p50_ms: number | null;
+    duration_p95_ms: number | null;
+    duration_p99_ms: number | null;
+    ttft_p50_ms: number | null;
+    ttft_p95_ms: number | null;
+    ttft_p99_ms: number | null;
 }
 
 interface OverviewCache {
@@ -64,7 +73,8 @@ interface OverviewModel {
     name: string;
     requests: number;
     total_tokens: number;
-    cost: number;
+    recorded_cost: RecordedCost;
+    current_price_estimate: CurrentPriceEstimate;
 }
 
 interface OverviewBucket {
@@ -87,6 +97,7 @@ interface OverviewResponse {
     top_models: OverviewModel[] | null;
     top_backends: OverviewModel[] | null;
     series: OverviewBucket[] | null;
+    meta: ResponseMeta;
 }
 
 // #564: per-key spend row (priced at read time from pricing.model_pricing).
@@ -98,7 +109,8 @@ interface SpendRow {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
-    cost: number;
+    recorded_cost: RecordedCost;
+    current_price_estimate: CurrentPriceEstimate;
 }
 
 // #564: PG error aggregation row (endpoint × status × message).
@@ -119,8 +131,9 @@ interface SummaryRow {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
-    cost: number;
-    duration_p95_ms: number;
+    recorded_cost: RecordedCost;
+    current_price_estimate: CurrentPriceEstimate;
+    duration_p95_ms: number | null;
 }
 
 interface RescuedCounts {
@@ -132,6 +145,8 @@ interface RescuedCounts {
 // #564: auto granularity — minute buckets for the 1h preset, hour for a day,
 // day beyond (keeps the trend chart at a readable bucket count).
 const granularityFor = (hours: number) => (hours <= 1 ? "minute" : hours <= 24 ? "hour" : "day");
+
+const hoursFor = (from: string, to: string) => Math.max(1, (new Date(to).getTime() - new Date(from).getTime()) / 3600_000);
 
 const fmtTokens = (n: number) => {
     if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
@@ -146,60 +161,41 @@ const promptCacheRate = (t: OverviewTotals | undefined) =>
 
 export default function Dashboard() {
     const { token } = theme.useToken();
-    const [loading, setLoading] = useState(true);
-    const [unavailable, setUnavailable] = useState(false);
-    const [data, setData] = useState<OverviewResponse | null>(null);
-    const [spend, setSpend] = useState<SpendRow[]>([]);
-    const [errors, setErrors] = useState<ErrorRow[]>([]);
-    const [summary, setSummary] = useState<SummaryRow[]>([]);
-    const [rescued, setRescued] = useState<RescuedCounts | null>(null);
     const [groupBy, setGroupBy] = useState("model");
-    const [period, setPeriod] = useState(24);
-
-    useEffect(() => {
-        let cancelled = false;
-        setLoading(true);
-        const win = windowFor(period);
-        // #564: overview is LLM-scoped server-side by default; the spend and
-        // error breakdowns use the same window so the page stays coherent.
-        Promise.all([
-            client.get("/insights/overview", { params: { ...win, granularity: granularityFor(period) } }),
-            client.get("/insights/spend", { params: { ...win, limit: 10 } }),
-            client.get("/insights/errors", { params: { ...win, limit: 10 } }),
-            client.get("/insights/summary", { params: { ...win, group_by: groupBy, limit: 10 } }),
-            client.get("/insights/rescued", { params: { ...win } }),
-        ])
-            .then(([ov, sp, er, sm, rc]) => {
-                if (cancelled) return;
-                setData(ov.data);
-                setSpend(sp.data?.spend || []);
-                setErrors(er.data?.errors || []);
-                setSummary(sm.data?.summary || []);
-                setRescued(rc.data || null);
-                setUnavailable(false);
-            })
-            .catch((err) => {
-                if (!cancelled) setUnavailable(isUnavailable(err));
-            })
-            .finally(() => {
-                if (!cancelled) setLoading(false);
-            });
-        return () => {
-            cancelled = true;
-        };
-    }, [period, groupBy]);
-
-    if (unavailable) return <UnavailableAlert />;
-
+    const location = useLocation();
+    const investigation = useInvestigationState(location.search);
+    const win = { from: investigation.from, to: investigation.to };
+    const granularity = investigation.granularity || granularityFor(hoursFor(investigation.from, investigation.to));
+    const overviewQuery = useInsightsQuery<OverviewResponse>({
+        path: "/insights/overview", params: { ...win, granularity, timezone: investigation.timezone }, key: `overview-${win.from}-${win.to}-${granularity}-${investigation.timezone}`,
+    });
+    const spendQuery = useInsightsQuery<SpendRow[]>({
+        path: "/insights/spend", params: { ...win, limit: 10 }, key: `spend-${win.from}-${win.to}`,
+        select: (body) => (body.spend || []) as SpendRow[],
+    });
+    const errorsQuery = useInsightsQuery<ErrorRow[]>({
+        path: "/insights/errors", params: { ...win, limit: 10 }, key: `errors-${win.from}-${win.to}`,
+        select: (body) => (body.errors || []) as ErrorRow[],
+    });
+    const summaryQuery = useInsightsQuery<SummaryRow[]>({
+        path: "/insights/summary", params: { ...win, group_by: groupBy, limit: 10 }, key: `summary-${win.from}-${win.to}-${groupBy}`,
+        select: (body) => (body.summary || []) as SummaryRow[],
+    });
+    const rescuedQuery = useInsightsQuery<RescuedCounts>({
+        path: "/insights/rescued", params: win, key: `rescued-${win.from}-${win.to}`,
+    });
+    const data = overviewQuery.state.data;
     const totals = data?.totals;
     const latency = data?.latency;
     const series = data?.series || [];
     const caches = data?.gateway_caches || [];
+    const rescued = rescuedQuery.state.data;
     const topColumns = [
         { title: "Name", dataIndex: "name", key: "name", ellipsis: true },
         { title: "Requests", dataIndex: "requests", key: "requests", sorter: (a: OverviewModel, b: OverviewModel) => a.requests - b.requests, render: (v: number) => v.toLocaleString() },
         { title: "Tokens", dataIndex: "total_tokens", key: "total_tokens", render: (v: number) => fmtTokens(v) },
-        { title: "Cost", dataIndex: "cost", key: "cost", render: (v: number) => `$${v.toFixed(4)}` },
+        { title: "Recorded cost", dataIndex: "recorded_cost", key: "recorded_cost", render: recordedCostMetric },
+        { title: "Current-price estimate", dataIndex: "current_price_estimate", key: "current_price_estimate", render: estimatedCostMetric },
     ];
     const spendColumns = [
         { title: "API Key", dataIndex: "key_name", key: "key_name", ellipsis: true, render: (v: string) => v || "(no key)" },
@@ -207,7 +203,8 @@ export default function Dashboard() {
         { title: "Errors", dataIndex: "errors", key: "errors", render: (v: number) => v.toLocaleString() },
         { title: "Success", dataIndex: "success_rate", key: "success_rate", render: (v: number) => `${(v * 100).toFixed(1)}%` },
         { title: "Tokens", dataIndex: "total_tokens", key: "total_tokens", render: (v: number) => fmtTokens(v) },
-        { title: "Cost", dataIndex: "cost", key: "cost", sorter: (a: SpendRow, b: SpendRow) => a.cost - b.cost, render: (v: number) => `$${v.toFixed(4)}` },
+        { title: "Recorded cost", dataIndex: "recorded_cost", key: "recorded_cost", sorter: (a: SpendRow, b: SpendRow) => optionalTotal(a.recorded_cost) - optionalTotal(b.recorded_cost), render: recordedCostMetric },
+        { title: "Current-price estimate", dataIndex: "current_price_estimate", key: "current_price_estimate", render: estimatedCostMetric },
     ];
     const errorColumns = [
         { title: "Endpoint", dataIndex: "endpoint", key: "endpoint", ellipsis: true },
@@ -222,22 +219,31 @@ export default function Dashboard() {
         { title: "Errors", dataIndex: "errors", key: "errors", render: (v: number) => v.toLocaleString() },
         { title: "Success", dataIndex: "success_rate", key: "success_rate", render: (v: number) => `${(v * 100).toFixed(1)}%` },
         { title: "Tokens", dataIndex: "total_tokens", key: "total_tokens", render: (v: number) => fmtTokens(v) },
-        { title: "Cost", dataIndex: "cost", key: "cost", sorter: (a: SummaryRow, b: SummaryRow) => a.cost - b.cost, render: (v: number) => `$${v.toFixed(4)}` },
-        { title: "p95", dataIndex: "duration_p95_ms", key: "duration_p95_ms", render: (v: number) => (v > 0 ? `${Math.round(v)}ms` : "—") },
+        { title: "Recorded cost", dataIndex: "recorded_cost", key: "recorded_cost", sorter: (a: SummaryRow, b: SummaryRow) => optionalTotal(a.recorded_cost) - optionalTotal(b.recorded_cost), render: recordedCostMetric },
+        { title: "Current-price estimate", dataIndex: "current_price_estimate", key: "current_price_estimate", render: estimatedCostMetric },
+        { title: "p95", dataIndex: "duration_p95_ms", key: "duration_p95_ms", render: millisecondMetric },
     ];
 
     return (
         <div>
             <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 16, gap: 8 }}>
                 <Title level={4} style={{ margin: 0 }}>Dashboard</Title>
-                <Select value={period} onChange={setPeriod} style={{ width: 120 }} options={PERIOD_OPTIONS} />
+                <Button onClick={() => {
+                    overviewQuery.refresh();
+                    spendQuery.refresh();
+                    errorsQuery.refresh();
+                    summaryQuery.refresh();
+                    rescuedQuery.refresh();
+                }}>Refresh</Button>
             </div>
-            {loading ? (
-                <div style={{ textAlign: "center", padding: 80 }}>
-                    <Spin size="large" />
-                </div>
-            ) : (
-                <>
+            <InvestigationBar />
+            <Typography.Text type="secondary" style={{ display: "block", marginBottom: 16 }}>
+                Dashboard aggregates use the exact shared window. Request-level filters are Explorer-only; gateway cache counters and rescued events are not request-filtered.
+            </Typography.Text>
+            {rescuedQuery.state.error && <Alert type="error" showIcon message={rescuedQuery.state.error} style={{ marginBottom: 16 }} />}
+            <PanelBoundary state={overviewQuery.state} meta={overviewQuery.meta} metric="duration_p95_ms" title="Overview evidence">
+                {() => (
+                    <>
                     <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
                         <Col xs={12} md={6} xl={4}>
                             <Card size="small">
@@ -278,7 +284,10 @@ export default function Dashboard() {
                         </Col>
                         <Col xs={12} md={6} xl={4}>
                             <Card size="small">
-                                <Statistic title="Cost (USD)" value={totals?.cost || 0} precision={4} prefix={<DollarOutlined />} />
+                                <Statistic title="Recorded settlement cost (USD)" value={recordedCostMetric(totals?.recorded_cost)} prefix={<DollarOutlined />} />
+                                <Typography.Text type="secondary">
+                                    <span>Current-price estimate (USD)</span> {estimatedCostMetric(totals?.current_price_estimate)}
+                                </Typography.Text>
                                 <div style={{ marginTop: 8, fontSize: 13 }}>
                                     <span>local savings ${(totals?.local_savings || 0).toFixed(4)}</span>
                                     {"  "}
@@ -288,21 +297,21 @@ export default function Dashboard() {
                         </Col>
                         <Col xs={12} md={6} xl={4}>
                             <Card size="small">
-                                <Statistic title="Duration p95" value={Math.round(latency?.duration_p95_ms || 0)} suffix="ms" prefix={<ClockCircleOutlined />} />
+                                <Statistic title="Duration p95" value={millisecondMetric(latency?.duration_p95_ms)} prefix={<ClockCircleOutlined />} />
                                 <div style={{ marginTop: 8, fontSize: 13 }}>
-                                    <span>p50 {Math.round(latency?.duration_p50_ms || 0)}ms</span>
+                                    <span>p50 {millisecondMetric(latency?.duration_p50_ms)}</span>
                                     {"  "}
-                                    <span>p99 {Math.round(latency?.duration_p99_ms || 0)}ms</span>
+                                    <span>p99 {millisecondMetric(latency?.duration_p99_ms)}</span>
                                 </div>
                             </Card>
                         </Col>
                         <Col xs={12} md={6} xl={4}>
                             <Card size="small">
-                                <Statistic title="TTFT p95" value={Math.round(latency?.ttft_p95_ms || 0)} suffix="ms" prefix={<ClockCircleOutlined />} />
+                                <Statistic title="TTFT p95" value={millisecondMetric(latency?.ttft_p95_ms)} prefix={<ClockCircleOutlined />} />
                                 <div style={{ marginTop: 8, fontSize: 13 }}>
-                                    <span>p50 {Math.round(latency?.ttft_p50_ms || 0)}ms</span>
+                                    <span>p50 {millisecondMetric(latency?.ttft_p50_ms)}</span>
                                     {"  "}
-                                    <span>p99 {Math.round(latency?.ttft_p99_ms || 0)}ms</span>
+                                    <span>p99 {millisecondMetric(latency?.ttft_p99_ms)}</span>
                                 </div>
                             </Card>
                         </Col>
@@ -350,6 +359,11 @@ export default function Dashboard() {
                             </Card>
                         </Col>
                     </Row>
+                </>
+                )}
+            </PanelBoundary>
+            <PanelBoundary state={summaryQuery.state} meta={summaryQuery.meta} title="Summary evidence">
+                {(summary) => (
                     <Card
                         title="Summary"
                         size="small"
@@ -370,34 +384,30 @@ export default function Dashboard() {
                             />
                         }
                     >
-                        {summary.length === 0 ? (
-                            <Alert type="info" showIcon message="No LLM traffic in this window." />
-                        ) : (
-                            <Table size="small" rowKey="name" pagination={false} columns={summaryColumns} dataSource={summary} />
-                        )}
+                        <Table size="small" rowKey="name" pagination={false} columns={summaryColumns} dataSource={summary} />
                     </Card>
-                    <Row gutter={[16, 16]}>
-                        <Col xs={24} xl={12}>
+                )}
+            </PanelBoundary>
+            <Row gutter={[16, 16]}>
+                <Col xs={24} xl={12}>
+                    <PanelBoundary state={spendQuery.state} meta={spendQuery.meta} title="Spend by API Key evidence">
+                        {(spend) => (
                             <Card title="Spend by API Key" size="small" style={{ marginBottom: 24 }} extra={<Typography.Text type="secondary">LLM traffic</Typography.Text>}>
-                                {spend.length === 0 ? (
-                                    <Alert type="info" showIcon message="No keyed LLM traffic in this window." />
-                                ) : (
-                                    <Table size="small" rowKey="key_name" pagination={false} columns={spendColumns} dataSource={spend} />
-                                )}
+                                <Table size="small" rowKey="key_name" pagination={false} columns={spendColumns} dataSource={spend} />
                             </Card>
-                        </Col>
-                        <Col xs={24} xl={12}>
+                        )}
+                    </PanelBoundary>
+                </Col>
+                <Col xs={24} xl={12}>
+                    <PanelBoundary state={errorsQuery.state} meta={errorsQuery.meta} title="Error evidence">
+                        {(errors) => (
                             <Card title="Errors" size="small" style={{ marginBottom: 24 }} extra={<Typography.Text type="secondary">LLM traffic</Typography.Text>}>
-                                {errors.length === 0 ? (
-                                    <Alert type="success" showIcon message="No errors in this window." />
-                                ) : (
-                                    <Table size="small" rowKey={(r: ErrorRow) => `${r.endpoint}|${r.status_code}|${r.error_message}`} pagination={false} columns={errorColumns} dataSource={errors} />
-                                )}
+                                <Table size="small" rowKey={(r: ErrorRow) => `${r.endpoint}|${r.status_code}|${r.error_message}`} pagination={false} columns={errorColumns} dataSource={errors} />
                             </Card>
-                        </Col>
-                    </Row>
-                </>
-            )}
+                        )}
+                    </PanelBoundary>
+                </Col>
+            </Row>
         </div>
     );
 }

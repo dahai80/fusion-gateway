@@ -1270,21 +1270,28 @@ func (e *Engine) Decide(ctx context.Context, req *RouteRequest) *RouteDecision {
                 "trip_reason", snapBreaker.TripReason,
             )
             observability.RecordHalfOpenProbeDenied("local", snapBreaker.State.String())
-            if localExclusiveDecision(cfg, req, snap) != nil {
+            if pinnedLocalRequest(cfg, req, snap) {
                 detail, _ := json.Marshal(map[string]any{
                     "type":          "overloaded_error",
                     "model":         req.Model,
                     "breaker_state": snapBreaker.State.String(),
                     "trip_reason":   snapBreaker.TripReason,
                 })
+                rejectReason := "local_pinned_breaker_open"
+                if localExclusiveDecision(cfg, req, snap) != nil {
+                    rejectReason = "local_exclusive_model_breaker_open"
+                }
                 // #708: 429 + Retry-After, not a bare 503 — the single-probe
                 // rule denies every concurrent caller while the probe runs, and
                 // a plain 503 gives clients no backoff window, so they retry
                 // immediately and deny-storm the half-open gate.
+                // #936: pinned-local requests fail closed here too — the old
+                // cloud divert silently served allowlist-pinned models from a
+                // cloud provider while the recovery probe ran.
                 return &RouteDecision{
                     Rejected:         true,
                     RejectStatus:     http.StatusTooManyRequests,
-                    Reason:           "local_exclusive_model_breaker_open",
+                    Reason:           rejectReason,
                     RejectDetail:     string(detail),
                     RejectRetryAfter: e.breakers["local"].RetryAfterSeconds(),
                 }
@@ -1374,6 +1381,32 @@ func localExclusiveDecision(cfg *config.ConfigSnapshot, req *RouteRequest, snap 
         return &RouteDecision{Backend: LocalBackend, Reason: "local_exclusive_model"}
     }
     return nil
+}
+
+// pinnedLocalRequest (#936): true when the model or request is pinned to
+// the local backend by policy — a cloud_models allowlist miss (P0.15), an
+// explicit ForceLocal budget downgrade (#822), or local exclusivity (no
+// cloud backend can serve the name, #429). Pinned requests must fail
+// closed when the local breaker is down: diverting them to cloud silently
+// served local-only workloads from a cloud provider (issue #936 — the
+// fusion-eval fc-local arm measured cloud glm-5 instead of the local MLX
+// stack). Silent predicate — no forcing logs, safe to call repeatedly.
+func pinnedLocalRequest(cfg *config.ConfigSnapshot, req *RouteRequest, snap routeSnapshot) bool {
+    if req.ForceLocal != "" {
+        return true
+    }
+    if !modelAllowedByCloudList(req.Model, cfg.Config.Routing.CloudModels) {
+        return true
+    }
+    localModels := snap.localModels()
+    if localModels == nil || !localModels[req.Model] {
+        return false
+    }
+    if !cfg.Config.Routing.Fallback.Enabled || cfg.Config.Routing.Fallback.ModelMapping == nil {
+        return true
+    }
+    _, mapped := cfg.Config.Routing.Fallback.ModelMapping[req.Model]
+    return !mapped
 }
 
 // modelsSupplyDecision implements P0.18: resolve a bare model through the
@@ -1579,15 +1612,21 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
         // #708: 429 + Retry-After instead of a bare 503 — Retry-After carries
         // the exact seconds until the open->half_open transition, so callers
         // back off instead of hammering a known-down backend.
-        if localExclusiveDecision(cfg, req, snap) != nil {
+        if pinnedLocalRequest(cfg, req, snap) {
             snapBreaker := e.breakers["local"].Snapshot()
+            rejectReason := "local_pinned_breaker_open"
+            logMsg := "local-pinned request rejected: local breaker open, fail closed instead of cloud fallback"
+            if localExclusiveDecision(cfg, req, snap) != nil {
+                rejectReason = "local_exclusive_model_breaker_open"
+                logMsg = "local-exclusive model rejected: local breaker open, no cloud fallback can serve it"
+            }
             detail, _ := json.Marshal(map[string]any{
                 "type":          "overloaded_error",
                 "model":         req.Model,
                 "breaker_state": snapBreaker.State.String(),
                 "trip_reason":   snapBreaker.TripReason,
             })
-            slog.Warn("local-exclusive model rejected: local breaker open, no cloud fallback can serve it",
+            slog.Warn(logMsg,
                 "model", req.Model,
                 "breaker_state", snapBreaker.State.String(),
                 "trip_reason", snapBreaker.TripReason,
@@ -1596,7 +1635,7 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
             return &RouteDecision{
                 Rejected:         true,
                 RejectStatus:     http.StatusTooManyRequests,
-                Reason:           "local_exclusive_model_breaker_open",
+                Reason:           rejectReason,
                 RejectDetail:     string(detail),
                 RejectRetryAfter: e.breakers["local"].RetryAfterSeconds(),
             }

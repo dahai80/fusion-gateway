@@ -84,24 +84,36 @@ func TestDebouncedPersister_NilCallbackNoOp(t *testing.T) {
 // arms a fresh timer (the post-fire nil-timer path must allow re-arming).
 // Guard: if the timer were not reset to nil after firing, the second Schedule
 // would Reset a fired timer and cb never runs again.
+// Fires are awaited by polling, not fixed sleeps: a loaded -race runner
+// stretched a 20ms window past a 50ms sleep and failed the first-fire check.
 func TestDebouncedPersister_ReArmsAfterFire(t *testing.T) {
     var calls int32
     p := newDebouncedPersister("test", 20*time.Millisecond, func() {
         atomic.AddInt32(&calls, 1)
     })
     p.Schedule()
-    time.Sleep(50 * time.Millisecond)
-    if got := atomic.LoadInt32(&calls); got != 1 {
-        t.Fatalf("first fire: %d, want 1", got)
+    if !waitFor(2*time.Second, func() bool { return atomic.LoadInt32(&calls) == 1 }) {
+        t.Fatalf("first fire: %d, want 1", atomic.LoadInt32(&calls))
     }
     p.Schedule()
     if !p.Pending() {
         t.Fatal("second Schedule did not re-arm after first fire")
     }
-    time.Sleep(50 * time.Millisecond)
-    if got := atomic.LoadInt32(&calls); got != 2 {
-        t.Fatalf("second fire: %d, want 2", got)
+    if !waitFor(2*time.Second, func() bool { return atomic.LoadInt32(&calls) == 2 }) {
+        t.Fatalf("second fire: %d, want 2", atomic.LoadInt32(&calls))
     }
+}
+
+// waitFor polls cond every 5ms until it holds or the deadline passes.
+func waitFor(d time.Duration, cond func() bool) bool {
+    deadline := time.Now().Add(d)
+    for time.Now().Before(deadline) {
+        if cond() {
+            return true
+        }
+        time.Sleep(5 * time.Millisecond)
+    }
+    return cond()
 }
 
 // TestDebouncedPersister_DefaultWindow: d<=0 falls back to the 2s default.

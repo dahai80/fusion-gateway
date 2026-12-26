@@ -39,6 +39,7 @@ source_of_truth:
 | `cluster` / `realtime` / `admin` | 集群、实时、admin（jwt_secret 必填） |
 | `store` | memory\|redis，data_dir 磁盘持久化 |
 | `usage_alerts` / `mcp` / `browser` / `web_shell` / `service_routes` / `auth_portal` / `try_quota` | 用量告警、MCP、浏览器调度、web-shell、服务路由、认证门户、试用配额 |
+| `factory_ai` | #949 factory-ai 回环控制面上游：`base_url`（仅允许 127.0.0.1/::1/localhost，validate 拒绝远程地址）+ `timeout`；设置后网关挂载 `/factory-ai/*`（JSON-RPC POST 与 stage REST 透传，标准认证中间件 + body 上限），未设置不注册任何路由 |
 | `accounting` | #844 精确用量结算日志（`attempt_journal.enabled`，默认关）：结算先 fsync JSONL 再发布到成本台账，崩溃后重启重放 pending 记录；无终止帧的流记零计费 partial，等待权威对账（上游阻塞：fusion-mlx#1985） |
 
 ## Shell adaptive concurrency (`web_shell.adaptive_concurrency`, #908)

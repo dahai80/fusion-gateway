@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"os/user"
@@ -403,22 +404,22 @@ type RoutingConfig struct {
 	AdmissionV2                    AdmissionV2Config         `mapstructure:"admission_v2"`
 	PrefixAffinity                 PrefixAffinityConfig      `mapstructure:"prefix_affinity"`
 	Canary                         CanaryConfig              `mapstructure:"canary"`
-	Telemetry                      RouteTelemetryConfig       `mapstructure:"telemetry"`
+	Telemetry                      RouteTelemetryConfig      `mapstructure:"telemetry"`
 	CanaryRollback                 CanaryRollbackConfig      `mapstructure:"canary_rollback"`
 	Harness                        HarnessConfig             `mapstructure:"harness"`
 }
 
 type CanaryRollbackConfig struct {
-	Enabled bool `mapstructure:"enabled"`
-	DryRun bool `mapstructure:"dry_run"`
-	ErrorRateThreshold float64 `mapstructure:"error_rate_threshold"`
-	TimeoutRateThreshold float64 `mapstructure:"timeout_rate_threshold"`
-	WindowSeconds int `mapstructure:"window_seconds"`
-	CooldownSeconds int `mapstructure:"cooldown_seconds"`
-	WarmupSeconds int `mapstructure:"warmup_seconds"`
-	MinimumSamples int `mapstructure:"minimum_samples"`
-	StableMinimumSamples int `mapstructure:"stable_minimum_samples"`
-	Roles []string `mapstructure:"roles"`
+	Enabled              bool     `mapstructure:"enabled"`
+	DryRun               bool     `mapstructure:"dry_run"`
+	ErrorRateThreshold   float64  `mapstructure:"error_rate_threshold"`
+	TimeoutRateThreshold float64  `mapstructure:"timeout_rate_threshold"`
+	WindowSeconds        int      `mapstructure:"window_seconds"`
+	CooldownSeconds      int      `mapstructure:"cooldown_seconds"`
+	WarmupSeconds        int      `mapstructure:"warmup_seconds"`
+	MinimumSamples       int      `mapstructure:"minimum_samples"`
+	StableMinimumSamples int      `mapstructure:"stable_minimum_samples"`
+	Roles                []string `mapstructure:"roles"`
 }
 
 var canaryRollbackRolePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -545,7 +546,7 @@ type SignalsConfig struct {
 	PrefixHitRatio float64 `mapstructure:"prefix_hit_ratio"`
 	// QueuedPromptTokens + HeadOfLineWaitMS: queue-pressure thresholds —
 	// BOTH must exceed for a spill (one alone is noise).
-	QueuedPromptTokens uint64 `mapstructure:"queued_prompt_tokens"`
+	QueuedPromptTokens uint64  `mapstructure:"queued_prompt_tokens"`
 	HeadOfLineWaitMS   float64 `mapstructure:"head_of_line_wait_ms"`
 }
 
@@ -597,8 +598,8 @@ type TaskBudgetConfig struct {
 	HardAction string `mapstructure:"hard_action"`
 	// TTLSeconds: idle task entries evict after this; MaxTasks caps the map
 	// (oldest lastSeen evicted) — both bound the ledger.
-	TTLSeconds  int `mapstructure:"ttl_seconds"`
-	MaxTasks    int `mapstructure:"max_tasks"`
+	TTLSeconds int `mapstructure:"ttl_seconds"`
+	MaxTasks   int `mapstructure:"max_tasks"`
 	// FlushIntervalSeconds: debounced dirty-entry flush cadence (the #779
 	// store debounce pattern). Durable per-request accounting already rides
 	// fg_request_logs (work_item_id columns); the flush is a log/ops-event
@@ -701,17 +702,17 @@ type TierQueueConfig struct {
 }
 
 type FairQueueConfig struct {
-	Enabled     bool              `mapstructure:"enabled"`
-	Mode        string            `mapstructure:"mode"`
-	MaxConcurrent int             `mapstructure:"max_concurrent"`
-	MaxQueue    int               `mapstructure:"max_queue"`
-	MaxPerTenant int              `mapstructure:"max_per_tenant"`
-	MaxTenants  int               `mapstructure:"max_tenants"`
-	QueueTimeout time.Duration     `mapstructure:"queue_timeout"`
-	IdentityTTL time.Duration      `mapstructure:"identity_ttl"`
-	Weights     map[string]float64 `mapstructure:"weights"`
-	Redis       RedisConfig        `mapstructure:"redis"`
-	KeyPrefix   string             `mapstructure:"key_prefix"`
+	Enabled       bool               `mapstructure:"enabled"`
+	Mode          string             `mapstructure:"mode"`
+	MaxConcurrent int                `mapstructure:"max_concurrent"`
+	MaxQueue      int                `mapstructure:"max_queue"`
+	MaxPerTenant  int                `mapstructure:"max_per_tenant"`
+	MaxTenants    int                `mapstructure:"max_tenants"`
+	QueueTimeout  time.Duration      `mapstructure:"queue_timeout"`
+	IdentityTTL   time.Duration      `mapstructure:"identity_ttl"`
+	Weights       map[string]float64 `mapstructure:"weights"`
+	Redis         RedisConfig        `mapstructure:"redis"`
+	KeyPrefix     string             `mapstructure:"key_prefix"`
 }
 
 // IntentClassifierConfig configures the D4 semantic intent layer (issue #22).
@@ -1313,8 +1314,8 @@ type PricingConfig struct {
 	// rates for the routing receipt — either token rates or a GPU-seconds
 	// rate (example: MLX $0.0004/s). A backend WITHOUT any rate here is
 	// recorded unpriced and excluded from any automatic cost comparison.
-	PriceVersion string                   `mapstructure:"price_version"`
-	BackendRates map[string]BackendPrice  `mapstructure:"backend_rates"`
+	PriceVersion string                  `mapstructure:"price_version"`
+	BackendRates map[string]BackendPrice `mapstructure:"backend_rates"`
 }
 
 // BackendPrice prices a backend for the routing receipt: token rates
@@ -1532,19 +1533,19 @@ type Config struct {
 	// Models is the models.* namespace (plan §13.3): supply priority,
 	// aliases, cross-supply toggle. Optional — zero value keeps the
 	// historical routing chain untouched.
-	Models        ModelsConfig        `mapstructure:"models"`
-	Roles         map[string]RoleConfig `mapstructure:"-"`
+	Models            ModelsConfig                     `mapstructure:"models"`
+	Roles             map[string]RoleConfig            `mapstructure:"-"`
 	ModelCapabilities map[string]ModelCapabilityConfig `mapstructure:"-"`
-	Validation    ValidationConfig    `mapstructure:"validation"`
-	Hardware      HardwareConfig      `mapstructure:"hardware"`
-	Tokenizer     TokenizerConfig     `mapstructure:"tokenizer"`
-	Observability ObservabilityConfig `mapstructure:"observability"`
-	CORS          CORSConfig          `mapstructure:"cors"`
-	HotReload     HotReloadConfig     `mapstructure:"hot_reload"`
-	Cluster       ClusterConfig       `mapstructure:"cluster"`
-	Realtime      RealtimeConfig      `mapstructure:"realtime"`
-	Cache         CacheConfig         `mapstructure:"cache"`
-	PII           PIIConfig           `mapstructure:"pii"`
+	Validation        ValidationConfig                 `mapstructure:"validation"`
+	Hardware          HardwareConfig                   `mapstructure:"hardware"`
+	Tokenizer         TokenizerConfig                  `mapstructure:"tokenizer"`
+	Observability     ObservabilityConfig              `mapstructure:"observability"`
+	CORS              CORSConfig                       `mapstructure:"cors"`
+	HotReload         HotReloadConfig                  `mapstructure:"hot_reload"`
+	Cluster           ClusterConfig                    `mapstructure:"cluster"`
+	Realtime          RealtimeConfig                   `mapstructure:"realtime"`
+	Cache             CacheConfig                      `mapstructure:"cache"`
+	PII               PIIConfig                        `mapstructure:"pii"`
 	// Guardrails (G4): ordered governance chain scanned before inference.
 	// Empty = legacy single-point PII behavior (the chain never activates on
 	// its own).
@@ -1602,6 +1603,13 @@ type Config struct {
 	// FUSION_CLIENT_KEY, never sibling ports directly. Default off — no
 	// routes registered until service_routes is configured (fail-closed).
 	ServiceRoutes map[string]ServiceRouteConfig `mapstructure:"service_routes"`
+	// FactoryAI is the factory_ai.* namespace (#949, settlement P7 consumer
+	// leg): loopback TCP control plane of the factory-ai daemon, reachable
+	// through the gateway at /factory-ai/* instead of direct-dialing the
+	// daemon port. Default off — unset base_url registers no routes
+	// (fail-closed, model-hub pattern). Non-loopback base_url is rejected by
+	// validate: loopback-only stays a daemon-side invariant.
+	FactoryAI FactoryAIConfig `mapstructure:"factory_ai"`
 	// Persistence is the persistence.* namespace (plan §6): PostgreSQL sink
 	// for request logs + payloads. Default off — zero behavior change.
 	Persistence PersistenceConfig `mapstructure:"persistence"`
@@ -1648,6 +1656,25 @@ type Config struct {
 	// Default off — zero behavior change until
 	// accounting.attempt_journal.enabled=true.
 	Accounting AccountingConfig `mapstructure:"accounting"`
+	// Insights contains explicit analytics configuration. SLO thresholds
+	// remain unconfigured unless supplied here; no default is inferred.
+	Insights InsightsConfig `mapstructure:"insights"`
+}
+
+type InsightsConfig struct {
+	SLO SLOConfig `mapstructure:"slo"`
+}
+
+type SLOConfig struct {
+	TTFT     *SLOThreshold `mapstructure:"ttft" json:"ttft,omitempty"`
+	TPOT     *SLOThreshold `mapstructure:"tpot" json:"tpot,omitempty"`
+	EndToEnd *SLOThreshold `mapstructure:"end_to_end" json:"end_to_end,omitempty"`
+}
+
+type SLOThreshold struct {
+	TargetMS      float64  `mapstructure:"target_ms" json:"target_ms"`
+	AttainmentPct *float64 `mapstructure:"attainment_pct" json:"attainment_pct"`
+	Streaming     *bool    `mapstructure:"streaming" json:"streaming,omitempty"`
 }
 
 // RoutingEventsConfig points the #832 routing-decision emitter at the
@@ -1672,22 +1699,22 @@ type RoutingEventsConfig struct {
 // upstream usage request — so a restart never loses or double-counts final
 // usage.
 type AccountingConfig struct {
-    // AttemptJournal configures the local attempt journal. Default off —
-    // no journal file is opened and settlement behaves exactly as before.
-    AttemptJournal AttemptJournalConfig `mapstructure:"attempt_journal"`
+	// AttemptJournal configures the local attempt journal. Default off —
+	// no journal file is opened and settlement behaves exactly as before.
+	AttemptJournal AttemptJournalConfig `mapstructure:"attempt_journal"`
 }
 
 // AttemptJournalConfig tunes the durable attempt journal.
 type AttemptJournalConfig struct {
-    // Enabled gates the journal (fail-closed OFF: no file, no extra
-    // fsync on the hot path).
-    Enabled bool `mapstructure:"enabled"`
-    // Path is the JSONL journal file. Empty resolves to
-    // <store.data_dir>/attempt-journal.jsonl.
-    Path string `mapstructure:"path"`
-    // MaxBytes caps the journal file; compaction rewrites it keeping only
-    // pending/incomplete records. Default 8 MiB.
-    MaxBytes int64 `mapstructure:"max_bytes"`
+	// Enabled gates the journal (fail-closed OFF: no file, no extra
+	// fsync on the hot path).
+	Enabled bool `mapstructure:"enabled"`
+	// Path is the JSONL journal file. Empty resolves to
+	// <store.data_dir>/attempt-journal.jsonl.
+	Path string `mapstructure:"path"`
+	// MaxBytes caps the journal file; compaction rewrites it keeping only
+	// pending/incomplete records. Default 8 MiB.
+	MaxBytes int64 `mapstructure:"max_bytes"`
 }
 
 // RoutingReasonTaxonomy (#832): the frozen routing_reason taxonomy — the
@@ -1812,6 +1839,28 @@ type ServiceRouteConfig struct {
 	// the caller's path verbatim (fm-server serves the same /v1/memory/*
 	// routes). Must start with "/" or the route is skipped at registration.
 	Prefix string `mapstructure:"prefix"`
+}
+
+// FactoryAIConfig wires the factory-ai loopback TCP control plane (#949).
+// base_url must be loopback (127.0.0.1 / ::1 / localhost) — validate rejects
+// anything else. Timeout caps upstream response headers; 0 = default (30s).
+type FactoryAIConfig struct {
+	BaseURL string        `mapstructure:"base_url"`
+	Timeout time.Duration `mapstructure:"timeout"`
+}
+
+// IsLoopbackBaseURL reports whether u parses and points at a loopback host.
+func IsLoopbackBaseURL(u string) bool {
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	host := parsed.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // AuthPortalConfig wires the unified auth portal: one login/register UI
@@ -2343,10 +2392,10 @@ type ShellSearchProvider struct {
 // prod-layer pages as a labeled subgroup and degrades to the flat list when
 // the field is absent.
 type ShellPage struct {
-	Route    string `json:"route" mapstructure:"route"`
-	Title    string `json:"title" mapstructure:"title"`
-	TitleEn  string `json:"title_en,omitempty" mapstructure:"title_en"`
-	Layer    string `json:"layer,omitempty" mapstructure:"layer"`
+	Route   string `json:"route" mapstructure:"route"`
+	Title   string `json:"title" mapstructure:"title"`
+	TitleEn string `json:"title_en,omitempty" mapstructure:"title_en"`
+	Layer   string `json:"layer,omitempty" mapstructure:"layer"`
 	// Tier + Landmark (#808, fusion-web-shell#213): three-tier entry model.
 	// Tier "settings" keeps the page out of the sidebar (command palette
 	// still indexes it); Landmark groups folded pages under one Tier-1 row.
@@ -3096,6 +3145,15 @@ func ValidManifestCategory(c string) bool {
 }
 
 func validate(cfg *Config) error {
+	if err := validateInsightsSLO(cfg.Insights.SLO); err != nil {
+		return err
+	}
+
+	// #949: the factory-ai control plane is loopback-only by contract; the
+	// gateway refuses to become the bypass to a remote daemon.
+	if u := cfg.FactoryAI.BaseURL; u != "" && !IsLoopbackBaseURL(u) {
+		return fmt.Errorf("factory_ai.base_url must be loopback (127.0.0.1/::1/localhost), got: %q", u)
+	}
 	if cfg.Server.Port <= 0 || cfg.Server.Port > 65535 {
 		return fmt.Errorf("invalid server port: %d", cfg.Server.Port)
 	}
@@ -3140,14 +3198,14 @@ func validate(cfg *Config) error {
 		return fmt.Errorf("cloud_routing.failure_threshold must be within [0, 100], got: %d", cfg.CloudRouting.FailureThreshold)
 	}
 
-    if name := cfg.Routing.Fallback.CloudDefault; name != "" && !cfg.Backends[name].Enabled {
-        slog.Warn("cloud backend reference is missing or disabled", "key", "routing.fallback.cloud_default", "backend", name)
-    }
-    for name, weight := range cfg.CloudRouting.CloudWeights {
-        if weight > 0 && !cfg.Backends[name].Enabled {
-            slog.Warn("cloud backend reference is missing or disabled", "key", "cloud_routing.cloud_weights", "backend", name)
-        }
-    }
+	if name := cfg.Routing.Fallback.CloudDefault; name != "" && !cfg.Backends[name].Enabled {
+		slog.Warn("cloud backend reference is missing or disabled", "key", "routing.fallback.cloud_default", "backend", name)
+	}
+	for name, weight := range cfg.CloudRouting.CloudWeights {
+		if weight > 0 && !cfg.Backends[name].Enabled {
+			slog.Warn("cloud backend reference is missing or disabled", "key", "cloud_routing.cloud_weights", "backend", name)
+		}
+	}
 
 	// #564: pricing sanity — negative USD prices are always a config typo,
 	// never a discount.
@@ -4299,9 +4357,9 @@ func DefaultConfig() Config {
 			},
 		},
 		Routing: RoutingConfig{
-			Mode:                           "hybrid",
-			DefaultModel:                   "",
-			TokenThreshold:                 8000,
+			Mode:           "hybrid",
+			DefaultModel:   "",
+			TokenThreshold: 8000,
 			Telemetry: RouteTelemetryConfig{
 				SHMEnabled: false,
 				StaleMS:    250,
@@ -4361,16 +4419,16 @@ func DefaultConfig() Config {
 				Enabled: false,
 			},
 			CanaryRollback: CanaryRollbackConfig{
-				Enabled: false,
-				DryRun: true,
-				ErrorRateThreshold: 0.10,
+				Enabled:              false,
+				DryRun:               true,
+				ErrorRateThreshold:   0.10,
 				TimeoutRateThreshold: 0.05,
-				WindowSeconds: 60,
-				CooldownSeconds: 300,
-				WarmupSeconds: 30,
-				MinimumSamples: 20,
+				WindowSeconds:        60,
+				CooldownSeconds:      300,
+				WarmupSeconds:        30,
+				MinimumSamples:       20,
 				StableMinimumSamples: 20,
-				Roles: []string{},
+				Roles:                []string{},
 			},
 			RatioTiers: RatioTierConfig{
 				Enabled: false,

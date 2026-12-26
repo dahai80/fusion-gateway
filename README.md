@@ -669,6 +669,35 @@ cannot be left with no upstream.
 
 Real structured-output acceptance is available through `go test ./internal/server/ -run TestLiveStructuredOutputGoldenCorpus -v` with `FUSION_GATEWAY_LIVE_BASE_URL`, `FUSION_GATEWAY_LIVE_MODEL`, `FUSION_GATEWAY_LIVE_CORPUS` (a non-empty JSON array of `{prompt,schema}`), and optional `FUSION_GATEWAY_LIVE_API_KEY`/`FUSION_GATEWAY_LIVE_RUNS`. The default is 1000 runs; the test fails when measured acceptance is below 99% or the gateway health endpoint reports no loaded model. It never simulates a loaded model or an acceptance result.
 
+## Provider Catalog & Discovery
+
+The admin surface is catalog-driven: `GET /admin/api/config/backends/catalog`
+returns every backend type the gateway can host — vendor defaults (pinned base
+URLs, honest discovery classification) plus every registry-only factory type —
+as `{catalog: [{type, purpose, default_base_url, discovery, editable_base_url,
+registered}]}` sorted by type. `discovery` is `openai-models` when the type
+probes the live upstream `GET {base_url}/models` (`openai-compatible`), or
+`none` for fixed-catalog shims.
+
+Two admin actions operate on a configured backend by name (URL resolved from
+config only — no URL parameter, SSRF-safe):
+
+- `POST /admin/api/config/backends/{name}/discover-models` — probes the live
+  model list with the same 3s local / 1s cloud budget as `/v1/models`.
+  Responds `{discovered, unsupported, models, source, error}`; `unsupported`
+  types short-circuit without an upstream call, upstream failures return
+  `error` with empty models (never fabricated data).
+- `POST /admin/api/config/backends/{name}/verify` — runs a health check then a
+  model count. Responds `{healthy, model_count, checked_at, error}`;
+  `checked_at` is the server time of this completed check. Masked stored keys
+  (`****xxxx`) resolve from `api_key_env` like startup — the mask never
+  travels upstream.
+
+In the admin UI (Settings → Cloud Backends) the provider type select renders
+catalog purposes, discovery-capable types get a "Discover Models" button on
+the models field (fixed-catalog types show a hint instead), and each backend
+row has a Verify action with a healthy/model-count/checked-time badge.
+
 ## API Endpoints
 
 | Endpoint | Method | Description |
@@ -1410,18 +1439,20 @@ dedicated read pool with a 10s `statement_timeout` and are window-guarded
 |---|---|---|
 | GET | `/admin/api/insights/latency` | TTFT/TPOT p50/p95/p99 timeseries; `granularity=minute\|hour\|day`, filters `backend`/`model`/`project_id` |
 | GET | `/admin/api/insights/compare` | per backend×model side-by-side: latency percentiles, success rate, tokens/sec, cost |
+| POST | `/admin/api/insights/slo` | Explicit-only joint latency attainment for one successful streaming or non-streaming generation population; returns `not_configured` without configured targets. Investigation filters go in the POST body; targets remain server-side. See [Insights investigation and SLO](docs/insights-investigation.md). |
 | GET | `/admin/api/insights/overview` | Dashboard rollup: KPI totals, latency percentiles, gateway cache hit rates, top models/backends, trend series. `scope=llm` (default) aggregates product LLM endpoints only; `scope=all` includes non-LLM traffic (#564) |
 | GET | `/admin/api/insights/errors` | PG error aggregation: endpoint × status_code × message groups, count desc (replaces the deprecated in-memory analytics/errors surface); `scope`, `limit` (#564) |
-| GET | `/admin/api/insights/spend` | per-API-key spend: requests/errors/success rate/tokens/cost, priced at read time from `pricing.model_pricing`; `scope`, `limit` (#564) |
+| GET | `/admin/api/insights/spend` | per-API-key recorded spend: requests/errors/success rate/tokens/persisted cost; missing historical costs stay unknown rather than being repriced at read time; `scope`, `limit` (#564) |
 | GET | `/admin/api/insights/summary` | any-dimension group-by (Portkey-style Summary tab): requests/errors/success rate/tokens/priced cost/duration p95 per group; `group_by=model\|backend\|endpoint\|api_key_name\|scenario`, `scope`, `limit` (#564) |
 | GET | `/admin/api/insights/rescued` | gateway strategy interventions in the window: breaker trips + cloud-overflow cooldowns from `fg_gateway_events` (#564) |
 | POST | `/admin/api/insights/logs/search` | Explorer DSL: time window, `q` (model/error/request-id substring), endpoint/backend/model/project/key/status/stream/success/min-duration, paging (limit ≤ 200) |
 | GET | `/admin/api/insights/logs/{id}/payload` | captured request/response payload for one log row (jsonb + raw columns) |
 | GET | `/admin/api/insights/logs/{id}/chunks` | per-SSE-chunk timing rows from `fg_stream_chunks` (empty list = chunk capture was off, not an error) |
-| POST | `/admin/api/insights/logs/{id}/replay` | server-side replay: re-sends the stored request body through the gateway's own `/v1` endpoint (stream forced off, master-key auth, 300s bound) so the full production chain — auth → routing → adapter → logging — executes; the replay itself appears in the Explorer as a new row |
+| POST | `/admin/api/insights/logs/{id}/replay` | confirmed replay (`confirm_live:true`): re-sends an eligible captured JSON body through the gateway, forces `stream=false`, strips credential-shaped fields, and correlates the new persisted request using fresh replay/original IDs. Real upstream side effects; browser disconnect means completion is uncertain. See [Insights investigation and SLO](docs/insights-investigation.md) |
 | GET | `/admin/api/persistence/test` | 5s connectivity ping to the configured PG |
 | GET | `/admin/api/insights/spec` | speculative-decode telemetry (#752): latest `fg_hw_samples` rows carrying `dspark_serve_*`/`inkling2_serve_*` series scraped from fusion-mlx `/metrics`; `limit` (default 60, cap 720) |
-| GET | `/admin/api/insights/export` | joint traffic export (#752): `fg_request_logs` rows (usage + latency + traffic-shape features) streamed as JSONL for offline analysis; `window_hours` (default 24, cap 720), `limit` (default 10000, cap 100000) |
+| POST | `/admin/api/insights/export` | versioned NDJSON investigation export: metadata, deterministic row records, and a complete/failed terminal record; preserves the normalized absolute window, source/coverage metadata, recorded cost, and separate current-price estimates; `limit` default 10000, cap 100000. See [Insights investigation and SLO](docs/insights-investigation.md) |
+| GET | `/admin/api/insights/export` | legacy compatibility export (#752): `window_hours` (default 24, cap 720 = 30 days), `limit` (default 10000, cap 100000). New absolute investigations have a separate 31-day cap |
 | GET | `/admin/api/correlation/aggregate` | flywheel correlation rollup (#755): requests/tokens/avg-latency/errors grouped per (day, model, tenant) over the opt-in correlation store; `window_hours` (default 168, cap 720) |
 | GET | `/admin/api/correlation/records` | recent correlation rows (#755), newest first — bulk feed for the mining-job consumers; `window_hours` (default 168, cap 720), `limit` (default 1000, cap 100000) |
 | GET | `/admin/api/correlation/records/{id}` | raw correlation rows carrying one correlation id (#755) — the join key for editor-surface outcome labels (fusion-bench weekly distiller) |
@@ -1437,8 +1468,12 @@ records surfaced by `/v1/cost`.
 
 Generation rows are isolated with `ttft_ms > 0` — Go zero values persist as
 `0.0` (never NULL), so probes like `/v1/models` would otherwise drag TTFT
-percentiles to zero. Live-SQL integration tests (`internal/insights/
-sql_integration_test.go`) gate on `FUSION_GW_INSIGHTS_TEST_DSN` and skip in CI.
+percentiles to zero. Standard SQL integration tests start disposable loopback
+PostgreSQL through `scripts/test-postgres-isolated.sh` and use only
+`FUSION_GW_TEST_POSTGRES_DSN`, never production `FUSION_GW_PG_DSN`; the
+`insights-postgres` CI job runs them as a required check. Absolute investigation
+windows, populations, freshness/coverage, anomaly occurrence time, replay, and
+export contracts are documented in [Insights investigation and SLO](docs/insights-investigation.md).
 
 Flywheel correlation layer (#755, fusion#17): the gateway is the correlation
 plane, not the data spine. Opt in via `correlation.enabled` — default OFF,
