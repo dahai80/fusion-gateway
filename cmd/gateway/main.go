@@ -25,6 +25,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
 	"github.com/fusion-gateway/fusion-gateway/internal/lifecycle"
+	"github.com/fusion-gateway/fusion-gateway/internal/media"
 	"github.com/fusion-gateway/fusion-gateway/internal/observability"
 	"github.com/fusion-gateway/fusion-gateway/internal/ops"
 	"github.com/fusion-gateway/fusion-gateway/internal/persist/pg"
