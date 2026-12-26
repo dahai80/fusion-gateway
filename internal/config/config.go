@@ -605,6 +605,32 @@ type TaskBudgetConfig struct {
 	// fg_request_logs (work_item_id columns); the flush is a log/ops-event
 	// projection, not a correctness dependency.
 	FlushIntervalSeconds int `mapstructure:"flush_interval_seconds"`
+	// Durable (#950): reservation-based fail-closed enforcement backed by a
+	// fsynced journal. Each admitted attempt reserves an estimated token
+	// charge BEFORE forwarding (402 when the reservation would cross the
+	// ceiling), and settlement replaces the reservation with actual usage.
+	// Settled spend and open reservations survive restarts (journal replay).
+	// Flipping durable requires a restart (journal is opened once at startup,
+	// same lifecycle as accounting.attempt_journal).
+	Durable bool `mapstructure:"durable"`
+	// JournalPath overrides the journal file location; empty resolves to
+	// <store.data_dir>/budget_journal.jsonl.
+	JournalPath string `mapstructure:"journal_path"`
+	// JournalMaxBytes compacts the journal when it grows past this; <= 0
+	// defaults to 16 MiB.
+	JournalMaxBytes int64 `mapstructure:"journal_max_bytes"`
+	// ReservationTokens is the completion-side estimate added to the
+	// request's predicted tokens when sizing a reservation; <= 0 defaults
+	// to 4096.
+	ReservationTokens int64 `mapstructure:"reservation_tokens"`
+	// ReservationTTLSeconds releases reservations older than this (crashed
+	// in-flight attempts); <= 0 defaults to 3600. Release is logged as a
+	// reconciliation event.
+	ReservationTTLSeconds int `mapstructure:"reservation_ttl_seconds"`
+	// ReservationCostPer1KUSD reserves cost alongside tokens (estimated
+	// ceiling price); 0 disables cost reservation (cost ceiling enforced at
+	// settle time only).
+	ReservationCostPer1KUSD float64 `mapstructure:"reservation_cost_per_1k_usd"`
 }
 
 // DeadlineConfig is the routing.deadline namespace (gateway#823):
@@ -3263,6 +3289,16 @@ func validate(cfg *Config) error {
 		}
 		if tb.TTLSeconds < 0 || tb.MaxTasks < 0 {
 			return fmt.Errorf("routing.task_budget ttl_seconds/max_tasks must be >= 0")
+		}
+		// #950: durable mode sanity.
+		if tb.Durable && tb.JournalMaxBytes < 0 {
+			return fmt.Errorf("routing.task_budget.journal_max_bytes must be >= 0, got: %d", tb.JournalMaxBytes)
+		}
+		if tb.Durable && tb.ReservationTokens < 0 {
+			return fmt.Errorf("routing.task_budget.reservation_tokens must be >= 0, got: %d", tb.ReservationTokens)
+		}
+		if tb.Durable && tb.ReservationCostPer1KUSD < 0 {
+			return fmt.Errorf("routing.task_budget.reservation_cost_per_1k_usd must be >= 0, got: %g", tb.ReservationCostPer1KUSD)
 		}
 	}
 

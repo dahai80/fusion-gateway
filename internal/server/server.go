@@ -27,6 +27,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/attemptjournal"
 	adminui "github.com/fusion-gateway/fusion-gateway/internal/admin/ui"
 	"github.com/fusion-gateway/fusion-gateway/internal/billing"
+"github.com/fusion-gateway/fusion-gateway/internal/budgetjournal"
 	"github.com/fusion-gateway/fusion-gateway/internal/browser"
 	"github.com/fusion-gateway/fusion-gateway/internal/cache"
 	"github.com/fusion-gateway/fusion-gateway/internal/cluster"
@@ -212,6 +213,10 @@ type Server struct {
 	// first Add) so hot-reload can enable the feature without a restart.
 	// nil-safe: gates and the record sink skip when nil.
 	taskLedger *TaskBudgetLedger
+	// budgetJournal (#950): durable reservation ledger for fail-closed task
+	// budget enforcement. Non-nil only when routing.task_budget.durable is
+	// set at startup (journal lifecycle matches accounting.attempt_journal).
+	budgetJournal *budgetjournal.Journal
 	harness    *harness.Manager
 	// feedbackStore is the fusion_ops.feedback ingest (fusion-site#215),
 	// wired by main.go when the ops DSN is present; nil keeps the endpoint
@@ -563,7 +568,7 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 	// #822: accumulate the accounted call into the per-task budget ledger
 	// (trusted work-item attribution only; no-op when the feature is off or
 	// the call was unattributed).
-	s.taskBudgetRecord(ctx, tc.WorkItemID, promptTokens, completionTokens, billed)
+	s.taskBudgetRecord(ctx, tc, promptTokens, completionTokens, billed)
 	// Shell-plane daily ledger (#779 Phase 1): admission charged the
 	// estimated input tokens (enforceShellRateLimit); completion tokens are
 	// charged here once the response finished, so the web_shell daily cap
@@ -1086,6 +1091,7 @@ func New(
 		mcpHandler:        initMCPHandler(cfg),
 		taskRegistry:      NewTaskRegistry(),
 		taskLedger:        newTaskBudgetLedgerFromConfig(cfg),
+		budgetJournal:     initBudgetJournal(cfg),
 		harness:           harness.NewManager(),
 		activeReqs:        newActiveRequests(),
 		shutdownCtx:       shutdownCtx,
@@ -1808,6 +1814,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.attemptJournal != nil {
 		if jerr := s.attemptJournal.Close(); jerr != nil {
 			slog.Warn("attempt journal close error", "error", jerr)
+		}
+	}
+	// #950: close the budget journal so any settlement written during the
+	// drain is fsynced before exit.
+	if s.budgetJournal != nil {
+		if jerr := s.budgetJournal.Close(); jerr != nil {
+			slog.Warn("budget journal close error", "error", jerr)
 		}
 	}
 	s.cache.Close()

@@ -96,7 +96,19 @@ Surfaces gated: `/v1/chat/completions`, legacy `/v1/completions`, `/v1/messages`
 `model_capabilities` declares per-model `supports_json_schema`, `supports_json_object`, `supports_grammar`, `structured_output_backend` (`openai`, `xgrammar`, `outlines`, `gbnf`, or `prompt_only`), `repair_model`, and role-constraint metadata. Advertise grammar backends only after backend verification. An optional source-model `repair_model` selects the centralized helper used after invalid prompt-only output; it must resolve to another configured model without cycles. Role selection and helper repair preserve API-key allowlists, backend access, shell tenant policy, privacy, PII, and token-budget enforcement. Invalid or unknown roles/backends fail validation visibly.
 
 Structured output uses at most two provider attempts across retry, helper repair, and role failover. Structured streaming is rejected before dispatch. See README “Role aliases and structured output” for example configuration and response contracts.
->>>>>>> feat/858-859-role-structured
+
+## Durable task budget (`routing.task_budget.durable`, #950)
+
+Fail-closed, restart-safe enforcement for `routing.task_budget` (#822). Off by default; `durable: true` switches admission from the in-memory check-then-charge ledger to a fsynced reservation journal (`<store.data_dir>/budget_journal.jsonl`, override `journal_path`).
+
+- **Reservation at admit**: each trusted attempt fsyncs a `reserve` record BEFORE forwarding — estimated input tokens + the larger of predicted output and `reservation_tokens` (default 4096). The fsynced reserve itself is the concurrency barrier: concurrent attempts of one `X-Fusion-Work-Item` cannot all pass the ceiling check (exactly-one-admitted; no overspend).
+- **Rejection**: a reservation crossing the ceiling applies `hard_action` — `reject_402` releases the reservation and answers `402 task_budget_exceeded` before any upstream call; `fallback_local` keeps the reservation and forces local; `warn_only` keeps it.
+- **Settlement**: after the billed response the reservation is replaced by actual usage (`settle` record, idempotent per `X-Fusion-Attempt-Id` — retries without a new attempt id never double-count). Use `X-Fusion-Attempt-Id` on retries for exact idempotency; without it each request reserves under its own request id.
+- **Incomplete attempts never settle**: an upstream attempt that ended without a terminal chunk (the #844 incomplete path) keeps its reservation held until reconciliation — over-count, never under-count.
+- **Restart safety**: settled spend and open reservations survive restart/crash via journal replay; expired reservations (crashed in-flight attempts) are released lazily after `reservation_ttl_seconds` (default 3600) with a logged reconciliation event. The journal compacts at `journal_max_bytes` (default 16 MiB).
+- **Fail-closed on journal loss**: when durable mode is on but the journal cannot be opened or written, admission answers `503 budget_journal_unavailable` — nothing is forwarded unaccounted.
+- **Cost reservation**: `reservation_cost_per_1k_usd` (default 0) reserves cost alongside tokens; 0 means the cost ceiling is enforced at settle time only.
+- Lifecycle matches `accounting.attempt_journal`: the journal opens once at startup; flipping `durable` via hot-reload does not open a journal mid-run.
 
 ## 环境变量覆盖
 
