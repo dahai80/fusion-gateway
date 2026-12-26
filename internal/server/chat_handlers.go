@@ -20,6 +20,7 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/middleware"
     "github.com/fusion-gateway/fusion-gateway/internal/observability"
     "github.com/fusion-gateway/fusion-gateway/internal/router"
+    "github.com/fusion-gateway/fusion-gateway/internal/taskpolicy"
     "github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
 )
 
@@ -301,6 +302,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // is loaded; cloud VLM fallback (#120, e.g. fusion-browser Visual Grounding
     // where local fusion-mlx has no VLM) when configured; clear 400 otherwise.
     multimodalDecision := s.multimodalRouteDecision(&req)
+    // V2.2.1: trusted task-policy binding — parse/trust/no_llm gate BEFORE
+    // any provider selection; nil = ordinary chat (no header) unless the
+    // binding was rejected (response already written).
+    var taskBinding *taskpolicy.Binding
+    if r.Header.Get(taskpolicy.HeaderTaskPolicy) != "" {
+        taskBinding = taskPolicyPreAdmit(w, r, ctx)
+        if taskBinding == nil {
+            return
+        }
+    }
     var decision *router.RouteDecision
     if multimodalDecision != nil {
         decision = multimodalDecision
@@ -330,6 +341,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // (engine reason preserved; cloud_models guard still outranks cloud pins).
     decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
     stampRouteReceipt(ctx, w, decision)
+
+    // V2.2.1: verify the actual route after selection, before any provider
+    // traffic; pre-charge the daily token quota (retries/fallbacks/subtasks/
+    // summaries all count); then pin no_cache onto the context so every
+    // cache site (exact/semantic/warm-prefix) treats this as uncachable.
+    if taskBinding != nil {
+        if !taskPolicyRouteCheck(w, taskBinding, *decision) {
+            return
+        }
+        if !s.taskPolicyChargeQuota(w, *taskBinding, int64(budget.TotalBudget)) {
+            return
+        }
+        ctx = withTaskPolicyNoCache(ctx, *taskBinding)
+    }
 
     // #199/#20: laya-guard 403 short-circuit. /v1/chat/completions previously
     // skipped decision.Rejected (only /v1/messages checked it), leaving the
@@ -1598,6 +1623,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // such requests. Nil-temperature requests keep the cache so the
     // default-path dedup behavior is unchanged.
     semanticSkip := semanticCacheOptedOut(ctx) ||
+        bypass || // #734/V2.2.1: task-policy no_cache or bench bypass forbids semantic read+store too
         (req.Temperature != nil && *req.Temperature > 0) ||
         canaryIdentity != "" || // #843: canary generations are not semantically cacheable
         multiChoice || // #931: multi-choice responses are not semantically cacheable
