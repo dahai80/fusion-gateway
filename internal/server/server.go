@@ -1382,6 +1382,11 @@ func (s *Server) Start() error {
 	// with FUSION_CLIENT_KEY. No-op when service_routes is unset.
 	s.registerServiceRoutes(mux)
 
+	// #949: /factory-ai/* loopback control-plane proxy for the factory-ai
+	// daemon (settlement P7 consumer leg). No-op when factory_ai.base_url
+	// is unset (fail-closed default).
+	s.registerFactoryAIProxy(mux)
+
 	// #772: /gw/distributed/{peer}/ engine-to-engine activation-transfer
 	// proxy for pipeline-parallel clusters. No-op when distributed.peers is
 	// empty (fail-closed default — engines stay loopback-only, no routes).

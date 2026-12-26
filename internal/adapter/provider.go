@@ -291,6 +291,12 @@ type ChatRequest struct {
     StreamOptions *StreamOptions `json:"stream_options,omitempty"`
     Stop          []string       `json:"stop,omitempty"`
     TopP          *float64       `json:"top_p,omitempty"`
+    // N passes the OpenAI `n` (multi-choice sampling count) through to
+    // backends that support it (fusion-mlx fan-out, OpenAI-compatible cloud).
+    // Issue #931: without this field the gateway rebuilt the upstream body
+    // from the struct and silently dropped n, so GRPO trainers and other
+    // n>1 callers received 1 choice instead of N. Nil = omit (legacy shape).
+    N             *int           `json:"n,omitempty"`
     Tools         interface{}    `json:"tools,omitempty"`
     ToolChoice    interface{}    `json:"tool_choice,omitempty"`
     // Adapters passes one or more LoRA adapter names to fusion-mlx so it
@@ -478,6 +484,10 @@ type ModelInfo struct {
     // models so downstream consumers can distinguish "listed" from "servable"
     // (#59). Omitted for cloud models where the concept does not apply.
     Loaded bool `json:"loaded,omitempty"`
+    // Local marks a model served by a local backend (fusion-mlx/kb/hub or a
+    // loopback endpoint) so offline-boundary consumers can filter the merged
+    // catalog without probing the engine (#940). Omitted for cloud entries.
+    Local bool `json:"local,omitempty"`
     // Modality is the engine-level model kind surfaced by fusion-mlx
     // /v1/models ("text" | "image" | "video" | "audio" | "draft") so
     // downstream chat-model filters can exclude non-chat entries (#245).

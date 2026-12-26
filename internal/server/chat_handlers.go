@@ -62,6 +62,16 @@ var masterChatAllowedFields = map[string]bool{
     "grammar":          true,
     "grammar_backend":  true,
     "adapters":         true,
+    "n":                true,
+}
+
+// multiChoiceRequested (#931): true when the client asked for more than one
+// completion choice. Multi-choice responses are shaped by `n` itself, so
+// they must never be served from or stored into either cache — the cache
+// keys carry no `n` component and would replay an n=4 body to an n=1 caller
+// (and vice versa).
+func multiChoiceRequested(req *adapter.ChatRequest) bool {
+    return req != nil && req.N != nil && *req.N > 1
 }
 
 // unsupportedChatFields returns the top-level request-body keys that the
@@ -1550,8 +1560,12 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // a canary generation's response must never serve stable traffic through
     // any cache or coalescer path, and vice versa.
     canaryIdentity := canaryCacheIdentity(decision)
+    multiChoice := multiChoiceRequested(req)
+    if multiChoice {
+        slog.Info("forwarding multi-choice request without caching", "model", req.Model, "n", *req.N)
+    }
     var cacheKey string
-    if s.cache != nil && !bypass && len(structuredSchema) == 0 && s.cacheModelCacheable(req.Model) {
+    if s.cache != nil && !bypass && !multiChoice && len(structuredSchema) == 0 && s.cacheModelCacheable(req.Model) {
         // Plain decisions keep the pre-#843 key byte-identical (external
         // key computation must still hit); canary decisions extend it.
         if canaryIdentity != "" {
@@ -1612,6 +1626,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         bypass || // #734/V2.2.1: task-policy no_cache or bench bypass forbids semantic read+store too
         (req.Temperature != nil && *req.Temperature > 0) ||
         canaryIdentity != "" || // #843: canary generations are not semantically cacheable
+        multiChoice || // #931: multi-choice responses are not semantically cacheable
         len(structuredSchema) > 0 ||
         !s.cacheModelCacheable(req.Model) // #829: per-model cache allowlist
     semanticKey := semanticCacheKey{}

@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS fg_request_logs (
     output_tokens  int,
     total_tokens   int,
     cached_tokens  int,
+    cache_write_input_tokens int,
     cost           numeric(12,6),
     cost_usd       numeric(12,6),
     local_savings  numeric(12,6),
@@ -194,6 +195,10 @@ ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS scenario text;
 -- written by older binaries.
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS cached_tokens int;
 
+-- CE-2 (survey 2026-12-23): cache WRITE side (Anthropic
+-- cache_creation_input_tokens). Nullable for rows written by older binaries.
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS cache_write_input_tokens int;
+
 -- #765: X-Fusion-Correlation-Id echo (#755) stamped on the usage row so
 -- tenant spend per task is queryable via the fg_correlation_logs join.
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS correlation_id text;
@@ -223,11 +228,20 @@ ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS role text;
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS role_primary text;
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS final_model text;
 ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS fallback_used boolean NOT NULL DEFAULT false;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS replay_original_request_id text;
+ALTER TABLE fg_request_logs ADD COLUMN IF NOT EXISTS replay_id text;
+CREATE INDEX IF NOT EXISTS idx_fg_request_logs_replay_original_ts ON fg_request_logs (replay_original_request_id, ts);
 
 -- #752 R3: speculative-decode telemetry scraped from the fusion-mlx
 -- /metrics series (dspark_serve_* / inkling2_serve_*). jsonb map of
 -- metric-name -> summed value; NULL when spec decoding is inactive.
 ALTER TABLE fg_hw_samples ADD COLUMN IF NOT EXISTS spec_metrics jsonb;
+
+-- Partial report evidence is additive; legacy rows retain their Markdown.
+ALTER TABLE fg_reports ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'current';
+ALTER TABLE fg_reports ADD COLUMN IF NOT EXISTS sections jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE fg_reports ADD COLUMN IF NOT EXISTS coverage jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE fg_reports ADD COLUMN IF NOT EXISTS meta jsonb NOT NULL DEFAULT '{}'::jsonb;
 `
 
 // newCopyWriter connects the pool and provisions the schema.
@@ -322,7 +336,7 @@ func requestLogCopyColumns() []string {
         "endpoint", "request_type", "is_stream",
         "model", "model_mapped", "backend", "backend_type", "route_reason",
         "status_code", "is_success", "error_message",
-        "input_tokens", "output_tokens", "total_tokens", "cached_tokens",
+        "input_tokens", "output_tokens", "total_tokens", "cached_tokens", "cache_write_input_tokens",
         "cost", "cost_usd", "local_savings",
         "duration_ms", "ttft_ms", "tpot_ms", "tpot_p95_ms",
         "chunk_count", "tokens_per_sec",
@@ -330,6 +344,7 @@ func requestLogCopyColumns() []string {
         "prompt_sha256", "prompt_len_bucket", "max_tokens",
         "temperature", "tools_count", "session_id", "prefix_overlap",
         "route_receipt", "role", "role_primary", "final_model", "fallback_used",
+        "replay_original_request_id", "replay_id",
     }
 }
 
@@ -350,7 +365,7 @@ func requestLogCopyRow(e *persist.Entry, ts time.Time, id uuid.UUID) []any {
         e.Log.ChannelName, backendType, e.Log.RouteReason,
         e.Log.StatusCode, e.Log.IsSuccess, e.Log.ErrorMessage,
         e.Log.InputTokens, e.Log.OutputTokens, e.Log.TotalTokens,
-        e.Log.CachedTokens,
+        e.Log.CachedTokens, e.Log.CacheWriteInputTokens,
         e.Log.Cost, e.Log.CostUSD, e.Log.LocalSavings,
         e.Log.Latency * 1000, e.Log.TTFT, e.Log.TPotMS, e.Log.TPotP95,
         e.Log.ChunkCount, e.Log.TokensPerSec,
@@ -360,6 +375,7 @@ func requestLogCopyRow(e *persist.Entry, ts time.Time, id uuid.UUID) []any {
         e.Log.SessionID, e.Log.PrefixOverlap,
         e.Log.RouteReceipt,
         e.Log.Role, e.Log.RolePrimary, e.Log.FinalModel, e.Log.FallbackUsed,
+        e.Log.ReplayOriginalRequestID, e.Log.ReplayID,
     }
 }
 

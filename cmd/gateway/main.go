@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
 	"github.com/fusion-gateway/fusion-gateway/internal/lifecycle"
+	"github.com/fusion-gateway/fusion-gateway/internal/media"
 	"github.com/fusion-gateway/fusion-gateway/internal/observability"
 	"github.com/fusion-gateway/fusion-gateway/internal/ops"
 	"github.com/fusion-gateway/fusion-gateway/internal/persist/pg"
@@ -44,6 +46,29 @@ var (
 	version = "dev"
 	commit  = "unknown"
 )
+
+type persistenceStatsReader interface {
+	Stats() (int64, int64, int64)
+}
+
+type sinkPersistenceStats struct {
+	readStats func() (int64, int64, int64)
+}
+
+func newSinkPersistenceStats(sink *pg.Sink) sinkPersistenceStats {
+	if sink == nil {
+		return sinkPersistenceStats{}
+	}
+	return sinkPersistenceStats{readStats: sink.Stats}
+}
+
+func (a sinkPersistenceStats) SnapshotPersistence() insights.PersistenceSnapshot {
+	if a.readStats == nil {
+		return insights.PersistenceSnapshot{}
+	}
+	enqueued, written, dropped := a.readStats()
+	return insights.PersistenceSnapshot{Enqueued: enqueued, Written: written, Dropped: dropped}
+}
 
 // versionString (#582) is the one canonical binary identity string, used by
 // the --version flag and the startup log line. Deploy scripts assert it
@@ -116,6 +141,16 @@ func mergedPricingTable(p config.PricingConfig) map[string]config.ModelPrice {
 	}
 	slog.Info("pricing overrides applied", "overrides", len(p.Overrides), "total", len(merged))
 	return merged
+}
+
+func insightsSLOConfig(cfg config.SLOConfig) insights.SLOConfig {
+	convert := func(threshold *config.SLOThreshold) *insights.SLOThreshold {
+		if threshold == nil {
+			return nil
+		}
+		return &insights.SLOThreshold{TargetMS: threshold.TargetMS, AttainmentPct: threshold.AttainmentPct, Streaming: threshold.Streaming}
+	}
+	return insights.SLOConfig{TTFT: convert(cfg.TTFT), TPOT: convert(cfg.TPOT), EndToEnd: convert(cfg.EndToEnd)}
 }
 
 // supervisorActive reports whether fusion-supervisor (fusion-sv) owns the
@@ -459,6 +494,35 @@ func run(configPath string) error {
 	hwCollector.Start(hwCtx)
 	defer hwCollector.Stop()
 
+	// Media data plane (osagent-optim-1226.md §4): when enabled, the gateway
+	// bootstraps the anonymous fusion-shm ring and acts as epoch authority.
+	// Opt-in via FUSION_MEDIA_SHM=1; the ring is created eagerly so worker
+	// descriptors can be distributed over SCM_RIGHTS as soon as workers
+	// connect. Library path comes from FUSION_SHM_DYLIB.
+	if os.Getenv("FUSION_MEDIA_SHM") == "1" {
+		slots := 32
+		if v := os.Getenv("FUSION_MEDIA_SLOTS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				slots = n
+			}
+		}
+		stride := 8 << 20
+		if v := os.Getenv("FUSION_MEDIA_STRIDE"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				stride = n
+			}
+		}
+		mediaMgr, mediaErr := media.NewManager(media.ManagerOptions{Slots: slots, Stride: stride})
+		if mediaErr != nil {
+			return fmt.Errorf("configure media ring: %w", mediaErr)
+		}
+		if mediaErr := mediaMgr.Start(os.Getenv("FUSION_SHM_DYLIB")); mediaErr != nil {
+			return fmt.Errorf("start media ring: %w", mediaErr)
+		}
+		defer mediaMgr.Close()
+		slog.Info("media data plane enabled", "slots", slots, "stride", stride)
+	}
+
 	routerEngine := router.NewEngine(snap, hwCollector)
 
 	// D4 semantic intent layer (issue #22): wire the real fusion-router-light
@@ -575,9 +639,12 @@ func run(configPath string) error {
 			return fmt.Errorf("insights service init failed: %w", err)
 		}
 		srv.SetInsightsService(insightsSvc)
+		insightsSvc.SetBuildInfo(version, commit)
+		insightsSvc.SetPersistenceStats(newSinkPersistenceStats(sink))
 		// #564: read-time pricing for the insights aggregations, hot-reload
 		// aware (557 lesson: startup-built config features need a reload path).
 		insightsSvc.SetPricing(mergedPricingTable(snap.Config.Pricing))
+		insightsSvc.SetSLOConfig(insightsSLOConfig(snap.Config.Insights.SLO))
 		// P3b (plan §15.4): 30s hardware snapshots into fg_hw_samples, and
 		// the gateway lifecycle stamp into fg_gateway_events.
 		sink.StartHWSampler(context.Background(), hwCollector.Latest)
@@ -912,6 +979,7 @@ func run(configPath string) error {
 		// #564: re-apply insights pricing so price edits take effect on reload.
 		if insightsSvc != nil {
 			insightsSvc.SetPricing(mergedPricingTable(newSnap.Config.Pricing))
+			insightsSvc.SetSLOConfig(insightsSLOConfig(newSnap.Config.Insights.SLO))
 		}
 		// #453: converge the shell manifest registry's static fallback list —
 		// without this a module added to web_shell.manifests at runtime was

@@ -76,8 +76,15 @@ type mockProvider struct {
     embErr     error
     rerankResp *adapter.RerankResponse
     rerankErr  error
-    models     []adapter.ModelInfo
-    modelsErr  error
+    models       []adapter.ModelInfo
+    modelsErr    error
+    cachedModels []adapter.ModelInfo
+}
+
+// CachedModelInfos (test double, #940): the last-known local catalog a
+// provider serves when its live listing fails.
+func (m *mockProvider) CachedModelInfos() []adapter.ModelInfo {
+    return m.cachedModels
 }
 
 func (m *mockProvider) Name() string {
