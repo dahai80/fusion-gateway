@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -458,6 +459,35 @@ func run(configPath string) error {
 	defer hwCancel()
 	hwCollector.Start(hwCtx)
 	defer hwCollector.Stop()
+
+	// Media data plane (osagent-optim-1226.md §4): when enabled, the gateway
+	// bootstraps the anonymous fusion-shm ring and acts as epoch authority.
+	// Opt-in via FUSION_MEDIA_SHM=1; the ring is created eagerly so worker
+	// descriptors can be distributed over SCM_RIGHTS as soon as workers
+	// connect. Library path comes from FUSION_SHM_DYLIB.
+	if os.Getenv("FUSION_MEDIA_SHM") == "1" {
+		slots := 32
+		if v := os.Getenv("FUSION_MEDIA_SLOTS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				slots = n
+			}
+		}
+		stride := 8 << 20
+		if v := os.Getenv("FUSION_MEDIA_STRIDE"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				stride = n
+			}
+		}
+		mediaMgr, mediaErr := media.NewManager(media.ManagerOptions{Slots: slots, Stride: stride})
+		if mediaErr != nil {
+			return fmt.Errorf("configure media ring: %w", mediaErr)
+		}
+		if mediaErr := mediaMgr.Start(os.Getenv("FUSION_SHM_DYLIB")); mediaErr != nil {
+			return fmt.Errorf("start media ring: %w", mediaErr)
+		}
+		defer mediaMgr.Close()
+		slog.Info("media data plane enabled", "slots", slots, "stride", stride)
+	}
 
 	routerEngine := router.NewEngine(snap, hwCollector)
 
