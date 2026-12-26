@@ -49,6 +49,14 @@ const listModelsPerProviderTimeout = 3 * time.Second
 // the shorter window and log the skipped provider.
 const listModelsCloudProviderTimeout = 1 * time.Second
 
+// cachedLocalModels (#940) is satisfied by local providers that keep a
+// last-known model catalog (fusion-mlx). When the live listing fails, the
+// merged /v1/models response serves this cache instead of dropping the
+// provider's entries.
+type cachedLocalModels interface {
+    CachedModelInfos() []adapter.ModelInfo
+}
+
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
     ctx := adapter.WithFusionHeaders(r.Context(), r)
     snap := config.SnapshotFromContext(ctx)
@@ -129,6 +137,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
     // reflects /v1/models, which lists registered — not necessarily loaded —
     // models, so it cannot distinguish servable from merely catalogued, #59).
     loadedSet := map[string]bool{}
+    healthOK := false
     if mlx := s.pool.GetFusionMLX(); mlx != nil {
         detail := mlx.HealthDetail(ctx)
         for _, id := range detail.LoadedModels {
@@ -136,10 +145,18 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
         }
         if detail.FetchError != nil {
             slog.Warn("models endpoint: fusion-mlx health detail failed, loaded flags may be stale", "error", detail.FetchError)
+        } else {
+            healthOK = true
         }
     }
     for i := range models {
-        models[i].Loaded = loadedSet[models[i].ID]
+        // #940: when the health probe failed (engine restart rotated its
+        // key), keep whatever Loaded flag the entry already carried — a
+        // live-listing fallback serves cache-stamped flags, and wiping them
+        // here would downgrade resident models to "merely catalogued".
+        if healthOK {
+            models[i].Loaded = loadedSet[models[i].ID]
+        }
         // #245: derive the cross-project engine_type alias so downstream
         // chat-model filters (cowork _is_chat_model) classify on real
         // engine metadata instead of degrading to "everything is chat".
@@ -315,6 +332,22 @@ func (s *Server) listModelsConcurrent(ctx context.Context, names []string) []ada
             pCtx, cancel := context.WithTimeout(ctx, timeout)
             defer cancel()
             providerModels, err := provider.ListModels(pCtx)
+            if err != nil && s.pool.IsLocalProvider(name) {
+                // #940: an engine restart can rotate its API key so the live
+                // listing answers 401 while chat routing still serves the
+                // same ids. Dropping the local provider silently emptied the
+                // merged catalog of every engine-local id. Serve the last
+                // known local catalog instead (stale but honest — the
+                // refresh poller heals it once the key/probe works again).
+                if cl, ok := provider.(cachedLocalModels); ok {
+                    if cached := cl.CachedModelInfos(); len(cached) > 0 {
+                        slog.Warn("list models failed for local provider, serving last known catalog",
+                            "provider", name, "error", err, "cached_count", len(cached))
+                        results <- providerResult{name: name, models: cached}
+                        return
+                    }
+                }
+            }
             results <- providerResult{name: name, models: providerModels, err: err}
         })
     }
@@ -334,6 +367,9 @@ func (s *Server) listModelsConcurrent(ctx context.Context, names []string) []ada
             // what a client sends to pin this provider deterministically.
             m.Backend = res.name
             m.QualifiedID = res.name + "/" + m.ID
+            // #940: locality marker — offline-boundary consumers filter the
+            // merged catalog on this instead of probing the engine.
+            m.Local = s.pool.IsLocalProvider(res.name)
             models = append(models, m)
         }
     }

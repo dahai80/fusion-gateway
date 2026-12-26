@@ -634,6 +634,8 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         logEntry.TotalTokens = fullInput + resp.Usage.OutputTokens
         // #421: upstream prompt-cache hits (cache_read_input_tokens).
         logEntry.CachedTokens = resp.Usage.CacheReadInputTokens
+        // CE-2: distinct cache-write ledger field (see store.CacheWriteInputTokens).
+        logEntry.CacheWriteInputTokens = resp.Usage.CacheCreationInputTokens
         // #805 stage 2: warm-prefix feedback for the next turn of this session.
         s.recordWarmPrefix(ctx, req.Model, resp.Usage.CacheReadInputTokens)
         // Plan §5.2 non-stream: the aggregated wait IS the first token.
@@ -858,6 +860,8 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         logEntry.OutputTokens = usageOutput
         logEntry.TotalTokens = fullInput + usageOutput
         logEntry.CachedTokens = usageCached
+        // CE-2: distinct cache-write ledger field (see store.CacheWriteInputTokens).
+        logEntry.CacheWriteInputTokens = usageCacheCreation
         // #805 stage 2: warm-prefix feedback for the next turn of this session.
         s.recordWarmPrefix(ctx, req.Model, usageCached)
     }

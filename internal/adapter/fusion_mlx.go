@@ -164,6 +164,23 @@ func (p *FusionMLXProvider) ModelInfos() map[string]ModelInfo {
     return v.(map[string]ModelInfo)
 }
 
+// CachedModelInfos (#940) flattens the last-refreshed model metadata into a
+// slice for catalog consumers: when the live listing fails (engine restart
+// rotated its API key, listing answers 401), the /v1/models endpoint serves
+// this last-known set instead of silently dropping every engine-local id.
+// Empty before the first successful refresh.
+func (p *FusionMLXProvider) CachedModelInfos() []ModelInfo {
+    infos := p.ModelInfos()
+    if len(infos) == 0 {
+        return nil
+    }
+    out := make([]ModelInfo, 0, len(infos))
+    for _, m := range infos {
+        out = append(out, m)
+    }
+    return out
+}
+
 // AcquireLocalSlot exposes the RR4 slot accounting to the local-slot
 // decorator (WrapLocalSlot) so a local-classified serving provider — e.g. an
 // openai-compatible backend pointed at this same fusion-mlx engine (#210) —
