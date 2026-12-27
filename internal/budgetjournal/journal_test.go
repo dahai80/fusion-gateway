@@ -1,6 +1,7 @@
 package budgetjournal
 
 import (
+    "os"
     "path/filepath"
     "testing"
     "time"
@@ -184,5 +185,21 @@ func Test950_CompactionRewritesState(t *testing.T) {
     defer j2.Close()
     if _, ok := j2.Entry("t1"); !ok {
         t.Fatal("compacted state lost on replay")
+    }
+}
+
+func Test950_TildePathExpanded(t *testing.T) {
+    home := t.TempDir()
+    t.Setenv("HOME", home)
+    j, err := Open("~/fusion-data/budget_journal.jsonl", 1<<20)
+    if err != nil {
+        t.Fatalf("open with tilde path: %v", err)
+    }
+    defer j.Close()
+    if err := j.Append(Record{TaskID: "t1", AttemptID: "a1", Kind: KindSettle, Tokens: 5, Timestamp: time.Now()}); err != nil {
+        t.Fatalf("append: %v", err)
+    }
+    if _, err := os.Stat(filepath.Join(home, "fusion-data", "budget_journal.jsonl")); err != nil {
+        t.Fatalf("journal must live under the expanded home dir: %v", err)
     }
 }

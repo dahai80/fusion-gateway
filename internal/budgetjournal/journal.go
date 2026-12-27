@@ -13,6 +13,7 @@ import (
     "log/slog"
     "os"
     "path/filepath"
+    "strings"
     "sync"
     "time"
 )
@@ -74,8 +75,18 @@ type Journal struct {
 
 // Open loads (or creates) the journal at path, replaying all valid records.
 // A torn trailing write is quarantined to path+".corrupt" and the valid
-// prefix is kept.
+// prefix is kept. A leading "~" is expanded to the user's home directory —
+// config values like store.data_dir arrive unexpanded (the #633 trap: viper
+// does no tilde expansion, so a literal "~" directory would be created
+// under the working directory).
 func Open(path string, maxBytes int64) (*Journal, error) {
+    if path == "~" || strings.HasPrefix(path, "~/") {
+        home, err := os.UserHomeDir()
+        if err != nil {
+            return nil, fmt.Errorf("budget journal home dir: %w", err)
+        }
+        path = filepath.Join(home, strings.TrimPrefix(path, "~"))
+    }
     if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
         return nil, fmt.Errorf("budget journal mkdir: %w", err)
     }
