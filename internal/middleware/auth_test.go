@@ -320,7 +320,7 @@ func TestCheckModelAllowlist_MLXCommunityPrefix(t *testing.T) {
 func TestExtractAPIKey_Bearer(t *testing.T) {
     req := httptest.NewRequest(http.MethodGet, "/", nil)
     req.Header.Set("Authorization", "Bearer mykey")
-    if key := extractAPIKey(req); key != "mykey" {
+    if key := ExtractAPIKey(req); key != "mykey" {
         t.Errorf("expected mykey, got %s", key)
     }
 }
@@ -328,14 +328,14 @@ func TestExtractAPIKey_Bearer(t *testing.T) {
 func TestExtractAPIKey_XAPIKey(t *testing.T) {
     req := httptest.NewRequest(http.MethodGet, "/", nil)
     req.Header.Set("x-api-key", "mykey")
-    if key := extractAPIKey(req); key != "mykey" {
+    if key := ExtractAPIKey(req); key != "mykey" {
         t.Errorf("expected mykey, got %s", key)
     }
 }
 
 func TestExtractAPIKey_None(t *testing.T) {
     req := httptest.NewRequest(http.MethodGet, "/", nil)
-    if key := extractAPIKey(req); key != "" {
+    if key := ExtractAPIKey(req); key != "" {
         t.Errorf("expected empty, got %s", key)
     }
 }
