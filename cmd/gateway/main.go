@@ -31,6 +31,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/persist/pg"
 	"github.com/fusion-gateway/fusion-gateway/internal/router"
 	"github.com/fusion-gateway/fusion-gateway/internal/server"
+	"github.com/fusion-gateway/fusion-gateway/internal/shm"
 	"github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
 	"github.com/fusion-gateway/fusion-gateway/internal/usagealerts"
 )
@@ -871,6 +872,36 @@ func run(configPath string) error {
 		bgWorkers = append(bgWorkers, indexWorker)
 	} else {
 		slog.Info("fusion-mlx backend not configured, adapter index disabled")
+	}
+
+	// #953: fusion-shm anchor. Opt-in via shm.enabled (default off): create
+	// the POSIX shm slot arena and serve the SCM_RIGHTS distributor over a
+	// Unix socket for local worker processes (Rust core + Python binding
+	// attach through the handed-out fd). Zero behavior change when off.
+	if snap.Config.Shm.Enabled {
+		geoms := []shm.RingGeometry{
+			{NumSlots: 32, SlotBytes: 8 * 1024 * 1024}, // video pool
+			{NumSlots: 128, SlotBytes: 64 * 1024},      // audio pool
+		}
+		arena, err := shm.Create(0, uint64(snap.Config.Shm.LeaseTTLMS), geoms...)
+		if err != nil {
+			slog.Error("fusion-shm arena create failed, shm disabled for this run", "error", err)
+		} else {
+			dist, err := shm.StartDistributor(snap.Config.Shm.SocketPath, arena)
+			if err != nil {
+				slog.Error("fusion-shm distributor start failed, shm disabled for this run", "error", err)
+				arena.Close()
+			} else {
+				shmWorker := lifecycle.Start(context.Background(), "fusion_shm", func(ctx context.Context) {
+					<-ctx.Done()
+					dist.Stop()
+				})
+				bgWorkers = append(bgWorkers, shmWorker)
+				slog.Info("fusion-shm anchor enabled",
+					"socket_path", snap.Config.Shm.SocketPath,
+					"lease_ttl_ms", snap.Config.Shm.LeaseTTLMS)
+			}
+		}
 	}
 
 	// Wire cluster discovery to router

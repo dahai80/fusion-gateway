@@ -31,6 +31,7 @@ jobs:
               - '**.go'
               - 'go.mod'
               - 'go.sum'
+              - 'fusion-shm/**'
               - 'scripts/**'
               - 'web/admin/**'
               - 'tests/e2e/**'
@@ -38,6 +39,37 @@ jobs:
               - 'docs/insights-investigation.md'
               - 'config.container.yaml'
               - '.github/workflows/ci.yml'
+
+  # #953 CI gate G1: fusion-shm slot-arena correctness (zero-tear
+  # 1w/4r x 2000 publishes, TTL seizure, orphan cleanup) on the deployment
+  # architecture (macOS ARM64). Rust job runs only when fusion-shm changes.
+  shm-gate:
+    name: fusion-shm G1 gate
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: fusion-shm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust (stable, aarch64)
+        run: |
+          rustup target add aarch64-apple-darwin
+          rustc --version && cargo --version
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: shm-cargo-${{ runner.os }}-${{ hashFiles('fusion-shm/**/Cargo.lock') }}
+      - name: Layout red lines (128B/16KB alignment assertions)
+        run: cargo test -p fusion-shm-core --lib
+      - name: G1 gate (zero-tear + TTL seizure + orphan cleanup)
+        run: cargo test -p fusion-shm-core --lib -- --nocapture g1
+      - name: PyO3 cdylib builds (abi3-py311)
+        run: cargo build -p fusion-shm-py
 
   build-test:
     name: Build, Vet, Test

@@ -1,0 +1,14 @@
+[package]
+name = "fusion-shm-py"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 bindings for fusion-shm (abi3-py311)"
+license = "Apache-2.0"
+
+[lib]
+name = "fusion_shm_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+fusion-shm-core = { path = "../core" }
+pyo3 = { version = "0.22", features = ["abi3-py311"] }

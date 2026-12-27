@@ -45,3 +45,8 @@ CLAUDE.md
 .fusion-gateway.pid
 gateway.stdout.log
 .env.bak-*
+
+# fusion-shm Rust build artifacts (#953)
+fusion-shm/target/
+fusion-shm/**/*.dylib
+fusion-shm/**/*.so

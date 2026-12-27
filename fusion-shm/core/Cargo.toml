@@ -1,0 +1,14 @@
+[package]
+name = "fusion-shm-core"
+version = "0.1.0"
+edition = "2021"
+description = "Anonymous POSIX slot-arena ring buffer with seqlock tear protection (fusion-gateway #953)"
+license = "Apache-2.0"
+
+[lib]
+name = "fusion_shm"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+sha2 = "0.10"
