@@ -26,6 +26,9 @@ type ResponsesFunctionTool struct {
     Description string          `json:"description,omitempty"`
     Parameters  json.RawMessage `json:"parameters,omitempty"`
     Strict      *bool           `json:"strict,omitempty"`
+    // Namespace tools (Codex 0.180) carry nested function definitions; the
+    // gateway flattens them to dotted chat function names.
+    Tools []ResponsesFunctionTool `json:"tools,omitempty"`
 }
 
 // ResponsesInputMessage is one message-shaped input item.
@@ -248,16 +251,37 @@ func responsesToChatRequest(rr *ResponsesRequest) (*adapter.ChatRequest, string)
     }
 
     var tools []responsesChatTool
-    for _, t := range rr.Tools {
-        if t.Type != "" && t.Type != "function" {
-            return nil, fmt.Sprintf("unsupported tool type %q (only function tools are supported)", t.Type)
-        }
+    addTool := func(name, description string, params json.RawMessage) {
         tools = append(tools, responsesChatTool{
             Type: "function",
             Function: responsesFunctionDef{
-                Name: t.Name, Description: t.Description, Parameters: t.Parameters,
+                Name: name, Description: description, Parameters: params,
             },
         })
+    }
+    for _, t := range rr.Tools {
+        switch t.Type {
+        case "", "function":
+            addTool(t.Name, t.Description, t.Parameters)
+        case "namespace":
+            // Codex namespaced tool group: flatten to "ns.tool" chat names
+            // (dotted, so the response-side rewrite restores the exact name
+            // the client dispatched on). Server-side groups the gateway
+            // cannot host are skipped per nested entry.
+            for _, nested := range t.Tools {
+                if nested.Type != "" && nested.Type != "function" {
+                    slog.Warn("responses namespace nested tool dropped", "namespace", t.Name, "type", nested.Type)
+                    continue
+                }
+                addTool(t.Name+"."+nested.Name, nested.Description, nested.Parameters)
+            }
+        case "web_search":
+            // Server-side web search is not hosted by the gateway; Codex
+            // treats a missing web_search tool as "no web access".
+            slog.Info("responses server-side web_search tool dropped", "model", rr.Model)
+        default:
+            slog.Warn("responses tool type ignored", "type", t.Type, "name", t.Name)
+        }
     }
     if len(tools) > 0 {
         chat.Tools = tools
