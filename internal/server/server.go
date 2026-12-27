@@ -1304,6 +1304,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/v1/usage/report", s.withMiddleware(s.handleUsageReport))
 	mux.HandleFunc("/v1/images/generations", s.withMiddleware(s.handleImages))
 	mux.HandleFunc("/v1/messages", s.withMiddleware(s.handleAnthropicMessages))
+	mux.HandleFunc("/v1/responses", s.withMiddleware(s.handleResponses))
 	// #116 resumable SSE: replay endpoint for the local MLX path. Prefix-matched
 	// (/v1/messages/{stream_id}/events); path parsed in handleStreamResume. Only
 	// responds when routing.stream.resume_enabled — otherwise 404.

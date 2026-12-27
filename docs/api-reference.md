@@ -28,6 +28,7 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 | `POST /v1/completions` | OpenAI 兼容补全 |
 | `POST /v1/embeddings` / `POST /v1/rerank` | 向量与重排 |
 | `POST /v1/messages` | Anthropic 原生格式（自动转换） |
+| `POST /v1/responses` | OpenAI Responses API（Codex 兼容；翻译到 chat 管线，#957） |
 | `POST /v1/solve-stream` | K-12 BNUP SSE |
 | `WS /v1/realtime` | 实时语音/流会话 |
 | `POST /v1/images/generations` / `audio/transcriptions` / `audio/speech` / `moderations` | 多模态与审核 |
@@ -69,6 +70,8 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 | `POST /webhooks/model-hub` | HMAC-SHA256（`X-Webhook-Signature`），非 API-key 鉴权 |
 
 ## 约定
+
+- `POST /v1/responses` (#957): deterministic translation onto the Chat Completions pipeline — attribution (`X-Fusion-Work-Item` / `X-Fusion-Attempt-Id`), task budget, DLP, allowlist and request logging apply identically. Supported request surface: `input` as string or item array (`message` / `function_call` / `function_call_output`; `reasoning` items are dropped), `instructions`, `stream`, `store:false` (stateless — `previous_response_id` returns 400), `max_output_tokens`, function tools + `tool_choice`, `text.format` → `response_format`. Streaming emits the Responses event protocol (`response.created`, `output_item.added/done`, `output_text.delta/done`, `function_call_arguments.delta/done`, `response.completed` with usage); gateway errors (402/429/403/…) pass through byte-for-byte in chat error shape.
 
 - Role requests return `X-Gateway-Model` containing the final qualified model; unknown roles return HTTP 400 `unknown_role`, exhausted candidates return HTTP 503 `role_candidates_exhausted` (#858).
 - Native JSON Schema requests are forwarded unchanged. JSON-object-only and prompt-only models receive schema instructions and gateway Draft 2020-12 validation. After invalid output, at most two provider attempts are allowed across retry, optional helper repair, and role failover. Final failure is HTTP 422 `{error:"schema_validation_failed", raw:"..."}` (#859).
