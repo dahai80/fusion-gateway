@@ -1275,6 +1275,8 @@ func (s *Server) Start() error {
 	s.mux = mux // #173: batch worker loops requests back through this mux
 	// fusion-site#215: in-site feedback ingest (loopback-only, Bearer-gated).
 	mux.HandleFunc("/api/feedback", s.handleFeedback)
+	// #973: fusion-code OAuth profile endpoint (new path + legacy alias).
+	s.registerProfileRoutes(mux)
 
 	mux.HandleFunc("/v1/chat/completions", s.withMiddleware(s.handleChatCompletions))
 	// #203: dedicated K-12 BNUP streaming endpoint — forces bnup model +
