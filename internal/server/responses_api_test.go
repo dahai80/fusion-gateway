@@ -73,14 +73,42 @@ func Test957_ConvertToolItems(t *testing.T) {
     }
 }
 
-func Test957_ConvertUnsupportedToolTypeRejected(t *testing.T) {
+func Test957_UnknownToolTypesIgnored(t *testing.T) {
     rr := &ResponsesRequest{
         Model: "glm-4.7-flash", Input: json.RawMessage(`"hi"`),
-        Tools: []ResponsesFunctionTool{{Type: "web_search", Name: "ws"}},
+        Tools: []ResponsesFunctionTool{
+            {Type: "web_search"},
+            {Type: "function", Name: "get_weather"},
+        },
     }
-    _, convErr := responsesToChatRequest(rr)
-    if convErr == "" {
-        t.Fatalf("non-function tool types must be rejected")
+    chat, convErr := responsesToChatRequest(rr)
+    if convErr != "" {
+        t.Fatalf("server-side tool types must be dropped, not rejected: %s", convErr)
+    }
+    tools := chat.Tools.([]responsesChatTool)
+    if len(tools) != 1 || tools[0].Function.Name != "get_weather" {
+        t.Fatalf("only the function tool must survive, got %+v", tools)
+    }
+}
+
+func Test957_NamespaceToolsFlattened(t *testing.T) {
+    rr := &ResponsesRequest{
+        Model: "glm-4.7-flash", Input: json.RawMessage(`"hi"`),
+        Tools: []ResponsesFunctionTool{{
+            Type: "namespace", Name: "goals", Description: "g",
+            Tools: []ResponsesFunctionTool{
+                {Type: "function", Name: "create_goal", Description: "c", Parameters: json.RawMessage(`{"type":"object"}`)},
+                {Type: "web_search"},
+            },
+        }},
+    }
+    chat, convErr := responsesToChatRequest(rr)
+    if convErr != "" {
+        t.Fatalf("namespace flatten failed: %s", convErr)
+    }
+    tools := chat.Tools.([]responsesChatTool)
+    if len(tools) != 1 || tools[0].Function.Name != "goals.create_goal" {
+        t.Fatalf("namespace must flatten to dotted function name, got %+v", tools)
     }
 }
 
