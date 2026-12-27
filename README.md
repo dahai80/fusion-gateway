@@ -18,6 +18,9 @@ source_of_truth:
 
 # fusion-gateway
 
+
+Part of the **Fusion** ecosystem: local-first AI infrastructure for Apple Silicon. High-performance Go API gateway for local & hybrid AI clusters. KV-cache prefix affinity routing, dual-layer auth, and mDNS auto-discovery across MLX, CUDA & cloud. Explore the full stack on the [dahai80 GitHub profile](https://github.com/dahai80).
+<!-- readme-search-keywords -->
 **High-performance Go API gateway for local & hybrid AI clusters — KV-prefix affinity routing, dual-layer auth, and mDNS auto-discovery across MLX, CUDA, and cloud.**
 
 *Part of the [Fusion](https://github.com/dahai80) local-first AI stack · Default port `:11432`*
