@@ -1,3 +1,5 @@
+//go:build unix
+
 // UDS SCM_RIGHTS distributor (#953): workers connect over a Unix stream
 // socket, announce {ring, worker_id}, and receive the arena fd plus a
 // config payload as ancillary data. On EOF the worker's reader bits are
