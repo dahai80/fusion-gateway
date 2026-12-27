@@ -2,15 +2,16 @@
 doc_id: fusion-gateway/fusion-shm-readme
 product: fusion-gateway
 class: core
-entry: module
+entry: service
 doc_type: guide
 title: { zh: "fusion-shm 槽位竞技场环形缓冲", en: "fusion-shm slot-arena ring buffer" }
 audience: engineer
-status: active
+status: draft
 version: 0.1.0
 updated: 2026-12-27
-owner: dahai80
-source_of_truth: "fusion-shm/README.md"
+owner: "@dahai"
+source_of_truth:
+  - fusion-shm/README.md
 ---
 
 # fusion-shm
