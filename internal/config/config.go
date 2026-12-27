@@ -409,6 +409,16 @@ type RoutingConfig struct {
 	Harness                        HarnessConfig             `mapstructure:"harness"`
 }
 
+// ShmConfig is the top-level `shm:` namespace (gateway#953): the Go anchor
+// for the fusion-shm slot arena. Opt-in and default-off; when enabled the
+// gateway creates the POSIX shm rings and serves the SCM_RIGHTS distributor
+// on socket_path for local worker processes.
+type ShmConfig struct {
+	Enabled    bool   `mapstructure:"enabled"`
+	SocketPath string `mapstructure:"socket_path"`
+	LeaseTTLMS int64  `mapstructure:"lease_ttl_ms"`
+}
+
 type CanaryRollbackConfig struct {
 	Enabled              bool     `mapstructure:"enabled"`
 	DryRun               bool     `mapstructure:"dry_run"`
@@ -1685,6 +1695,11 @@ type Config struct {
 	// Insights contains explicit analytics configuration. SLO thresholds
 	// remain unconfigured unless supplied here; no default is inferred.
 	Insights InsightsConfig `mapstructure:"insights"`
+	// Shm is the top-level shm.* namespace (#953): the Go anchor for the
+	// fusion-shm slot arena. Opt-in and default-off; when enabled the
+	// gateway creates the POSIX shm rings and serves the SCM_RIGHTS
+	// distributor on socket_path for local worker processes.
+	Shm ShmConfig `mapstructure:"shm"`
 }
 
 type InsightsConfig struct {
@@ -3273,6 +3288,16 @@ func validate(cfg *Config) error {
 		}
 	}
 
+	// #953: shm anchor sanity.
+	if cfg.Shm.Enabled {
+		if cfg.Shm.SocketPath == "" {
+			return fmt.Errorf("shm requires socket_path when enabled")
+		}
+		if cfg.Shm.LeaseTTLMS <= 0 {
+			return fmt.Errorf("shm requires lease_ttl_ms > 0 when enabled, got: %d", cfg.Shm.LeaseTTLMS)
+		}
+	}
+
 	// #822: task budget ledger sanity.
 	if cfg.Routing.TaskBudget.Enabled {
 		tb := cfg.Routing.TaskBudget
@@ -4369,6 +4394,11 @@ func DefaultConfig() Config {
 	return Config{
 		Network: NetworkConfig{
 			Tier: "local",
+		},
+		Shm: ShmConfig{
+			Enabled:    false,
+			SocketPath: "",
+			LeaseTTLMS: 3000,
 		},
 		TryQuota: TryQuotaConfig{
 			DailyTokenBudget: 100000,
