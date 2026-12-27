@@ -204,7 +204,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         decision = mmDecision
     } else {
         escFailures, escLastErr, escLastClass := escalationFromReq(r)
-        routeReq := &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), Role: canaryRoleHeader(r.Header.Get("X-Agent-Role")), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r), EscalationFailures: escFailures, LastErrorCode: escLastErr, LastErrorClass: escLastClass, DeadlineMS: deadlineFromReq(r), RequestClass: requestClassFromReq(r), PrefixHash: prefixHashForText(textContent)}
+        routeReq := &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), Role: canaryRoleHeader(r.Header.Get("X-Agent-Role")), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r), Workload: workloadFromReq(r), EscalationFailures: escFailures, LastErrorCode: escLastErr, LastErrorClass: escLastClass, DeadlineMS: deadlineFromReq(r), RequestClass: requestClassFromReq(r), PrefixHash: prefixHashForText(textContent)}
         // #822: task-budget gate (soft header / hard action) before routing.
         if !s.taskBudgetAdmit(ctx, w, routeReq) {
             return
