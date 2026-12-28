@@ -33,7 +33,7 @@ source_of_truth:
 | `pii` | PII 处理 |
 | `cloud_routing` | 云端策略：latency\|cost\|weight\|least-busy\|round-robin |
 | `backends` | 逐供应商：base_url/api_key[_env]/timeout（本地默认 300s，云端 30s）；fusion-mlx 需 api_key + `negotiation.route_header: X-Fusion-Route` |
-| `hardware` | 采集间隔 2s、mlx_metrics.url |
+| `hardware` | 采集间隔 2s、mlx_metrics.url；`mlx_metrics.api_key` 需带 fusion-mlx management scope（仅推理 key 会在 /metrics 上持续 401，gateway 侧已按 #984 节流为每 60s 一条并附 suppressed 计数） |
 | `tokenizer` / `observability` / `cors` | 分词、Prometheus + OTel、跨域 |
 | `hot_reload` | 热更新开关与防抖 |
 | `cluster` / `realtime` / `admin` | 集群、实时、admin（jwt_secret 必填） |
