@@ -55,6 +55,7 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
         Type:  router.RequestTypeEmbedding,
     }
     decision := s.router.Decide(ctx, routeReq)
+    stampRouteReason(ctx, decision)
     // §13.2: qualified model pin (mirror chat handlers).
     decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
     stampRouteReceipt(ctx, w, decision)
@@ -228,6 +229,7 @@ func (s *Server) handleRerank(w http.ResponseWriter, r *http.Request) {
         Type:  router.RequestTypeRerank,
     }
     decision := s.router.Decide(ctx, routeReq)
+    stampRouteReason(ctx, decision)
     // §13.2: qualified model pin (mirror chat handlers).
     decision = s.applyQualifiedModelLock(ctx, rerankIdent, decision)
     stampRouteReceipt(ctx, w, decision)
