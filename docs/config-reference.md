@@ -43,6 +43,7 @@ source_of_truth:
 | `accounting` | #844 精确用量结算日志（`attempt_journal.enabled`，默认关）：结算先 fsync JSONL 再发布到成本台账，崩溃后重启重放 pending 记录；无终止帧的流记零计费 partial，等待权威对账（上游阻塞：fusion-mlx#1985） |
 | `shm` | #953 fusion-shm 锚点（默认关）：`enabled` + `socket_path` + `lease_ttl_ms`（默认 3000）。开启后网关创建匿名 POSIX shm 槽位环（video 32×8MB + audio 128×64KB）并通过 UDS SCM_RIGHTS 分发 fd 给本地 worker（Rust core / Python 绑定经 handed-out fd attach）；连接 EOF 自动回收该 worker 的 reader bits |
 | `governor` | #952 MemoryGovernor 四档滞回（默认关）：`enabled` + `sample_interval_ms`（500）。L1/L2/L3 内存线 0.72/0.82/0.90、swap 触发（L2 绝对量 2GB / L3 速率 256MB/s）、降档 15s 防抖；进入 L2/L3 时可选 `unload_models_l2` / `unload_models_l3`（调用本地 fusion-mlx admin unload）；tier 发布在 `/metrics` `fusion_gateway_governor_memory_tier` |
+| `interrupt` | #951 双层中断分类器（默认关）：`enabled` + `recorder_dir`（按会话 JSONL 录制，可选）。开启后挂载 `POST /gateway/v1/interrupt/classify`（L0 信心/TTS 回声过滤 → L1 规则链 → 仲裁去重 → #946 eventbus epoch 栅栏）；关闭时端点 404 |
 
 ## Shell adaptive concurrency (`web_shell.adaptive_concurrency`, #908)
 
@@ -142,6 +143,13 @@ Tier-aware divert of offloadable workloads to a LAN Ubuntu GPU node. Off by defa
 - Breaker (`internal/governor/lan.go`): probes `metrics_url` every `probe_interval_ms` (default 2s) for `num_queue_reqs` and `kv_cache_usage`; unhealthy = fetch error, `num_queue_reqs > max_queue_reqs` (default 6), or `kv_cache_usage > max_kv_cache_usage` (default 0.94). 3 consecutive unhealthy observations open the circuit for `open_cooldown_ms` (default 15s), doubling on each re-open up to `max_backoff_ms` (default 180s). After cooldown the breaker goes half-open: canary traffic is admitted for `canary_ms` (default 30s) and 2 consecutive healthy observations close it; any failure re-opens with doubled backoff.
 - Privacy: the lan_gpu backend rides the Cloud side of the #800 allowed set — excluded under `local_only`/tainted pins, allowed otherwise.
 - Surface: log lines per breaker transition (`lan_gpu breaker …`); divert decisions carry reason `governor_lan_offload_l2` / `governor_lan_offload_l3`.
+## Interrupt classifier (`interrupt`, #951)
+
+Dual-layer voice-interrupt classifier. Off by default — endpoint 404s.
+
+- Pipeline per `POST /gateway/v1/interrupt/classify`: L0 (interim confidence floor + TTS-echo window drop) → L1 rule chain (negation guardrails > isolated hard-stop final-only > confirm agreement/dismiss > speculative interim hard-stop > long-ambiguous escalate) → shared dedup arbiter (fingerprint window 600ms, hard-abort latch, STEER downgrade, APPEND upsert) → #946 eventbus `Session.Interrupt` with epoch fence.
+- `recorder_dir` (optional): per-session JSONL decision recording directory, handed to `eventbus.OpenRecorder` when sessions register.
+- When disabled the endpoint answers 404 and nothing is classified.
 
 ## 环境变量覆盖
 

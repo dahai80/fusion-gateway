@@ -1858,6 +1858,25 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                     fmt.Fprintf(w, `{"error":{"message":"privacy constraints exclude cloud backends and the local backend failed, retry shortly","type":"rate_limit_error"}}`)
                     s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "privacy_rejected")
                     return
+                } else if !router.ModelAllowedByCloudList(req.Model, s.cfg.Config.Routing.CloudModels) {
+                    // #2144: the initial route decision pinned this model local
+                    // via the routing.cloud_models allowlist
+                    // (cloud_models_allowlist_miss). The A4 overflow must honor
+                    // the same predicate — a transient local failure must not
+                    // silently divert a pinned-local model to cloud (observed:
+                    // eval traffic served by the cloud default with no usage
+                    // frames, poisoning downstream token accounting). Fail
+                    // closed like the disabled-overflow path.
+                    slog.Warn("cloud_models allowlist excludes model, refusing A4 overflow (fail-closed)",
+                        "backend", decision.Backend, "model", req.Model, "local_error", err)
+                    s.recordCloudOverflowEvent("allowlist_blocked", string(decision.Backend), "", req.Model, 0)
+                    s.stampRouteInfo(ctx, req, decision, provider.Name())
+                    w.Header().Set("Content-Type", "application/json")
+                    w.Header().Set("Retry-After", "5")
+                    w.WriteHeader(http.StatusServiceUnavailable)
+                    fmt.Fprintf(w, `{"error":{"message":"model is pinned to the local backend (routing.cloud_models) and the local backend failed; cloud overflow refused","type":"server_error"}}`)
+                    s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "allowlist_rejected")
+                    return
                 } else {
                     fallbackProvider := s.resolveCloudProvider(mmDivert, req, nil)
                     if fallbackProvider != nil {
