@@ -393,6 +393,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
                 // fails the error-path A4 check rejects retryably.
                 slog.Info("overflow cooldown active but privacy pin excludes cloud, keeping local decision",
                     "model", req.Model, "cooldown", ov.Cooldown.String())
+            } else if !router.ModelAllowedByCloudList(req.Model, s.cfg.Config.Routing.CloudModels) {
+                // #2144: re-check the cloud_models allowlist before the
+                // cooldown pre-divert switches to cloud — the primary decision
+                // forced local precisely because this model missed the
+                // allowlist (P0.15); the cooldown optimization must not lift
+                // the pin (same re-check pattern as the #906 privacy branch).
+                slog.Info("overflow cooldown active but model missed the cloud_models allowlist, keeping local decision",
+                    "model", req.Model, "cooldown", ov.Cooldown.String())
             } else if mmDivert != nil {
                 decision = mmDivert
                 slog.Info("overflow cooldown active, multimodal request diverted to cloud VLM",
@@ -1104,6 +1112,23 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     w.WriteHeader(http.StatusTooManyRequests)
                     fmt.Fprintf(w, `{"error":{"message":"privacy constraints exclude cloud backends and the local backend failed, retry shortly","type":"rate_limit_error"}}`)
                     s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "privacy_rejected")
+                    return
+                } else if !router.ModelAllowedByCloudList(req.Model, s.cfg.Config.Routing.CloudModels) {
+                    // #2144: re-check the cloud_models allowlist before the
+                    // stream-establish overflow dispatches to cloud — the
+                    // initial decision forced local on an allowlist miss
+                    // (P0.15); a local failure must not lift the pin
+                    // (fail-closed, same shape as the #906 privacy re-check
+                    // and the non-stream A4 check).
+                    slog.Warn("cloud_models allowlist excludes model, refusing stream overflow (fail-closed)",
+                        "backend", decision.Backend, "model", req.Model, "local_error", err)
+                    s.recordCloudOverflowEvent("allowlist_blocked", string(decision.Backend), "", req.Model, 0)
+                    s.stampRouteInfo(ctx, req, decision, provider.Name())
+                    w.Header().Set("Content-Type", "application/json")
+                    w.Header().Set("Retry-After", "5")
+                    w.WriteHeader(http.StatusServiceUnavailable)
+                    fmt.Fprintf(w, `{"error":{"message":"model is pinned to the local backend (routing.cloud_models) and the local backend failed; cloud overflow refused","type":"server_error"}}`)
+                    s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "allowlist_rejected")
                     return
                 } else {
                     cloudDecision := &router.RouteDecision{Backend: router.CloudBackend, Reason: "overflow_stream"}
