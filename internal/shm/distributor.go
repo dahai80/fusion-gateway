@@ -9,6 +9,7 @@ package shm
 import (
     "encoding/binary"
     "fmt"
+    "sync"
     "log/slog"
     "net"
     "os"
@@ -33,6 +34,9 @@ type Distributor struct {
     arena *Arena
     ln    net.Listener
     done  chan struct{}
+    // wg tracks in-flight handle goroutines so Stop can join them before
+    // the caller munmaps the arena (ClearReaderBit touches arena memory).
+    wg sync.WaitGroup
 }
 
 // StartDistributor listens on socketPath and serves fd handouts for arena.
@@ -66,7 +70,11 @@ func (d *Distributor) serve() {
             slog.Error("fusion-shm accept failed", "error", err)
             return
         }
-        safego.Go("fusion_shm_handle", func() { d.handle(conn) })
+        d.wg.Add(1)
+        safego.Go("fusion_shm_handle", func() {
+            defer d.wg.Done()
+            d.handle(conn)
+        })
     }
 }
 
@@ -117,10 +125,12 @@ func (d *Distributor) handle(conn net.Conn) {
     }
 }
 
-// Stop closes the listener and the socket file.
+// Stop closes the listener and the socket file, then joins in-flight
+// handle goroutines so reclamation finishes before the arena goes away.
 func (d *Distributor) Stop() {
     close(d.done)
     _ = d.ln.Close()
+    d.wg.Wait()
 }
 
 // sendArenaFD sends one fd with a payload over a Unix conn (SCM_RIGHTS).

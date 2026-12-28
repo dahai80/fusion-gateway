@@ -905,6 +905,65 @@ func run(configPath string) error {
 			"sample_interval_ms", snap.Config.Governor.SampleIntervalMS,
 			"unload_l2", snap.Config.Governor.UnloadModelSL2,
 			"unload_l3", snap.Config.Governor.UnloadModelSL3)
+
+		// #952: LAN GPU offload. Opt-in via governor.lan_gpu (default off):
+		// a circuit breaker gates diverting planner/tts workloads at tier
+		// L2+ and grounding at tier L3 to the LAN Ubuntu GPU node. The
+		// breaker probes the node's /metrics at probe_interval_ms; 3
+		// consecutive unhealthy observations open the circuit (exp backoff),
+		// half-open canary + 2 healthy observations close it again.
+		lg := &snap.Config.Governor.LanGPU
+		if lg.Enabled {
+			probe := func(ctx context.Context) governor.LanProbeResult {
+				q, kv, err := governor.LanProbeMetrics(ctx, lg.MetricsURL)
+				return governor.LanProbeResult{QueueReqs: q, KVCacheUsage: kv, Err: err}
+			}
+			lanBreaker := governor.NewLanCircuitBreaker(lg, nil, probe)
+			lanWorker := lifecycle.Start(context.Background(), "lan_gpu_probe", func(ctx context.Context) {
+				interval := time.Duration(lg.ProbeIntervalMS) * time.Millisecond
+				if interval <= 0 {
+					interval = 2 * time.Second
+				}
+				ticker := time.NewTicker(interval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ticker.C:
+						lanBreaker.ProbeTick(ctx)
+					case <-ctx.Done():
+						return
+					}
+				}
+			})
+			bgWorkers = append(bgWorkers, lanWorker)
+			backendName := lg.BackendName
+			routerEngine.SetGovernorOffload(func(req *router.RouteRequest) *router.RouteDecision {
+				if req.Workload == "" || req.Workload == "asr" {
+					return nil
+				}
+				tier := gov.Tier()
+				l2Divert := tier >= governor.TierL2 && (req.Workload == "planner" || req.Workload == "tts")
+				l3Divert := tier >= governor.TierL3 && req.Workload == "grounding"
+				if !l2Divert && !l3Divert {
+					return nil
+				}
+				if !lanBreaker.Allowed() {
+					slog.Info("lan_gpu offload suppressed: breaker not closed",
+						"workload", req.Workload, "tier", tier.String(), "state", lanBreaker.State().String())
+					return nil
+				}
+				reason := "governor_lan_offload_l3"
+				if l2Divert {
+					reason = "governor_lan_offload_l2"
+				}
+				return &router.RouteDecision{Backend: router.Backend(backendName), Reason: reason}
+			})
+			slog.Info("lan_gpu offload enabled",
+				"backend", backendName,
+				"probe_interval_ms", lg.ProbeIntervalMS,
+				"max_queue_reqs", lg.MaxQueueReqs,
+				"max_kv_cache_usage", lg.MaxKVCacheUsage)
+		}
 	}
 
 	// #953: fusion-shm anchor. Opt-in via shm.enabled (default off): create

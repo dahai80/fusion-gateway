@@ -324,6 +324,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             HarnessState: harnessStateFromReq(r),
             TierHint:     tierHintFromReq(r),
             Role:         canaryRoleHeader(r.Header.Get("X-Agent-Role")),
+            Workload:     workloadFromReq(r),
         }
         routeReq.EscalationFailures, routeReq.LastErrorCode, routeReq.LastErrorClass = escalationFromReq(r)
         routeReq.DeadlineMS = deadlineFromReq(r)
@@ -2143,6 +2144,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         Role:         canaryRoleHeader(r.Header.Get("X-Agent-Role")),
         HarnessState: harnessStateFromReq(r),
         TierHint:     tierHintFromReq(r),
+        Workload:     workloadFromReq(r),
     }
     routeReq.EscalationFailures, routeReq.LastErrorCode, routeReq.LastErrorClass = escalationFromReq(r)
     routeReq.DeadlineMS = deadlineFromReq(r)

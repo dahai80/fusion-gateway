@@ -38,6 +38,21 @@ func tierHintFromReq(r *http.Request) string {
     return strings.TrimSpace(r.Header.Get("X-Fusion-Tier"))
 }
 
+// workloadFromReq (#952): validated X-Fusion-Workload value. Only the four
+// governor offload workloads are recognized (grounding / planner / tts /
+// asr); anything else routes without workload steering.
+func workloadFromReq(r *http.Request) string {
+    if r == nil {
+        return ""
+    }
+    switch v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Fusion-Workload"))); v {
+    case "grounding", "planner", "tts", "asr":
+        return v
+    default:
+        return ""
+    }
+}
+
 // escalationFromReq (#821): parse the X-Fusion-Escalation JSON header
 // {"attempt_idx":N,"consecutive_failures":N,"last_error_code":"...",
 // "last_error_class":"security"|"operational"}. The values are forwarded

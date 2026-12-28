@@ -9,6 +9,7 @@ import (
     "errors"
     "fmt"
     "os"
+    "sync/atomic"
     "testing"
 )
 
@@ -134,11 +135,13 @@ func Test953_DistributorHandoffRoundtrip(t *testing.T) {
         t.Fatalf("payload num_slots: %d", got)
     }
 
-    // Close the connection: distributor must reclaim worker 2's bits.
-    _ = conn.Close()
-    // Poll until the reclaim ran (bit clear is observable by planting one).
+    // Plant worker 2's bit BEFORE disconnecting: the EOF reclamation runs
+    // once and clears whatever bits are present at that moment, so the bit
+    // must already be planted when conn.Close() triggers it (planting after
+    // the reclaim raced past is the flake this ordering fixes).
     cell := ptrAt(a, 0, g.descriptorOffset(0))
-    *cell = SlotReady<<32 | 1<<2
+    atomic.StoreUint64(cell, SlotReady<<32 | 1<<2)
+    _ = conn.Close()
     deadline := 50
     for i := 0; i < deadline; i++ {
         if *cell&(1<<2) == 0 {

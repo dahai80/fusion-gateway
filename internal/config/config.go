@@ -443,6 +443,33 @@ type GovernorConfig struct {
 	// (planner + TTS at L2, grounding at L3, per the issue's action table).
 	UnloadModelSL2 []string `mapstructure:"unload_models_l2"`
 	UnloadModelSL3 []string `mapstructure:"unload_models_l3"`
+	// LanGPU (#952): remote Ubuntu GPU node used as an offload target when
+	// local memory pressure is high. See internal/governor/lan.go.
+	LanGPU LanGPUConfig `mapstructure:"lan_gpu"`
+}
+
+// LanGPUConfig (#952): LAN GPU offload circuit breaker + divert policy.
+// The breaker probes the remote node's /health and /metrics surfaces;
+// sustained unhealthiness opens the circuit and diverts work back to
+// cloud/local with exponential backoff on re-open attempts.
+type LanGPUConfig struct {
+	Enabled  bool   `mapstructure:"enabled"`
+	BaseURL  string `mapstructure:"base_url"`
+	APIKey   string `mapstructure:"api_key"`
+	HealthURL string `mapstructure:"health_url"`
+	MetricsURL string `mapstructure:"metrics_url"`
+	// BackendName: the backends: entry used when diverting (e.g. "lan-gpu").
+	// Empty = divert disabled even when the breaker is healthy.
+	BackendName string `mapstructure:"backend_name"`
+	MaxQueueReqs    int     `mapstructure:"max_queue_reqs"`
+	MaxKVCacheUsage float64 `mapstructure:"max_kv_cache_usage"`
+	ProbeIntervalMS int     `mapstructure:"probe_interval_ms"`
+	// CanaryMS: how long half-open canary traffic is admitted.
+	CanaryMS int `mapstructure:"canary_ms"`
+	// OpenCooldownMS: initial cooldown after the breaker opens; doubles on
+	// each re-open, capped at MaxBackoffMS.
+	OpenCooldownMS       int `mapstructure:"open_cooldown_ms"`
+	MaxBackoffMS         int `mapstructure:"max_backoff_ms"`
 }
 
 type CanaryRollbackConfig struct {
@@ -3356,6 +3383,33 @@ func validate(cfg *Config) error {
 		if g.DowngradeDebounceMS < 0 {
 			return fmt.Errorf("governor downgrade_debounce_ms must be >= 0, got: %d", g.DowngradeDebounceMS)
 		}
+		// #952: lan_gpu offload sanity.
+		lg := g.LanGPU
+		if lg.Enabled {
+			if lg.BackendName == "" {
+				return fmt.Errorf("governor.lan_gpu requires backend_name when enabled")
+			}
+			if lg.ProbeIntervalMS <= 0 {
+				return fmt.Errorf("governor.lan_gpu requires probe_interval_ms > 0, got: %d", lg.ProbeIntervalMS)
+			}
+			if lg.OpenCooldownMS <= 0 {
+				return fmt.Errorf("governor.lan_gpu requires open_cooldown_ms > 0, got: %d", lg.OpenCooldownMS)
+			}
+			if lg.MaxBackoffMS < lg.OpenCooldownMS {
+				return fmt.Errorf("governor.lan_gpu max_backoff_ms (%d) must be >= open_cooldown_ms (%d)",
+					lg.MaxBackoffMS, lg.OpenCooldownMS)
+			}
+			found := false
+			for name := range cfg.Backends {
+				if name == lg.BackendName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("governor.lan_gpu backend_name %q not present in backends", lg.BackendName)
+			}
+		}
 	}
 
 	// #822: task budget ledger sanity.
@@ -4469,6 +4523,15 @@ func DefaultConfig() Config {
 			SwapUsedBytesL2:     2 * 1024 * 1024 * 1024,
 			SwapRateBytesL3:     256 * 1024 * 1024,
 			DowngradeDebounceMS: 15000,
+			LanGPU: LanGPUConfig{
+				Enabled:         false,
+				MaxQueueReqs:    6,
+				MaxKVCacheUsage: 0.94,
+				ProbeIntervalMS: 2000,
+				CanaryMS:        30000,
+				OpenCooldownMS:  15000,
+				MaxBackoffMS:    180000,
+			},
 		},
 		Interrupt: InterruptConfig{
 			Enabled:     false,
