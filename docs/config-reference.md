@@ -42,6 +42,7 @@ source_of_truth:
 | `factory_ai` | #949 factory-ai 回环控制面上游：`base_url`（仅允许 127.0.0.1/::1/localhost，validate 拒绝远程地址）+ `timeout`；设置后网关挂载 `/factory-ai/*`（JSON-RPC POST 与 stage REST 透传，标准认证中间件 + body 上限），未设置不注册任何路由 |
 | `accounting` | #844 精确用量结算日志（`attempt_journal.enabled`，默认关）：结算先 fsync JSONL 再发布到成本台账，崩溃后重启重放 pending 记录；无终止帧的流记零计费 partial，等待权威对账（上游阻塞：fusion-mlx#1985） |
 | `shm` | #953 fusion-shm 锚点（默认关）：`enabled` + `socket_path` + `lease_ttl_ms`（默认 3000）。开启后网关创建匿名 POSIX shm 槽位环（video 32×8MB + audio 128×64KB）并通过 UDS SCM_RIGHTS 分发 fd 给本地 worker（Rust core / Python 绑定经 handed-out fd attach）；连接 EOF 自动回收该 worker 的 reader bits |
+| `governor` | #952 MemoryGovernor 四档滞回（默认关）：`enabled` + `sample_interval_ms`（500）。L1/L2/L3 内存线 0.72/0.82/0.90、swap 触发（L2 绝对量 2GB / L3 速率 256MB/s）、降档 15s 防抖；进入 L2/L3 时可选 `unload_models_l2` / `unload_models_l3`（调用本地 fusion-mlx admin unload）；tier 发布在 `/metrics` `fusion_gateway_governor_memory_tier` |
 
 ## Shell adaptive concurrency (`web_shell.adaptive_concurrency`, #908)
 
@@ -120,6 +121,16 @@ Opt-in Go anchor for the in-repo `fusion-shm/` Rust crate (slot-arena ring buffe
 - `shm.lease_ttl_ms` (default 3000) bounds slot leases; expired reader-less slots are seized with a generation bump (seqlock interception).
 - Connection EOF reclaims the worker's reader bits from every descriptor (fail-safe against crashed workers).
 - Validation: `enabled` requires `socket_path` and `lease_ttl_ms > 0`. Lifecycle matches `accounting.attempt_journal`: the arena opens once at startup; flipping `enabled` via hot-reload does not create an arena mid-run.
+
+## MemoryGovernor (`governor`, #952)
+
+Four-tier memory-pressure state machine (osagent-optim-1226 §6.3). Off by default — zero behavior change.
+
+- Samples every `sample_interval_ms` (default 500): used/total memory ratio, swap footprint + page rate, engine memory-pressure gauges, plus the darwin kernel pressure level (`kern.memorystatus_vm_pressure_level`).
+- Tier lines: L1 `memory_ratio_l1` 0.72, L2 0.82 (or swap ≥ `swap_used_bytes_l2` 2GB, or engine pressure ≥ critical), L3 0.90 (or swap rate ≥ `swap_rate_bytes_l3` 256MB/s, or kernel pressure 4).
+- Hysteresis: upgrade needs 2 consecutive ticks above the line; any L3 trigger fires immediately. Downgrade requires the lower tier to hold for `downgrade_debounce_ms` (default 15000); a different candidate restarts the streak.
+- On entering L2/L3 the governor unloads `unload_models_l2` / `unload_models_l3` from the local fusion-mlx engine via its admin API (opt-in — empty list = observe only).
+- Surface: `/metrics` gauge `fusion_gateway_governor_memory_tier` (0–3) + a log line per transition. The fusion-event bus kind for tier transitions is a cross-repo follow-up (fusion-event owns the kind registry).
 
 ## 环境变量覆盖
 

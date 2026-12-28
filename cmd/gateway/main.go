@@ -22,6 +22,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/correlation"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/fusevent"
+	"github.com/fusion-gateway/fusion-gateway/internal/governor"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
 	"github.com/fusion-gateway/fusion-gateway/internal/lifecycle"
@@ -872,6 +873,24 @@ func run(configPath string) error {
 		bgWorkers = append(bgWorkers, indexWorker)
 	} else {
 		slog.Info("fusion-mlx backend not configured, adapter index disabled")
+	}
+
+	// #952: MemoryGovernor. Opt-in via governor.enabled (default off): a
+	// 500ms four-tier hysteresis loop over memory pressure; on tier entry
+	// it unloads the configured fusion-mlx models (opt-in unload lists)
+	// and publishes the tier on /metrics. Zero behavior change when off.
+	if snap.Config.Governor.Enabled {
+		var unloader governor.Unloader
+		if cfg := fusionMLXBackendCfg(snap); cfg.BaseURL != "" && len(snap.Config.Governor.UnloadModelSL2)+len(snap.Config.Governor.UnloadModelSL3) > 0 {
+			unloader = &governor.MlxUnloader{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey}
+		}
+		gov := governor.New(&snap.Config.Governor, hwCollector, unloader, nil, nil)
+		govWorker := lifecycle.Start(context.Background(), "memory_governor", gov.Run)
+		bgWorkers = append(bgWorkers, govWorker)
+		slog.Info("memory governor enabled",
+			"sample_interval_ms", snap.Config.Governor.SampleIntervalMS,
+			"unload_l2", snap.Config.Governor.UnloadModelSL2,
+			"unload_l3", snap.Config.Governor.UnloadModelSL3)
 	}
 
 	// #953: fusion-shm anchor. Opt-in via shm.enabled (default off): create
