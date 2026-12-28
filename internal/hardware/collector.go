@@ -180,7 +180,9 @@ func (c *Collector) collect() {
         c.refreshRouteTelemetryLocked("initial_poll", m, true, collectErr)
     } else if c.cfg.MLXMetrics.Enabled {
         if err := collectMLXMetricsFn(&m); err != nil {
-            slog.Warn("mlx metrics collection error", "error", err)
+            // #984: throttled warn — the 2s poll loop would otherwise spam
+            // an identical line forever when the credential is wrong.
+            warnMLXMetricsError(err)
             // MLX metrics failure is not fatal - local might be offline
         }
         m.CollectionError = collectErr
