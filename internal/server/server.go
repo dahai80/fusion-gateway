@@ -39,6 +39,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/exchange"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
+	"github.com/fusion-gateway/fusion-gateway/internal/interrupt"
 	"github.com/fusion-gateway/fusion-gateway/internal/harness"
 	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 	"github.com/fusion-gateway/fusion-gateway/internal/identity"
@@ -168,6 +169,10 @@ type Server struct {
 	connectorRegistry     *connector.Registry
 	oauth2States          map[string]oauth2StateEntry
 	mcpHandler            *mcp.Handler
+	// #951: interrupt classifier — registry (session map + L3 arbiter) and
+	// the L0/L1 classifier. Both nil unless interrupt.enabled=true.
+	interruptRegistry   *interrupt.Registry
+	interruptClassifier *interrupt.Classifier
 	// #173: root mux saved by Start so the batch worker can loop batch
 	// requests back through the full middleware chain. nil until Start.
 	mux *http.ServeMux
@@ -1415,6 +1420,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/gateway/v1/connector/list", s.withMiddleware(s.handleConnectorList))
 	mux.HandleFunc("/gateway/v1/connector/test", s.withMiddleware(s.handleConnectorTest))
 	mux.HandleFunc("/gateway/v1/connector/", s.withMiddleware(s.handleConnectorAction))
+	mux.HandleFunc("/gateway/v1/interrupt/classify", s.withMiddleware(s.handleInterruptClassify))
 	mux.HandleFunc("/gateway/v1/connection", s.withMiddleware(s.handleConnectionList))
 	mux.HandleFunc("/gateway/v1/connection/", s.withMiddleware(s.handleConnectionCRUD))
 	mux.HandleFunc("/gateway/v1/oauth2/authorize", s.withMiddleware(s.handleOAuth2Authorize))

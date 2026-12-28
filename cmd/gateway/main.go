@@ -24,6 +24,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/fusevent"
 	"github.com/fusion-gateway/fusion-gateway/internal/governor"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
+	"github.com/fusion-gateway/fusion-gateway/internal/interrupt"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
 	"github.com/fusion-gateway/fusion-gateway/internal/lifecycle"
 	"github.com/fusion-gateway/fusion-gateway/internal/media"
@@ -599,6 +600,19 @@ func run(configPath string) error {
 	}
 
 	srv := server.New(snap, hwCollector, routerEngine, pool, tokEngine, configPath, browserHandler)
+
+    // #951: dual-layer interrupt classifier. Opt-in via interrupt.enabled;
+    // default-off leaves the classify endpoint answering 404. Sessions are
+    // registered by executors via registry.Put; the endpoint classifies
+    // utterances and pushes deduped decisions onto them. recorder_dir is
+    // passed through for per-session JSONL recording when set.
+    if snap.Config.Interrupt.Enabled {
+        reg := interrupt.NewRegistry()
+        cls := interrupt.New(interrupt.Config{})
+        srv.SetInterruptRegistry(reg, cls)
+        slog.Info("interrupt classifier enabled",
+            "recorder_dir", snap.Config.Interrupt.RecorderDir)
+    }
 	// R4 (audit): stamp build-time version/commit onto the server so /v1/status
 	// reports the running binary, not just config_version.
 	srv.SetVersion(version, commit)
