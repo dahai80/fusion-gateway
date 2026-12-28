@@ -133,6 +133,16 @@ Four-tier memory-pressure state machine (osagent-optim-1226 §6.3). Off by defau
 - On entering L2/L3 the governor unloads `unload_models_l2` / `unload_models_l3` from the local fusion-mlx engine via its admin API (opt-in — empty list = observe only).
 - Surface: `/metrics` gauge `fusion_gateway_governor_memory_tier` (0–3) + a log line per transition. The fusion-event bus kind for tier transitions is a cross-repo follow-up (fusion-event owns the kind registry).
 
+## LAN GPU Offload (`governor.lan_gpu`, #952)
+
+Tier-aware divert of offloadable workloads to a LAN Ubuntu GPU node. Off by default — zero behavior change.
+
+- Requirements: a `backends:` entry (e.g. `lan-gpu`, type `openai_compatible`, `base_url` pointing at the node) and `governor.lan_gpu.backend_name` naming it. Validation rejects a `backend_name` missing from `backends`.
+- Clients tag chat requests with `X-Fusion-Workload: grounding|planner|tts|asr`. Unknown values route unsteered; `asr` is never diverted.
+- Divert rules: tier ≥ L2 diverts `planner`/`tts`; tier ≥ L3 diverts `grounding`. Only when the circuit breaker is closed (or half-open canary).
+- Breaker (`internal/governor/lan.go`): probes `metrics_url` every `probe_interval_ms` (default 2s) for `num_queue_reqs` and `kv_cache_usage`; unhealthy = fetch error, `num_queue_reqs > max_queue_reqs` (default 6), or `kv_cache_usage > max_kv_cache_usage` (default 0.94). 3 consecutive unhealthy observations open the circuit for `open_cooldown_ms` (default 15s), doubling on each re-open up to `max_backoff_ms` (default 180s). After cooldown the breaker goes half-open: canary traffic is admitted for `canary_ms` (default 30s) and 2 consecutive healthy observations close it; any failure re-opens with doubled backoff.
+- Privacy: the lan_gpu backend rides the Cloud side of the #800 allowed set — excluded under `local_only`/tainted pins, allowed otherwise.
+- Surface: log lines per breaker transition (`lan_gpu breaker …`); divert decisions carry reason `governor_lan_offload_l2` / `governor_lan_offload_l3`.
 ## Interrupt classifier (`interrupt`, #951)
 
 Dual-layer voice-interrupt classifier. Off by default — endpoint 404s.

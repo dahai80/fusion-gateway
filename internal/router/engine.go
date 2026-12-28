@@ -106,6 +106,10 @@ type RouteRequest struct {
     Tools   interface{}
     Type    RequestType
     SpaceID string
+    // Workload (#952): validated X-Fusion-Workload value (grounding /
+    // planner / tts / asr). Consumed by the governor LAN-offload divert;
+    // empty or unknown = no workload steering.
+    Workload string
     // HarnessState (#805): transition context from the calling harness via
     // X-Fusion-Harness-State. "degrade" escalates the request to cloud
     // (RFC stage 4b) when rfc_stages are enabled — the harness has seen
@@ -237,6 +241,8 @@ type Engine struct {
     localInFlight   func() int64
     localModels     func() map[string]bool
     localProviderReady bool
+    // governorOffload (#952): tier-aware LAN-offload divert hook (nil = off).
+    governorOffload func(req *RouteRequest) *RouteDecision
     // cloudEmbeddingCapable (#750): wired from the adapter pool — true when
     // at least one cloud (non-local, non-anthropic-protocol) provider can
     // serve /v1/embeddings + /v1/rerank. False (default) means a blind
@@ -297,6 +303,8 @@ type routeSnapshot struct {
     localInFlight       func() int64
     localModels         func() map[string]bool
     localProviderReady  bool
+    // governorOffload (#952): tier-aware LAN-offload divert hook (nil = off).
+    governorOffload     func(req *RouteRequest) *RouteDecision
     hwCollector         *hardware.Collector
     sessionAffinity     *SessionAffinity
     classifier          IntentClassifier
@@ -608,6 +616,16 @@ func (e *Engine) cloudEmbeddingOK() bool {
     e.inFlightMu.RLock()
     defer e.inFlightMu.RUnlock()
     return e.cloudEmbeddingCapable
+}
+
+// SetGovernorOffload (#952): wires the tier-aware LAN-offload divert hook.
+// Called by main.go only when governor.lan_gpu is enabled; nil (default) is
+// a no-op. The hook runs after the mode fast-path so explicit routing.mode
+// keeps absolute authority.
+func (e *Engine) SetGovernorOffload(fn func(req *RouteRequest) *RouteDecision) {
+    e.inFlightMu.Lock()
+    defer e.inFlightMu.Unlock()
+    e.governorOffload = fn
 }
 
 func (e *Engine) SetLocalInFlight(fn func() int64) {
@@ -1053,6 +1071,7 @@ func (e *Engine) snapshotWiring() routeSnapshot {
         adapterLookup:       e.adapterLookup,
         cluster:             e.cluster,
         localQueue:          e.localQueue,
+        governorOffload:     e.governorOffload,
     }
     e.inFlightMu.RUnlock()
     e.affinityMu.RLock()
@@ -1583,6 +1602,20 @@ func (e *Engine) decideLocked(ctx context.Context, cfg *config.ConfigSnapshot, r
         return &RouteDecision{Backend: CloudBackend, Reason: "mode_cloud"}
     case "hybrid":
         // fall through to existing priority-chain logic
+    }
+
+    // P0.7 (#952): governor tier-aware LAN GPU offload. Wired only when
+    // governor.lan_gpu is enabled; runs after the mode fast-path (explicit
+    // local/cloud modes keep absolute authority) and before the intent
+    // layer so memory-pressure divert wins over semantic dispatch. The
+    // closure in main.go consults the governor tier + LanCircuitBreaker and
+    // returns nil when no divert applies.
+    if snap.governorOffload != nil {
+        if d := snap.governorOffload(req); d != nil {
+            slog.Info("governor lan offload divert",
+                "backend", d.Backend, "reason", d.Reason, "workload", req.Workload)
+            return d
+        }
     }
 
     // P-1: D4 semantic intent layer (issue #22/#23/#25). Runs before the
