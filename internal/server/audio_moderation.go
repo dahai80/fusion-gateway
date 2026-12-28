@@ -53,6 +53,7 @@ func (s *Server) handleTranscriptions(w http.ResponseWriter, r *http.Request) {
 
     ctx := adapter.WithFusionHeaders(r.Context(), r)
     decision := s.router.Decide(ctx, &router.RouteRequest{Model: model})
+    stampRouteReason(ctx, decision)
 
     if !s.checkBackendAccess(w, r, string(decision.Backend)) {
         return
@@ -107,6 +108,7 @@ func (s *Server) handleSpeech(w http.ResponseWriter, r *http.Request) {
 
     ctx := adapter.WithFusionHeaders(r.Context(), r)
     decision := s.router.Decide(ctx, &router.RouteRequest{Model: req.Model})
+    stampRouteReason(ctx, decision)
 
     if !s.checkBackendAccess(w, r, string(decision.Backend)) {
         return
@@ -170,6 +172,7 @@ func (s *Server) handleModeration(w http.ResponseWriter, r *http.Request) {
 
     ctx := adapter.WithFusionHeaders(r.Context(), r)
     decision := s.router.Decide(ctx, &router.RouteRequest{Model: req.Model})
+    stampRouteReason(ctx, decision)
 
     if !s.checkBackendAccess(w, r, string(decision.Backend)) {
         return

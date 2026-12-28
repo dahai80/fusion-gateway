@@ -210,6 +210,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
             return
         }
         decision = s.router.Decide(ctx, routeReq)
+        stampRouteReason(ctx, decision)
         s.emitEscalationEvent(ctx, decision)
     }
 

@@ -335,6 +335,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             return
         }
         decision = s.router.Decide(ctx, routeReq)
+        stampRouteReason(ctx, decision)
         s.emitEscalationEvent(ctx, decision)
     }
 
@@ -2176,6 +2177,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     routeReq.RequestClass = requestClassFromReq(r)
     routeReq.PrefixHash = prefixHashForText(routeReq.Text)
     decision := s.router.Decide(ctx, routeReq)
+    stampRouteReason(ctx, decision)
     s.emitEscalationEvent(ctx, decision)
 
     // §13.2: qualified model pin (mirror /v1/chat/completions).
