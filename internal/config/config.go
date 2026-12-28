@@ -419,6 +419,32 @@ type ShmConfig struct {
 	LeaseTTLMS int64  `mapstructure:"lease_ttl_ms"`
 }
 
+// GovernorConfig is the top-level `governor:` namespace (#952): the
+// MemoryGovernor four-tier hysteresis (osagent-optim-1226 §6.3). Thresholds:
+// upgrade needs 2 consecutive sample ticks above the tier line (L3 fires
+// immediately); downgrade requires the lower tier to hold for
+// downgrade_debounce_ms. Wire ratio is approximated by used/total memory
+// (the closest reliable cross-source gauge). LAN GPU offload routing lives
+// in governor.lan_gpu.
+type GovernorConfig struct {
+	Enabled         bool `mapstructure:"enabled"`
+	SampleIntervalMS int `mapstructure:"sample_interval_ms"`
+	// Memory thresholds (used/total ratio) per tier line.
+	MemoryRatioL1 float64 `mapstructure:"memory_ratio_l1"`
+	MemoryRatioL2 float64 `mapstructure:"memory_ratio_l2"`
+	MemoryRatioL3 float64 `mapstructure:"memory_ratio_l3"`
+	// SwapUsedBytesL2: absolute swap footprint entering L2.
+	SwapUsedBytesL2 uint64 `mapstructure:"swap_used_bytes_l2"`
+	// SwapRateBytesL3: combined swap page-in+out throughput entering L3.
+	SwapRateBytesL3 float64 `mapstructure:"swap_rate_bytes_l3"`
+	// DowngradeDebounceMS: lower tier must hold this long to downgrade.
+	DowngradeDebounceMS int `mapstructure:"downgrade_debounce_ms"`
+	// UnloadModelSL2 / L3: fusion-mlx model ids unloaded on entering L2/L3
+	// (planner + TTS at L2, grounding at L3, per the issue's action table).
+	UnloadModelSL2 []string `mapstructure:"unload_models_l2"`
+	UnloadModelSL3 []string `mapstructure:"unload_models_l3"`
+}
+
 type CanaryRollbackConfig struct {
 	Enabled              bool     `mapstructure:"enabled"`
 	DryRun               bool     `mapstructure:"dry_run"`
@@ -1700,6 +1726,13 @@ type Config struct {
 	// gateway creates the POSIX shm rings and serves the SCM_RIGHTS
 	// distributor on socket_path for local worker processes.
 	Shm ShmConfig `mapstructure:"shm"`
+	// Governor is the top-level governor.* namespace (#952): the
+	// MemoryGovernor four-tier hysteresis state machine. Opt-in and
+	// default-off; when enabled the gateway samples memory pressure at
+	// sample_interval_ms and drives tier upgrades (L1/L2/L3) with
+	// downgrade debounce, unloading configured fusion-mlx models on
+	// tier entry and exposing the tier on /metrics.
+	Governor GovernorConfig `mapstructure:"governor"`
 }
 
 type InsightsConfig struct {
@@ -3298,6 +3331,21 @@ func validate(cfg *Config) error {
 		}
 	}
 
+	// #952: governor sanity.
+	if cfg.Governor.Enabled {
+		g := cfg.Governor
+		if g.SampleIntervalMS <= 0 {
+			return fmt.Errorf("governor requires sample_interval_ms > 0 when enabled, got: %d", g.SampleIntervalMS)
+		}
+		if !(g.MemoryRatioL1 < g.MemoryRatioL2 && g.MemoryRatioL2 < g.MemoryRatioL3) {
+			return fmt.Errorf("governor memory thresholds must satisfy l1 < l2 < l3, got %g/%g/%g",
+				g.MemoryRatioL1, g.MemoryRatioL2, g.MemoryRatioL3)
+		}
+		if g.DowngradeDebounceMS < 0 {
+			return fmt.Errorf("governor downgrade_debounce_ms must be >= 0, got: %d", g.DowngradeDebounceMS)
+		}
+	}
+
 	// #822: task budget ledger sanity.
 	if cfg.Routing.TaskBudget.Enabled {
 		tb := cfg.Routing.TaskBudget
@@ -4399,6 +4447,16 @@ func DefaultConfig() Config {
 			Enabled:    false,
 			SocketPath: "",
 			LeaseTTLMS: 3000,
+		},
+		Governor: GovernorConfig{
+			Enabled:             false,
+			SampleIntervalMS:    500,
+			MemoryRatioL1:       0.72,
+			MemoryRatioL2:       0.82,
+			MemoryRatioL3:       0.90,
+			SwapUsedBytesL2:     2 * 1024 * 1024 * 1024,
+			SwapRateBytesL3:     256 * 1024 * 1024,
+			DowngradeDebounceMS: 15000,
 		},
 		TryQuota: TryQuotaConfig{
 			DailyTokenBudget: 100000,
