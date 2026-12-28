@@ -1733,6 +1733,18 @@ type Config struct {
 	// downgrade debounce, unloading configured fusion-mlx models on
 	// tier entry and exposing the tier on /metrics.
 	Governor GovernorConfig `mapstructure:"governor"`
+	// Interrupt classifier (#951): opt-in, default-off.
+	Interrupt InterruptConfig `mapstructure:"interrupt"`
+}
+
+// InterruptConfig is the top-level `interrupt:` namespace (#951): the
+// dual-layer interrupt classifier (L0 echo/confidence filters + L1 rule
+// chain + shared dedup arbiter) exposed at
+// /gateway/v1/interrupt/classify. Opt-in and default-off; when disabled
+// the endpoint answers 404.
+type InterruptConfig struct {
+	Enabled     bool   `mapstructure:"enabled"`
+	RecorderDir string `mapstructure:"recorder_dir"`
 }
 
 type InsightsConfig struct {
@@ -4457,6 +4469,10 @@ func DefaultConfig() Config {
 			SwapUsedBytesL2:     2 * 1024 * 1024 * 1024,
 			SwapRateBytesL3:     256 * 1024 * 1024,
 			DowngradeDebounceMS: 15000,
+		},
+		Interrupt: InterruptConfig{
+			Enabled:     false,
+			RecorderDir: "",
 		},
 		TryQuota: TryQuotaConfig{
 			DailyTokenBudget: 100000,
