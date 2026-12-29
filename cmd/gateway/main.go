@@ -1064,6 +1064,10 @@ func run(configPath string) error {
 	config.OnReload(func(old, newSnap *config.ConfigSnapshot) {
 		routerEngine.DrainAndApply(newSnap)
 		observability.UpdateConfigVersion(newSnap.Version)
+		// #1008: hardware.mlx_metrics url/api_key are consumed by the
+		// hardware collect loop from package-level state — re-wire on reload
+		// so a rotated engine key takes effect without a gateway restart.
+		hardware.UpdateMLXMetricsConfig(newSnap.Config.Hardware.MLXMetrics.URL, newSnap.Config.Hardware.MLXMetrics.APIKey)
 		// D4: re-wire intent classifier on hot reload so enabling/disabling the
 		// semantic layer takes effect without a restart (issue #22).
 		wireIntentClassifier(routerEngine, newSnap.Config.Routing.IntentClassifier)
