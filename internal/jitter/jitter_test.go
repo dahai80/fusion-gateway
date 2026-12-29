@@ -99,7 +99,11 @@ func TestH5_After_PositiveBaseFiresWithinBand(t *testing.T) {
         if elapsed < floor {
             t.Fatalf("H5: After(%s) fired after %s, below floor %s", base, elapsed, floor)
         }
-        if elapsed > ceil+50*time.Millisecond {
+        // Scheduler slack: on a loaded CI runner the timer callback can be
+        // delivered well past the deadline. 250ms covers observed worst case
+        // (~230ms) while still catching a missing or stuck timer via the
+        // 2s guard below.
+        if elapsed > ceil+250*time.Millisecond {
             t.Fatalf("H5: After(%s) fired after %s, above ceil %s (allowing scheduler slack)", base, elapsed, ceil)
         }
         // time.After returns time.Now() on the channel; the received value is a
