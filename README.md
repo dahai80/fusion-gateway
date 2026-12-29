@@ -616,6 +616,24 @@ model_capabilities:
 
 `GET /v1/models/{model}/capabilities` is authenticated and read-only. Configure grammar-backed claims only after backend verification; `supports_json_schema: false` downgrades unproven XGrammar/Outlines advertisements to `prompt_only`. JSON Schema requests use Draft 2020-12 validation. Native-capable providers receive the original `response_format`; JSON-object-only providers receive `json_object` plus a schema system prompt; prompt-only providers may configure `repair_model` for one centralized helper repair. Invalid output gets at most two provider attempts in total across retry, repair, and role failover, with retry temperature zero. Final failure is HTTP 422 with `error: schema_validation_failed` and `raw`. Structured streaming is rejected with HTTP 400 before upstream dispatch; invalid streamed JSON is never returned as success. Structured requests bypass response caches and generic cloud fallback.
 
+### Local KV branch hints
+
+For a compatible `fusion-mlx` backend, `POST /v1/chat/completions` accepts
+`"kv_branch":{"id":"review-42","version":1}`. Use an opaque branch ID and
+increase the nonnegative signed 64-bit integer version on each update. IDs
+must be nonblank and at most 128 Unicode code points. Unknown hint fields
+and invalid types return 400 before dispatch. Hinted native requests do not
+follow HTTP redirects. Send `"end":true` with a newer
+version to release the eviction preference, not to delete cache data. Use
+only within a trusted cache domain. This hint does not provide isolation.
+
+Streaming and ordinary requests with hints bypass gateway response caching;
+`X-Cache: only-if-cached` returns 504 without generation. `X-Cache: BYPASS`
+is not an acknowledgement of retention. The hint does not force routing:
+the native FusionMLX adapter forwards it, generic providers omit it, and the
+cluster master contract does not include it. Verify actual reuse from engine
+usage on a later request. Omit the field to restore ordinary cache behavior.
+
 ### Minimal backend entries
 
 `backends.<name>.api_key_env` names the environment variable holding the key (resolved at load/reload; plaintext `api_key` still works but logs a deprecation WARN). When `base_url`/`timeout` are omitted, a built-in vendor table fills them per `type` (deepseek, dashscope, baichuan, moonshot, minimax, hunyuan, qianfan, glm, anthropic, openai, siliconflow, openrouter, lingyiwanwu, zhipu). Resource-specific providers (bedrock, foundry) still require an explicit `base_url`.
