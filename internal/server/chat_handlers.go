@@ -109,7 +109,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     defer r.Body.Close()
 
     var req adapter.ChatRequest
-    if err := json.Unmarshal(body, &req); err != nil {
+    wire := adapter.FusionMLXChatRequest{ChatRequest: &req}
+    if err := json.Unmarshal(body, &wire); err != nil {
         slog.Error("invalid json in chat request", "error", err)
         http.Error(w, `{"error":{"message":"Invalid JSON","type":"invalid_request"}}`, http.StatusBadRequest)
         return
@@ -118,6 +119,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     s.clampMaxTokens(req.MaxTokens, "/v1/chat/completions")
 
     ctx := adapter.WithFusionHeaders(r.Context(), r)
+    if wire.KVBranch != nil {
+        // #995: a cached or coalesced response cannot apply a lifecycle update.
+        req.LocalKVBranch = wire.KVBranch
+        ctx = withExactCacheBypass(ctx)
+        w.Header().Set("X-Cache", "BYPASS")
+        if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Cache")), "only-if-cached") {
+            w.Header().Set("Content-Type", "application/json")
+            w.WriteHeader(http.StatusGatewayTimeout)
+            fmt.Fprint(w, `{"error":{"type":"cache_miss","code":"kv_branch_uncacheable","message":"only-if-cached cannot update KV branch state"}}`)
+            return
+        }
+        slog.Debug("bypassing response caches for local KV branch hint")
+    }
 
     // Issue #28: empty model would be passed through to fusion-mlx and 404.
     // Backfill from routing.default_model, or auto-discover the first loaded

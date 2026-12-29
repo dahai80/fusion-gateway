@@ -14,6 +14,7 @@ import (
     "strings"
     "sync/atomic"
     "time"
+    "unicode/utf8"
 
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/httpx"
@@ -405,6 +406,57 @@ func (p *FusionMLXProvider) canonicalizeModelID(id string) string {
     return matches[0]
 }
 
+// KVBranchHint mirrors the engine's strict schema. Reject malformed updates
+// before routing so client errors cannot count against the local breaker.
+type KVBranchHint struct {
+    ID      string `json:"id"`
+    Version int64  `json:"version"`
+    End     bool   `json:"end,omitempty"`
+}
+
+func (h *KVBranchHint) UnmarshalJSON(data []byte) error {
+    var fields map[string]json.RawMessage
+    var id string
+    var version *int64
+    var end *bool
+    invalid := errors.New("invalid kv_branch")
+    if json.Unmarshal(data, &fields) != nil || json.Unmarshal(fields["id"], &id) != nil ||
+        strings.TrimSpace(id) == "" || utf8.RuneCountInString(id) > 128 ||
+        json.Unmarshal(fields["version"], &version) != nil || version == nil || *version < 0 {
+        return invalid
+    }
+    if raw, ok := fields["end"]; ok {
+        if json.Unmarshal(raw, &end) != nil || end == nil {
+            return invalid
+        }
+        delete(fields, "end")
+    }
+    if len(fields) != 2 {
+        return invalid
+    }
+    *h = KVBranchHint{ID: id, Version: *version, End: end != nil && *end}
+    return nil
+}
+
+// FusionMLXChatRequest extends the native wire only.
+type FusionMLXChatRequest struct {
+    *ChatRequest
+    KVBranch *KVBranchHint `json:"kv_branch,omitempty"`
+}
+
+func branchClient(client *http.Client, req *ChatRequest) *http.Client {
+    if req.LocalKVBranch == nil {
+        return client
+    }
+    // Never replay local metadata to a redirect target. Do not mutate the
+    // shared client: concurrent ordinary requests retain their redirect policy.
+    local := *client
+    local.CheckRedirect = func(*http.Request, []*http.Request) error {
+        return http.ErrUseLastResponse
+    }
+    return &local
+}
+
 func (p *FusionMLXProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatResponse, error) {
     req.Model = p.canonicalizeModelID(req.Model)
     release, ok := p.tryInFlightAcquire()
@@ -414,7 +466,7 @@ func (p *FusionMLXProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatRe
     }
     defer release()
 
-    body, err := json.Marshal(req)
+    body, err := json.Marshal(FusionMLXChatRequest{ChatRequest: req, KVBranch: req.LocalKVBranch})
     if err != nil {
         return nil, fmt.Errorf("marshal chat request: %w", err)
     }
@@ -433,7 +485,7 @@ func (p *FusionMLXProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatRe
     }
     InjectFusionHeaders(ctx, httpReq)
 
-    resp, err := p.httpClient.Do(httpReq)
+    resp, err := branchClient(p.httpClient, req).Do(httpReq)
     if err != nil {
         return nil, fmt.Errorf("chat request failed: %w", err)
     }
@@ -469,7 +521,7 @@ func (p *FusionMLXProvider) StreamChat(ctx context.Context, req *ChatRequest) (<
         }
     }()
 
-    body, err := json.Marshal(req)
+    body, err := json.Marshal(FusionMLXChatRequest{ChatRequest: req, KVBranch: req.LocalKVBranch})
     if err != nil {
         return nil, fmt.Errorf("marshal stream chat request: %w", err)
     }
@@ -491,7 +543,7 @@ func (p *FusionMLXProvider) StreamChat(ctx context.Context, req *ChatRequest) (<
     // R3 (audit): stream path uses the unbounded-timeout client so long local
     // generation is not truncated at 120s; TTFB still bounded by the cloned
     // transport's ResponseHeaderTimeout.
-    resp, err := p.streamHTTPClient.Do(httpReq)
+    resp, err := branchClient(p.streamHTTPClient, req).Do(httpReq)
     if err != nil {
         return nil, fmt.Errorf("stream chat request failed: %w", err)
     }
