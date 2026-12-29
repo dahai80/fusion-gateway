@@ -32,6 +32,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/ops"
 	"github.com/fusion-gateway/fusion-gateway/internal/persist/pg"
 	"github.com/fusion-gateway/fusion-gateway/internal/router"
+"github.com/fusion-gateway/fusion-gateway/internal/safego"
 	"github.com/fusion-gateway/fusion-gateway/internal/server"
 	"github.com/fusion-gateway/fusion-gateway/internal/shm"
 	"github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
@@ -541,6 +542,19 @@ func run(configPath string) error {
 	if err := pool.BuildProviders(snap); err != nil {
 		return err
 	}
+	// #1008: one authenticated probe per keyed backend in the background —
+	// a key mismatch is raised as a single loud ERROR at startup instead of
+	// surfacing later as a per-refresh WARN storm. Transport errors are
+	// deliberately silent (upstream may still be warming up).
+	safego.Go("startup_auth_probe", func() {
+		fails := adapter.ProbeBackendsAuth(context.Background(), snap.Config.Backends, 10*time.Second)
+		for _, f := range fails {
+			slog.Error("backend authentication failed at startup (401/403) — backend api_key does not match the upstream key",
+				"backend", f.Backend,
+				"status", f.Status,
+				"hint", "update backends."+f.Backend+".api_key (or api_key_env) to the upstream's current key")
+		}
+	})
 	// #750: tell the router whether any cloud backend can serve embeddings /
 	// rerank, so capability-less diverts reject with 429 instead of failing
 	// inside an anthropic-protocol adapter.
