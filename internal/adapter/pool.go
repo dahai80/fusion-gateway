@@ -39,6 +39,9 @@ func (p *Pool) Register(name string, provider Provider, backendCfg config.Backen
 	defer p.mu.Unlock()
 	p.providers[name] = provider
 	p.backends[name] = backendCfg
+    if name == p.localEngineName || name == "fusion-mlx" {
+        p.localEngineName, p.localEngine = p.nativeEngineLocked()
+    }
 	slog.Info("provider registered", "name", name, "type", backendCfg.Type, "base_url", backendCfg.BaseURL)
 }
 
@@ -47,6 +50,25 @@ func (p *Pool) Get(name string) (Provider, bool) {
 	defer p.mu.RUnlock()
 	prov, ok := p.providers[name]
 	return prov, ok
+}
+
+// GetLocalChat checks the registered endpoint and provider together across reloads.
+func (p *Pool) GetLocalChat(name string, expected config.BackendConfig) (Provider, bool) {
+    p.mu.RLock()
+    defer p.mu.RUnlock()
+    bc := p.backends[name]
+    if !expected.Enabled || !bc.Enabled || !isLocalBackend(bc) || bc.Type != expected.Type ||
+        bc.BaseURL != expected.BaseURL || bc.SocketPath != expected.SocketPath {
+        return nil, false
+    }
+    provider := p.providers[name]
+    switch provider.(type) {
+    case *FusionMLXProvider:
+        return provider, bc.Type == "fusion-mlx"
+    case *localSlotProvider:
+        return provider, bc.Type == "openai-compatible"
+    }
+    return nil, false
 }
 
 func (p *Pool) GetByBackend(backend string) (Provider, error) {
@@ -114,16 +136,8 @@ func isLocalBackend(bc config.BackendConfig) bool {
 }
 
 func (p *Pool) GetFusionMLX() *FusionMLXProvider {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	for _, prov := range p.providers {
-		if mlx, ok := prov.(*FusionMLXProvider); ok {
-			return mlx
-		}
-	}
-	// #210: no typed fusion-mlx backend — fall back to the shadow engine role
-	// built from a local-classified openai-compatible backend (same engine).
-	return p.localEngine
+    _, engine := p.FusionMLXName()
+    return engine
 }
 
 // EmbeddingCapable (#750): true when at least one enabled provider can serve
@@ -154,15 +168,28 @@ func (p *Pool) EmbeddingCapable() bool {
 func (p *Pool) FusionMLXName() (string, *FusionMLXProvider) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	for name, prov := range p.providers {
-		if mlx, ok := prov.(*FusionMLXProvider); ok {
-			return name, mlx
-		}
-	}
-	if p.localEngine != nil {
-		return p.localEngineName, p.localEngine
-	}
-	return "", nil
+    if p.localEngine != nil {
+        return p.localEngineName, p.localEngine
+    }
+    return p.nativeEngineLocked()
+}
+
+// Keep inventory and RR4 accounting on the default engine, not a named canary.
+func (p *Pool) nativeEngineLocked() (string, *FusionMLXProvider) {
+    if engine, ok := p.providers["fusion-mlx"].(*FusionMLXProvider); ok {
+        return "fusion-mlx", engine
+    }
+    if bc := p.backends["fusion-mlx"]; bc.Type == "openai-compatible" && isLocalBackend(bc) {
+        return "", nil // BuildProviders must construct the canonical shadow.
+    }
+    var selected string
+    var engine *FusionMLXProvider
+    for name, prov := range p.providers {
+        if mlx, ok := prov.(*FusionMLXProvider); ok && (engine == nil || name < selected) {
+            selected, engine = name, mlx
+        }
+    }
+    return selected, engine
 }
 
 func (p *Pool) GetModelHub() *FusionModelHubProvider {
@@ -278,15 +305,7 @@ func (p *Pool) BuildProviders(cfg *config.ConfigSnapshot) error {
 	// pointing at the SAME engine) gets a shadow FusionMLXProvider as the
 	// role, and its serving provider is wrapped with the shared slot counter
 	// so RR4 + the router's local in-flight signal actually track local load.
-	p.localEngine = nil
-	p.localEngineName = ""
-	for name, prov := range p.providers {
-		if mlx, ok := prov.(*FusionMLXProvider); ok {
-			p.localEngine = mlx
-			p.localEngineName = name
-			break
-		}
-	}
+    p.localEngineName, p.localEngine = p.nativeEngineLocked()
 	if p.localEngine == nil {
 		candidates := make([]string, 0, len(p.providers))
 		for name, bc := range p.backends {

@@ -58,6 +58,9 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
     stampRouteReason(ctx, decision)
     // §13.2: qualified model pin (mirror chat handlers).
     decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
+    if !s.rejectUnsupportedLocalPin(w, modelIdent) {
+        return
+    }
     stampRouteReceipt(ctx, w, decision)
     observability.RecordRouteDecision(string(decision.Backend), decision.Reason)
 
@@ -232,6 +235,9 @@ func (s *Server) handleRerank(w http.ResponseWriter, r *http.Request) {
     stampRouteReason(ctx, decision)
     // §13.2: qualified model pin (mirror chat handlers).
     decision = s.applyQualifiedModelLock(ctx, rerankIdent, decision)
+    if !s.rejectUnsupportedLocalPin(w, rerankIdent) {
+        return
+    }
     stampRouteReceipt(ctx, w, decision)
     observability.RecordRouteDecision(string(decision.Backend), decision.Reason)
 

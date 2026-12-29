@@ -100,7 +100,7 @@ func (p *OpenAICompatibleProvider) Chat(ctx context.Context, req *ChatRequest) (
     }
     InjectFusionHeaders(ctx, httpReq)
 
-    resp, err := p.httpClient.Do(httpReq)
+    resp, err := branchClient(p.httpClient, req).Do(httpReq)
     if err != nil {
         return nil, fmt.Errorf("chat request failed: %w", err)
     }
@@ -143,7 +143,7 @@ func (p *OpenAICompatibleProvider) StreamChat(ctx context.Context, req *ChatRequ
     // R3 (audit): stream path uses the unbounded-timeout client so long
     // generation is not truncated at 120s; TTFB is still bounded by the cloned
     // transport's ResponseHeaderTimeout.
-    resp, err := p.streamHTTPClient.Do(httpReq)
+    resp, err := branchClient(p.streamHTTPClient, req).Do(httpReq)
     if err != nil {
         return nil, fmt.Errorf("stream chat request failed: %w", err)
     }

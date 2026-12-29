@@ -575,6 +575,10 @@ curl ... -d '{"model": "glm-5", ...}'
 
 `/v1/models` lists one entry per (backend, model) pair with `fusion_backend` and `fusion_qualified_id` fields, so clients can render a provider-attributed model picker. Request logs record the bare name in `model` and the client-facing qualified/alias form in `model_mapped`.
 
+For `/v1/chat/completions` and `/v1/completions`, a local pin such as `candidate/test-model` (including a model alias resolving to it) requires a fresh response from that configured backend. Use an enabled `fusion-mlx` backend for secondary pins and native `kv_branch` support. Secondary engines have independent failure counters; a configuration reload resets those counters. A local `openai-compatible` provider is eligible only when wrapped with the canonical engine's slot counter. With restricted keys, allow both `local` and the secondary backend name. The default `fusion-mlx` key retains the `local` permission check. A pin does not override a rejected or unavailable local route.
+
+Pinned calls bypass exact and semantic response caches and request coalescing (`X-Cache: only-if-cached` returns 504). They never follow HTTP redirects or overflow to another provider. Missing or disabled configured targets and exhausted local slots return 503. To go back, send the bare model for normal routing or `fusion-mlx/test-model` for a fresh default-engine response **before** removing the candidate key. An unconfigured prefix is a model namespace, not a pin. Role aliases retain their separately configured failover policy.
+
 ### `models:` namespace
 
 | Key | Default | Description |
