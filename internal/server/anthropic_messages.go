@@ -217,6 +217,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
     // §13.2: qualified model pin (mirror /v1/chat/completions; cloud_models
     // guard still outranks a cloud pin, AC17).
     decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
+    if !s.rejectUnsupportedLocalPin(w, modelIdent) {
+        return
+    }
     stampRouteReceipt(ctx, w, decision)
 
     if decision.Rejected {

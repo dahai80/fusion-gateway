@@ -145,10 +145,18 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         }
         // RR4 slot-full diversion mirrors the plain path.
         if errors.Is(err, adapter.ErrLocalSlotFull) && decision.Backend == router.LocalBackend {
+            if req.LocalPin != "" {
+                s.router.ReleaseProbe(string(chatBreaker(req, decision)))
+                s.streamBuffers.Release(sid)
+                s.stampRouteInfo(ctx, req, decision, req.LocalPin)
+                writeTypedGatewayError(w, http.StatusServiceUnavailable, "local_slot_full", "pinned local backend is busy")
+                emitError()
+                return
+            }
             slog.Info("RR4 local slot full, diverting resumable stream to cloud",
                 "model", req.Model, "reason", "max_concurrent reached")
             // #568: diverted probe neither succeeds nor fails — release the slot.
-            s.router.ReleaseProbe(string(decision.Backend))
+            s.router.ReleaseProbe(string(chatBreaker(req, decision)))
             s.streamBuffers.Release(sid)
             cloudDecision := &router.RouteDecision{Backend: router.CloudBackend, Reason: "rr4_slot_full_redirect"}
             cloudProvider := s.resolveCloudProvider(cloudDecision, req, nil)
@@ -167,7 +175,7 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
         slog.Error("resumable stream chat failed", "provider", provider.Name(), "error", err)
         s.streamBuffers.Release(sid)
         observability.RecordRequest(string(decision.Backend), req.Model, "error")
-        s.recordOutcome(decision.Backend, decision.NodeID, false)
+        s.recordOutcome(chatBreaker(req, decision), decision.NodeID, false)
         s.stampRouteInfo(ctx, req, decision, provider.Name())
         writeChatFailedError(ctx, w, "Stream chat failed", err)
         emitError()
@@ -399,13 +407,13 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     }()
     if endReason == "watchdog_tripped" {
         observability.RecordRequest(string(decision.Backend), req.Model, "stall")
-        s.recordOutcome(decision.Backend, decision.NodeID, false)
+        s.recordOutcome(chatBreaker(req, decision), decision.NodeID, false)
     } else if endReason == "done" {
         observability.RecordRequest(string(decision.Backend), req.Model, "success")
-        s.recordOutcome(decision.Backend, decision.NodeID, true)
+        s.recordOutcome(chatBreaker(req, decision), decision.NodeID, true)
     } else {
         observability.RecordRequest(string(decision.Backend), req.Model, "error")
-        s.recordOutcome(decision.Backend, decision.NodeID, false)
+        s.recordOutcome(chatBreaker(req, decision), decision.NodeID, false)
     }
     switch endReason {
     case "done":
@@ -420,9 +428,7 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     observability.RecordTokens("input", string(decision.Backend), budget.InputTokens)
     observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "input", budget.InputTokens)
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
-        logEntry.Model = req.Model
-        logEntry.ChannelName = provider.Name()
-        logEntry.ChannelType = string(decision.Backend)
+        s.stampRouteInfo(ctx, req, decision, provider.Name())
         logEntry.InputTokens = budget.InputTokens
         logEntry.OutputTokens = outputTokens
         logEntry.TotalTokens = budget.InputTokens + outputTokens

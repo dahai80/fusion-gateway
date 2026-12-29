@@ -757,6 +757,17 @@ func (e *Engine) IsLocalModel(id string) bool {
     return fn()[id]
 }
 
+// AdmitLocalPin isolates a configured secondary engine from the default breaker.
+func (e *Engine) AdmitLocalPin(name string, cfg config.CircuitBreakerConfig) bool {
+    e.breakerMu.Lock()
+    defer e.breakerMu.Unlock()
+    key := "local:" + name
+    if e.breakers[key] == nil {
+        e.breakers[key] = newNamedBreaker(key, cfg)
+    }
+    return e.breakers[key].Admit()
+}
+
 func (e *Engine) CircuitBreakerState(backend string) CircuitBreakerState {
     e.breakerMu.RLock()
     defer e.breakerMu.RUnlock()
