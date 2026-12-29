@@ -41,6 +41,15 @@ source_of_truth:
 - `server.enable_pprof: true` + master key 访问 `/debug/pprof/*` 做性能剖析，用完关闭。
 - 排水中（stop 进行时）healthz/readyz 报 503 属预期（#449）。
 
+## 端口被两个实例同时监听（#1006）
+
+单一实例由 `<store.data_dir>/gateway.lock` 上的独占 flock 保证（进程启动即抢锁，失败方以退出码 75 结束）。两种越界形态与处置：
+
+- **普通双启**：第二个实例 fail-fast，错误里带 `holder pid <pid>`。`kill <pid>` 旧的、或 `./start.sh stop` 后重启即可。
+- **蓝绿交接（`FUSION_GW_HANDOVER=1`）**：交接实例预期与旧进程短暂并存（SO_REUSEPORT）。若 15 分钟内旧进程未退出释放锁，交接实例判定为脑裂、记 ERROR 后自行退出（退出码 75），端口收敛回持有锁的实例。正常 `./start.sh restart` 永远到不了该期限（旧进程 drain 上限 = `graceful_shutdown_timeout` + 15s）。
+
+标准重启流程：`./start.sh restart`（蓝绿，零缺口）；手工等价流程为 `./start.sh stop`（等待端口释放）→ `./start.sh start`。禁止在 start.sh 之外手工启动第二个实例。
+
 ## 仍未解决
 
 带 `./start.sh status`、`readyz` 输出与 `logs/gateway.stdout.log` 最后 100 行提 issue（英文）。

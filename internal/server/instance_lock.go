@@ -60,7 +60,11 @@ func AcquireInstanceLock(dataDir string) (func(), error) {
 		return nil, fmt.Errorf("instance lock: open %s: %w", path, err)
 	}
 	if err := flockExclusiveNB(f); err != nil {
+		holder := staleLockPid(f)
 		f.Close()
+		if holder > 0 {
+			return nil, fmt.Errorf("%w (lock %s, holder pid %d): %v", ErrInstanceLockHeld, path, holder, err)
+		}
 		return nil, fmt.Errorf("%w (lock %s): %v", ErrInstanceLockHeld, path, err)
 	}
 	// #757: a lock still carrying a dead pid means the previous run ended
@@ -86,6 +90,44 @@ func AcquireInstanceLock(dataDir string) (func(), error) {
 	}, nil
 }
 
+// ErrHandoverTakeoverDeadline is returned by handoverTakeoverLoop when the
+// grace window for the old process to release the instance lock expires.
+var ErrHandoverTakeoverDeadline = fmt.Errorf("handover takeover deadline exceeded")
+
+// handoverTakeoverDeadline bounds how long a handover boot (#776) serves
+// concurrently with the old process while waiting for the instance lock.
+// Orchestrated blue-green restarts release the lock within the graceful
+// drain window (graceful_shutdown_timeout + 15s, start.sh), so 15 minutes
+// is far above every legitimate handover; a boot still waiting after that
+// is a split-brain (the old process was started outside start.sh, or is
+// wedged) and must die instead of silently double-serving the port.
+var handoverTakeoverDeadline = 15 * time.Minute
+
+// handoverTakeoverLoop polls AcquireInstanceLock until the lock is taken
+// over (nil) or the deadline passes (ErrHandoverTakeoverDeadline). The
+// caller decides the failure action — the production wrapper exits the
+// process fail-closed, tests assert on the error.
+func handoverTakeoverLoop(dataDir string) error {
+	deadline := time.Now().Add(handoverTakeoverDeadline)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		rel, err := AcquireInstanceLock(dataDir)
+		if err == nil {
+			slog.Info("handover boot: instance lock taken over after old process exit", "pid", os.Getpid())
+			_ = rel // keep until process exit; explicit release would race the poll
+			return nil
+		}
+		if !errors.Is(err, ErrInstanceLockHeld) {
+			return fmt.Errorf("handover lock takeover poll stopped on unexpected error: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w (no lock takeover within %s; the old process never exited)", ErrHandoverTakeoverDeadline, handoverTakeoverDeadline)
+		}
+	}
+	return nil
+}
+
 // AcquireInstanceLockForHandover is the blue-green restart variant of
 // AcquireInstanceLock (#776): the handover instance boots while the old
 // process is still serving, so the exclusive flock is expected to be held.
@@ -106,21 +148,16 @@ func AcquireInstanceLockForHandover(dataDir string) (func(), error) {
 	slog.Info("handover boot: instance lock held by old process, takeover poll armed", "pid", os.Getpid())
     // CI bare-goroutine gate: background work goes through safego. GoRestart
     // fits the poll loop — a panic restarts the poller, a normal return (lock
-    // taken over, or unexpected error logged) leaves it dead.
+    // taken over) leaves it dead.
     safego.GoRestart("handover-instance-lock-takeover", func() {
-        ticker := time.NewTicker(500 * time.Millisecond)
-        defer ticker.Stop()
-        for range ticker.C {
-            rel, err := AcquireInstanceLock(dataDir)
-            if err == nil {
-                slog.Info("handover boot: instance lock taken over after old process exit", "pid", os.Getpid())
-                _ = rel // keep until process exit; explicit release would race the poll
-                return
-            }
-            if !errors.Is(err, ErrInstanceLockHeld) {
-                slog.Warn("handover lock takeover poll stopped on unexpected error", "error", err)
-                return
-            }
+        if err := handoverTakeoverLoop(dataDir); err != nil {
+            // Fail closed (#1006): a handover boot whose old process never
+            // exits is a permanent double-bind of the SO_REUSEPORT listener.
+            // Dying frees the port copy; the surviving instance keeps the
+            // lock and the traffic.
+            slog.Error("handover boot failed to take over the instance lock; exiting fail-closed",
+                "pid", os.Getpid(), "error", err)
+            os.Exit(config.ExitCodeAlreadyRunning)
         }
     })
     return func() {}, nil
