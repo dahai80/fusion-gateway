@@ -27,7 +27,7 @@ on tag push; this file is the maintained, human-curated counterpart.
 
 ### Added
 
-- **KV branch hints (#995, PR #996)**: callers may attach an optional `kv_branch_hint` object (int64 `version`, branch `id` up to 128 runes; unknown fields rejected) to branch-off conversations so the engine restores the parent turn's KV prefix. Hinted requests bypass response caches, coalescing and semantic lookup; cache-only execution of a hinted call is rejected with 504 `kv_branch_uncacheable`. The hint is serialized only in the native MLX request envelope, never forces a route, and the forwarding client clones requests redirect-safely. Opt-in per caller; no new listener or auth bypass. Engine-side support tracked in dahai80/fusion-mlx#2165.
+- **KV branch hints (#995, PR #996)**: callers may attach an optional `kv_branch_hint` object (int64 `version`, branch `id` up to 128 runes; unknown fields rejected) to branch-off conversations so the engine restores the parent turn's KV prefix. Validated hints are forwarded only through native FusionMLX chat; generic provider bodies omit the metadata. Hinted requests bypass response caches, coalescing and semantic lookup; cache-only execution of a hinted call is rejected with 504 `kv_branch_uncacheable`. The hint is serialized only in the native MLX request envelope, never forces a route, and the forwarding client clones requests redirect-safely. Opt-in per caller; no new listener or auth bypass. Engine-side support tracked in dahai80/fusion-mlx#2165.
 
 ## [0.9.279] - 2026-12-28
 

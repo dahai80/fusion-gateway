@@ -281,6 +281,8 @@ type ChatMessage struct {
 }
 
 type ChatRequest struct {
+    // #995: never serialize local eviction metadata into generic provider bodies.
+    LocalKVBranch *KVBranchHint `json:"-"`
     Model         string         `json:"model"`
     // RouteHealthModel retains the resolved bare model when the upstream ID is mapped.
     RouteHealthModel string      `json:"-"`
