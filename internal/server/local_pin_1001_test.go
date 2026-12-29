@@ -271,3 +271,47 @@ func TestLocalPinConcurrentSamePrompt(t *testing.T) {
         t.Error("concurrent requests did not stay isolated")
     }
 }
+
+func TestQualifiedLocalPinRejectedOnNonChatSurfaces(t *testing.T) {
+    s, _, _ := localPinServer(t, nil)
+    cases := []struct {
+        name, path, body string
+        handler          func(http.ResponseWriter, *http.Request)
+    }{
+        {"messages", "/v1/messages", `{"model":"candidate/test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, s.handleAnthropicMessages},
+        {"embeddings", "/v1/embeddings", `{"model":"candidate/test-model","input":"hi"}`, s.handleEmbeddings},
+        {"rerank", "/v1/rerank", `{"model":"candidate/test-model","query":"q","documents":["a"]}`, s.handleRerank},
+    }
+    for _, tc := range cases {
+        w := httptest.NewRecorder()
+        tc.handler(w, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
+        if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "unsupported_local_pin") {
+            t.Errorf("%s: status=%d body=%s, want 400 unsupported_local_pin", tc.name, w.Code, w.Body.String())
+        }
+    }
+}
+
+func TestQualifiedFusionMLXPinAllowedOnNonChatSurfaces(t *testing.T) {
+    s, _, _ := localPinServer(t, nil)
+    // The canonical fusion-mlx pin and bare models must keep working on
+    // embeddings — only foreign native pins are rejected.
+    w := httptest.NewRecorder()
+    s.handleEmbeddings(w, httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"fusion-mlx/test-model","input":"hi"}`)))
+    if w.Code != 200 {
+        t.Fatalf("fusion-mlx pin on embeddings: status=%d body=%s", w.Code, w.Body.String())
+    }
+}
+
+func TestLocalPinOnlyIfCachedRejectionHasNoBypassHeader(t *testing.T) {
+    s, _, _ := localPinServer(t, nil)
+    w := httptest.NewRecorder()
+    r := pinRequest("candidate/test-model", false, "")
+    r.Header.Set("X-Cache", "only-if-cached")
+    s.handleChatCompletions(w, r)
+    if w.Code != http.StatusGatewayTimeout {
+        t.Fatalf("status = %d, want 504", w.Code)
+    }
+    if got := w.Header().Get("X-Cache"); got == "BYPASS" {
+        t.Fatalf("504 rejection must not carry X-Cache: BYPASS")
+    }
+}
