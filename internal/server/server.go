@@ -1535,6 +1535,7 @@ func (s *Server) Start() error {
 		// #514: try-quota admin surfaces (per-sub usage + budget overrides),
 		// admin-role gated like the orgs routes.
 		mux.HandleFunc("/admin/api/try-quota/usage", s.withAdminOnly(s.handleTryQuotaUsage))
+		mux.HandleFunc("/admin/api/try-quota/quota", s.withAdminOnly(s.handleTryQuotaQuery))
 		mux.HandleFunc("/admin/api/try-quota/budget", s.withAdminOnly(s.handleTryQuotaBudget))
 		// Governance report (LiteLLM-gap dashboard wave) — exact pattern
 		// wins over the admin handler's /admin/api/reports/ prefix.
@@ -2543,6 +2544,9 @@ func (s *Server) tryQuotaConfigSource() middleware.TryQuotaSettings {
 		ResetWindow:      tq.ResetWindow,
 		SoftLimitPercent: tq.SoftLimitPercent,
 		AlertWebhook:     tq.AlertWebhook,
+		GuestSecret:      tq.GuestSecret,
+		GuestBudget:      tq.GuestBudget,
+		SubBudgets:       tq.SubBudgets,
 		EmitEvent:        s.recordGovernanceEvent,
 	}
 }
