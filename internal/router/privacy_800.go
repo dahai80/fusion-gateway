@@ -251,6 +251,13 @@ func (e *Engine) enforcePrivacy(cfg *config.ConfigSnapshot, req *RouteRequest, p
     if decision.Backend == CloudBackend && set.Cloud {
         return decision
     }
+    // #952: the governor LAN GPU offload backend is an explicitly configured
+    // remote target; it rides the Cloud side of the allowed set (allowed
+    // normally, excluded under local_only/tainted where set.Cloud=false).
+    if set.Cloud && cfg.Config.Governor.LanGPU.Enabled &&
+        string(decision.Backend) == cfg.Config.Governor.LanGPU.BackendName {
+        return decision
+    }
 
     verdict := "cloud_excluded_by_privacy"
     if decision.NodeID != "" {

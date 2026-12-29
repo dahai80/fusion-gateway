@@ -151,6 +151,13 @@ func TestS3_FileLoggingWritesAndRotates(t *testing.T) {
     tmpDir := t.TempDir()
     logFile := filepath.Join(tmpDir, "gateway.log")
 
+    // setupLogging swaps the global slog default to a lumberjack writer in
+    // tmpDir; without restoring it, every later test's log lines keep being
+    // written into this temp dir while t.TempDir RemoveAll runs — a
+    // CI-observed "directory not empty" cleanup race. Restore on cleanup.
+    origLogger := slog.Default()
+    t.Cleanup(func() { slog.SetDefault(origLogger) })
+
     // maxSize=1 MiB. A single line larger than MaxSize is rejected wholesale by
     // lumberjack (no rotation, write dropped), so cross the cap the realistic way:
     // many medium lines that accumulate past the boundary and trigger rotation.

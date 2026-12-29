@@ -42,11 +42,19 @@ func streamChatWithUsage(ctx context.Context, provider adapter.Provider, req *ad
     return ch, err
 }
 
-// isInlineFinalUsageProvider (#915): only local MLX providers attach their
-// authoritative usage inline on the finish chunk; mirrors the
-// typedMLX/configuredMLX decision in streamChatWithUsage.
+// isInlineFinalUsageProvider (#915, extended by #956): providers whose
+// authoritative usage arrives inline on the terminal choices-bearing chunk.
+// Local MLX attaches usage on the finish chunk; anthropic-protocol upstreams
+// put their spec-defined usage on the terminal message_delta event, which
+// the OpenAI-wire conversion turns into the same shape. Cloud OpenAI-compat
+// providers keep the fail-closed behavior (#853): their inline usage is
+// never a candidate. Mirrors the typedMLX/configuredMLX decision in
+// streamChatWithUsage.
 func isInlineFinalUsageProvider(provider adapter.Provider, local bool) bool {
     if _, ok := provider.(*adapter.FusionMLXProvider); ok {
+        return true
+    }
+    if _, ok := provider.(*adapter.AnthropicProvider); ok {
         return true
     }
     return local && provider.Name() == "fusion-mlx"

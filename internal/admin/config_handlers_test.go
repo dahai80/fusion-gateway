@@ -8,7 +8,9 @@ import (
     "os"
     "path/filepath"
     "strings"
+    "sync"
     "testing"
+    "time"
 
     "github.com/fusion-gateway/fusion-gateway/internal/config"
 )
@@ -2134,4 +2136,477 @@ func TestHandlePersistenceConfig(t *testing.T) {
             t.Errorf("expected response retention.stream_chunks_days 5, got %v", resp["retention"])
         }
     })
+}
+
+func TestCatalogEndpointListsEntries(t *testing.T) {
+    auth, ms, configPath := setupConfigTestWithFile(t)
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodGet, "/admin/api/config/backends/catalog", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendsCatalog(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Catalog []map[string]interface{} `json:"catalog"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode failed: %v; body: %s", err, rec.Body.String())
+    }
+    if len(resp.Catalog) == 0 {
+        t.Fatal("expected non-empty catalog")
+    }
+    byType := map[string]map[string]interface{}{}
+    var prev string
+    for i, e := range resp.Catalog {
+        typ, _ := e["type"].(string)
+        if typ == "" {
+            t.Fatalf("entry %d missing type key", i)
+        }
+        if prev != "" && typ < prev {
+            t.Fatalf("catalog not sorted by type: %q after %q", typ, prev)
+        }
+        prev = typ
+        byType[typ] = e
+    }
+    mlx, ok := byType["fusion-mlx"]
+    if !ok {
+        t.Fatal("expected fusion-mlx (registered, not a vendor default) in catalog")
+    }
+    if mlx["registered"] != true {
+        t.Fatalf("fusion-mlx should be registered: %v", mlx)
+    }
+    oa, ok := byType["openai"]
+    if !ok {
+        t.Fatal("expected openai vendor entry in catalog")
+    }
+    if oa["discovery"] != "openai-models" {
+        t.Fatalf("openai discovery = %v, want openai-models", oa["discovery"])
+    }
+    if _, ok := resp.Catalog[0]["default_base_url"]; !ok {
+        t.Fatalf("expected snake_case default_base_url key, keys: %v", resp.Catalog[0])
+    }
+    if _, ok := resp.Catalog[0]["editable_base_url"]; !ok {
+        t.Fatalf("expected snake_case editable_base_url key, keys: %v", resp.Catalog[0])
+    }
+}
+
+func TestDiscoverModelsOpenAIUpstream(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("Content-Type", "application/json")
+        fmt.Fprint(w, `{"data":[{"id":"m1"},{"id":"m2"}]}`)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "sk-test-1234567890"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/probe/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Discovered  bool     `json:"discovered"`
+        Unsupported bool     `json:"unsupported"`
+        Models      []struct {
+            ID string `json:"id"`
+        } `json:"models"`
+        Source string `json:"source"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v; body: %s", err, rec.Body.String())
+    }
+    if !resp.Discovered || resp.Unsupported || resp.Source != "upstream" {
+        t.Fatalf("unexpected flags: %+v", resp)
+    }
+    if len(resp.Models) != 2 || resp.Models[0].ID != "m1" || resp.Models[1].ID != "m2" {
+        t.Fatalf("expected [m1 m2], got %+v", resp.Models)
+    }
+}
+
+func TestDiscoverModelsUnsupportedType(t *testing.T) {
+    yamlContent := `
+server:
+  port: 8100
+backends:
+  ds:
+    type: deepseek
+    base_url: "https://api.deepseek.com"
+    api_key: "sk-test-1234567890"
+    timeout: 5s
+    enabled: true
+`
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/ds/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Discovered  bool     `json:"discovered"`
+        Unsupported bool     `json:"unsupported"`
+        Models      []string `json:"models"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v; body: %s", err, rec.Body.String())
+    }
+    if !resp.Unsupported || resp.Discovered || len(resp.Models) != 0 {
+        t.Fatalf("expected unsupported with empty models, got %+v", resp)
+    }
+}
+
+func TestDiscoverModelsUnknownBackend(t *testing.T) {
+    auth, ms, configPath := setupConfigTestWithFile(t)
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/nope/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusNotFound {
+        t.Fatalf("expected 404, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+}
+
+func TestDiscoverModelsUpstreamError(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        http.Error(w, "boom", http.StatusInternalServerError)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "sk-test-1234567890"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/probe/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Discovered bool   `json:"discovered"`
+        Models     []string `json:"models"`
+        Error      string `json:"error"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v; body: %s", err, rec.Body.String())
+    }
+    if resp.Discovered || len(resp.Models) != 0 || resp.Error == "" {
+        t.Fatalf("expected discovered=false, empty models, error set; got %+v", resp)
+    }
+}
+
+func verifyTestConfig(t *testing.T, h *Handler, auth *AdminAuth, name string) map[string]interface{} {
+    t.Helper()
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/"+name+"/verify", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendVerify(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp map[string]interface{}
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v; body: %s", err, rec.Body.String())
+    }
+    return resp
+}
+
+func TestVerifyHealthyBackend(t *testing.T) {
+    var mu sync.Mutex
+    seenAuth := ""
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        mu.Lock()
+        seenAuth = r.Header.Get("Authorization")
+        mu.Unlock()
+        w.Header().Set("Content-Type", "application/json")
+        fmt.Fprint(w, `{"data":[{"id":"m1"},{"id":"m2"}]}`)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "sk-live-1234567890"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    resp := verifyTestConfig(t, h, auth, "probe")
+    if resp["healthy"] != true {
+        t.Fatalf("expected healthy, got %v", resp)
+    }
+    count, _ := resp["model_count"].(float64)
+    if count != 2 {
+        t.Fatalf("expected model_count 2, got %v", resp["model_count"])
+    }
+    at, _ := resp["checked_at"].(string)
+    if _, err := time.Parse(time.RFC3339, at); err != nil {
+        t.Fatalf("checked_at not RFC3339: %q (%v)", at, err)
+    }
+    mu.Lock()
+    defer mu.Unlock()
+    if seenAuth != "Bearer sk-live-1234567890" {
+        t.Fatalf("upstream got Authorization %q", seenAuth)
+    }
+}
+
+func TestVerifyUnhealthyBackend(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        http.Error(w, "down", http.StatusInternalServerError)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "sk-live-1234567890"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    resp := verifyTestConfig(t, h, auth, "probe")
+    if resp["healthy"] != false {
+        t.Fatalf("expected unhealthy, got %v", resp)
+    }
+    if e, _ := resp["error"].(string); e == "" {
+        t.Fatalf("expected error set, got %v", resp)
+    }
+}
+
+func TestVerifyMaskedKeyResolvesFromEnv(t *testing.T) {
+    var mu sync.Mutex
+    seenAuth := ""
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        mu.Lock()
+        seenAuth = r.Header.Get("Authorization")
+        mu.Unlock()
+        w.Header().Set("Content-Type", "application/json")
+        fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "****abcd"
+    api_key_env: TEST_VERIFY_KEY
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    t.Setenv("TEST_VERIFY_KEY", "sk-from-env-9876543210")
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    resp := verifyTestConfig(t, h, auth, "probe")
+    if resp["healthy"] != true {
+        t.Fatalf("expected healthy with env-resolved key, got %v", resp)
+    }
+    mu.Lock()
+    defer mu.Unlock()
+    if seenAuth != "Bearer sk-from-env-9876543210" {
+        t.Fatalf("upstream got Authorization %q, want env-resolved key", seenAuth)
+    }
+    if strings.Contains(seenAuth, "****") {
+        t.Fatal("masked key literal leaked upstream")
+    }
+}
+
+func TestDiscoverModelsMaskedKeyResolvesFromEnv(t *testing.T) {
+    var mu sync.Mutex
+    seenAuth := ""
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        mu.Lock()
+        seenAuth = r.Header.Get("Authorization")
+        mu.Unlock()
+        w.Header().Set("Content-Type", "application/json")
+        fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "****abcd"
+    api_key_env: TEST_DISCOVER_KEY
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    t.Setenv("TEST_DISCOVER_KEY", "sk-from-env-9876543210")
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/probe/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    mu.Lock()
+    defer mu.Unlock()
+    if seenAuth != "Bearer sk-from-env-9876543210" {
+        t.Fatalf("upstream got Authorization %q, want env-resolved key", seenAuth)
+    }
+    if strings.Contains(seenAuth, "****") {
+        t.Fatal("masked key literal leaked upstream on discover")
+    }
+}
+
+func TestDiscoverModelsMaskedKeyUnresolvable(t *testing.T) {
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        t.Error("upstream must not be called with an unresolvable masked key")
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  probe:
+    type: openai-compatible
+    base_url: %q
+    api_key: "****abcd"
+    timeout: 5s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/probe/discover-models", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendDiscoverModels(rec, req)
+    if rec.Code != http.StatusOK {
+        t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+    }
+    var resp struct {
+        Discovered bool   `json:"discovered"`
+        Error      string `json:"error"`
+    }
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+        t.Fatalf("decode: %v", err)
+    }
+    if resp.Discovered || resp.Error == "" {
+        t.Fatalf("expected discovered=false with error, got %+v", resp)
+    }
+}
+
+func TestVerifyLocalBudgetAndModelsError(t *testing.T) {
+    // Local engine budget is 3s (models.go precedent): /health takes 1.2s,
+    // which a 1s cloud budget would fail. /v1/models fails afterwards — the
+    // response must surface the models error instead of a green 0-models badge.
+    upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if r.URL.Path == "/health" {
+            time.Sleep(1200 * time.Millisecond)
+            w.WriteHeader(http.StatusOK)
+            return
+        }
+        http.Error(w, "models down", http.StatusInternalServerError)
+    }))
+    defer upstream.Close()
+    yamlContent := fmt.Sprintf(`
+server:
+  port: 8100
+backends:
+  mlx:
+    type: fusion-mlx
+    base_url: %q
+    timeout: 30s
+    enabled: true
+`, upstream.URL)
+    configPath := filepath.Join(t.TempDir(), "config.yaml")
+    if err := os.WriteFile(configPath, []byte(yamlContent), 0644); err != nil {
+        t.Fatalf("write config: %v", err)
+    }
+    loadTestConfig(t, yamlContent)
+    auth, ms := newTestAuth(t), newMockStore()
+    h := newTestHandler(t, ms, auth, configPath)
+    resp := verifyTestConfig(t, h, auth, "mlx")
+    // A 1s cloud budget would fail the 1.2s health check; only the 3s local
+    // budget gets past it — healthy here proves the budget branch.
+    if resp["healthy"] != false {
+        t.Fatalf("expected unhealthy after models failure, got %v", resp)
+    }
+    if e, _ := resp["error"].(string); !strings.Contains(e, "model listing failed") {
+        t.Fatalf("expected models error surfaced verbatim, got %v", resp)
+    }
+}
+
+func TestVerifyUnknownBackend(t *testing.T) {
+    auth, ms, configPath := setupConfigTestWithFile(t)
+    h := newTestHandler(t, ms, auth, configPath)
+    req := makeAuthenticatedRequest(t, auth, http.MethodPost, "/admin/api/config/backends/nope/verify", nil)
+    rec := httptest.NewRecorder()
+    h.handleBackendVerify(rec, req)
+    if rec.Code != http.StatusNotFound {
+        t.Fatalf("expected 404, got %d; body: %s", rec.Code, rec.Body.String())
+    }
 }

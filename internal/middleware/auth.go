@@ -84,7 +84,7 @@ func APIKeyAuthWithPAT(cfg *config.AuthConfig, st keyLookupStore, verifier Token
                 return
             }
 
-            key := extractAPIKey(r)
+            key := ExtractAPIKey(r)
             if key == "" {
                 slog.Warn("missing api key", "path", r.URL.Path, "remote", r.RemoteAddr)
                 http.Error(w, `{"error":{"message":"Missing API key","type":"auth_error"}}`, http.StatusUnauthorized)
@@ -414,7 +414,10 @@ func CheckBackendAccess(r *http.Request, backend string) bool {
     return false
 }
 
-func extractAPIKey(r *http.Request) string {
+// ExtractAPIKey pulls the credential from the Authorization Bearer header
+// or the x-api-key header. Exported for handlers that need the raw
+// credential (e.g. the #973 profile endpoint resolves a team by key).
+func ExtractAPIKey(r *http.Request) string {
     auth := r.Header.Get("Authorization")
     if strings.HasPrefix(auth, "Bearer ") {
         return strings.TrimPrefix(auth, "Bearer ")

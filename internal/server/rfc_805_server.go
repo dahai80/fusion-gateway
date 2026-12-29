@@ -38,6 +38,21 @@ func tierHintFromReq(r *http.Request) string {
     return strings.TrimSpace(r.Header.Get("X-Fusion-Tier"))
 }
 
+// workloadFromReq (#952): validated X-Fusion-Workload value. Only the four
+// governor offload workloads are recognized (grounding / planner / tts /
+// asr); anything else routes without workload steering.
+func workloadFromReq(r *http.Request) string {
+    if r == nil {
+        return ""
+    }
+    switch v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Fusion-Workload"))); v {
+    case "grounding", "planner", "tts", "asr":
+        return v
+    default:
+        return ""
+    }
+}
+
 // escalationFromReq (#821): parse the X-Fusion-Escalation JSON header
 // {"attempt_idx":N,"consecutive_failures":N,"last_error_code":"...",
 // "last_error_class":"security"|"operational"}. The values are forwarded
@@ -142,9 +157,13 @@ func (s *Server) emitEscalationEvent(ctx context.Context, decision *router.Route
 
 // recordWarmPrefix (#805): feed the engine's per-session warm-prefix table
 // from the response usage (prompt-cache hit size, #421). No-op without a
-// session id or without reported cache hits.
+// session id or without reported cache hits. A V2.2.1 task-policy no_cache
+// binding disables warm-prefix reuse/write-back (prefix reuse is a cache).
 func (s *Server) recordWarmPrefix(ctx context.Context, model string, cachedTokens int) {
     if s == nil || cachedTokens <= 0 || model == "" {
+        return
+    }
+    if !warmPrefixAllowed(ctx) {
         return
     }
     spaceID := adapter.SpaceIDFromContext(ctx)

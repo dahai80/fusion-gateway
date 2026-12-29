@@ -20,6 +20,7 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/middleware"
     "github.com/fusion-gateway/fusion-gateway/internal/observability"
     "github.com/fusion-gateway/fusion-gateway/internal/router"
+    "github.com/fusion-gateway/fusion-gateway/internal/taskpolicy"
     "github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
 )
 
@@ -61,6 +62,16 @@ var masterChatAllowedFields = map[string]bool{
     "grammar":          true,
     "grammar_backend":  true,
     "adapters":         true,
+    "n":                true,
+}
+
+// multiChoiceRequested (#931): true when the client asked for more than one
+// completion choice. Multi-choice responses are shaped by `n` itself, so
+// they must never be served from or stored into either cache — the cache
+// keys carry no `n` component and would replay an n=4 body to an n=1 caller
+// (and vice versa).
+func multiChoiceRequested(req *adapter.ChatRequest) bool {
+    return req != nil && req.N != nil && *req.N > 1
 }
 
 // unsupportedChatFields returns the top-level request-body keys that the
@@ -98,7 +109,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     defer r.Body.Close()
 
     var req adapter.ChatRequest
-    if err := json.Unmarshal(body, &req); err != nil {
+    wire := adapter.FusionMLXChatRequest{ChatRequest: &req}
+    if err := json.Unmarshal(body, &wire); err != nil {
         slog.Error("invalid json in chat request", "error", err)
         http.Error(w, `{"error":{"message":"Invalid JSON","type":"invalid_request"}}`, http.StatusBadRequest)
         return
@@ -107,6 +119,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     s.clampMaxTokens(req.MaxTokens, "/v1/chat/completions")
 
     ctx := adapter.WithFusionHeaders(r.Context(), r)
+    if wire.KVBranch != nil {
+        // #995: a cached or coalesced response cannot apply a lifecycle update.
+        req.LocalKVBranch = wire.KVBranch
+        ctx = withExactCacheBypass(ctx)
+        w.Header().Set("X-Cache", "BYPASS")
+        if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Cache")), "only-if-cached") {
+            w.Header().Set("Content-Type", "application/json")
+            w.WriteHeader(http.StatusGatewayTimeout)
+            fmt.Fprint(w, `{"error":{"type":"cache_miss","code":"kv_branch_uncacheable","message":"only-if-cached cannot update KV branch state"}}`)
+            return
+        }
+        slog.Debug("bypassing response caches for local KV branch hint")
+    }
 
     // Issue #28: empty model would be passed through to fusion-mlx and 404.
     // Backfill from routing.default_model, or auto-discover the first loaded
@@ -291,6 +316,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // is loaded; cloud VLM fallback (#120, e.g. fusion-browser Visual Grounding
     // where local fusion-mlx has no VLM) when configured; clear 400 otherwise.
     multimodalDecision := s.multimodalRouteDecision(&req)
+    // V2.2.1: trusted task-policy binding — parse/trust/no_llm gate BEFORE
+    // any provider selection; nil = ordinary chat (no header) unless the
+    // binding was rejected (response already written).
+    var taskBinding *taskpolicy.Binding
+    if r.Header.Get(taskpolicy.HeaderTaskPolicy) != "" {
+        taskBinding = taskPolicyPreAdmit(w, r, ctx)
+        if taskBinding == nil {
+            return
+        }
+    }
     var decision *router.RouteDecision
     if multimodalDecision != nil {
         decision = multimodalDecision
@@ -303,6 +338,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             HarnessState: harnessStateFromReq(r),
             TierHint:     tierHintFromReq(r),
             Role:         canaryRoleHeader(r.Header.Get("X-Agent-Role")),
+            Workload:     workloadFromReq(r),
         }
         routeReq.EscalationFailures, routeReq.LastErrorCode, routeReq.LastErrorClass = escalationFromReq(r)
         routeReq.DeadlineMS = deadlineFromReq(r)
@@ -313,6 +349,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             return
         }
         decision = s.router.Decide(ctx, routeReq)
+        stampRouteReason(ctx, decision)
         s.emitEscalationEvent(ctx, decision)
     }
 
@@ -320,6 +357,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // (engine reason preserved; cloud_models guard still outranks cloud pins).
     decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
     stampRouteReceipt(ctx, w, decision)
+
+    // V2.2.1: verify the actual route after selection, before any provider
+    // traffic; pre-charge the daily token quota (retries/fallbacks/subtasks/
+    // summaries all count); then pin no_cache onto the context so every
+    // cache site (exact/semantic/warm-prefix) treats this as uncachable.
+    if taskBinding != nil {
+        if !taskPolicyRouteCheck(w, taskBinding, *decision) {
+            return
+        }
+        if !s.taskPolicyChargeQuota(w, *taskBinding, int64(budget.TotalBudget)) {
+            return
+        }
+        ctx = withTaskPolicyNoCache(ctx, *taskBinding)
+    }
 
     // #199/#20: laya-guard 403 short-circuit. /v1/chat/completions previously
     // skipped decision.Rejected (only /v1/messages checked it), leaving the
@@ -356,6 +407,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
                 // late backend switch). Keep the local decision; if local
                 // fails the error-path A4 check rejects retryably.
                 slog.Info("overflow cooldown active but privacy pin excludes cloud, keeping local decision",
+                    "model", req.Model, "cooldown", ov.Cooldown.String())
+            } else if !router.ModelAllowedByCloudList(req.Model, s.cfg.Config.Routing.CloudModels) {
+                // #2144: re-check the cloud_models allowlist before the
+                // cooldown pre-divert switches to cloud — the primary decision
+                // forced local precisely because this model missed the
+                // allowlist (P0.15); the cooldown optimization must not lift
+                // the pin (same re-check pattern as the #906 privacy branch).
+                slog.Info("overflow cooldown active but model missed the cloud_models allowlist, keeping local decision",
                     "model", req.Model, "cooldown", ov.Cooldown.String())
             } else if mmDivert != nil {
                 decision = mmDivert
@@ -1069,6 +1128,23 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     fmt.Fprintf(w, `{"error":{"message":"privacy constraints exclude cloud backends and the local backend failed, retry shortly","type":"rate_limit_error"}}`)
                     s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "privacy_rejected")
                     return
+                } else if !router.ModelAllowedByCloudList(req.Model, s.cfg.Config.Routing.CloudModels) {
+                    // #2144: re-check the cloud_models allowlist before the
+                    // stream-establish overflow dispatches to cloud — the
+                    // initial decision forced local on an allowlist miss
+                    // (P0.15); a local failure must not lift the pin
+                    // (fail-closed, same shape as the #906 privacy re-check
+                    // and the non-stream A4 check).
+                    slog.Warn("cloud_models allowlist excludes model, refusing stream overflow (fail-closed)",
+                        "backend", decision.Backend, "model", req.Model, "local_error", err)
+                    s.recordCloudOverflowEvent("allowlist_blocked", string(decision.Backend), "", req.Model, 0)
+                    s.stampRouteInfo(ctx, req, decision, provider.Name())
+                    w.Header().Set("Content-Type", "application/json")
+                    w.Header().Set("Retry-After", "5")
+                    w.WriteHeader(http.StatusServiceUnavailable)
+                    fmt.Fprintf(w, `{"error":{"message":"model is pinned to the local backend (routing.cloud_models) and the local backend failed; cloud overflow refused","type":"server_error"}}`)
+                    s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "allowlist_rejected")
+                    return
                 } else {
                     cloudDecision := &router.RouteDecision{Backend: router.CloudBackend, Reason: "overflow_stream"}
                     if mmDivert != nil {
@@ -1525,8 +1601,12 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // a canary generation's response must never serve stable traffic through
     // any cache or coalescer path, and vice versa.
     canaryIdentity := canaryCacheIdentity(decision)
+    multiChoice := multiChoiceRequested(req)
+    if multiChoice {
+        slog.Info("forwarding multi-choice request without caching", "model", req.Model, "n", *req.N)
+    }
     var cacheKey string
-    if s.cache != nil && !bypass && len(structuredSchema) == 0 && s.cacheModelCacheable(req.Model) {
+    if s.cache != nil && !bypass && !multiChoice && len(structuredSchema) == 0 && s.cacheModelCacheable(req.Model) {
         // Plain decisions keep the pre-#843 key byte-identical (external
         // key computation must still hit); canary decisions extend it.
         if canaryIdentity != "" {
@@ -1584,8 +1664,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // such requests. Nil-temperature requests keep the cache so the
     // default-path dedup behavior is unchanged.
     semanticSkip := semanticCacheOptedOut(ctx) ||
+        bypass || // #734/V2.2.1: task-policy no_cache or bench bypass forbids semantic read+store too
         (req.Temperature != nil && *req.Temperature > 0) ||
         canaryIdentity != "" || // #843: canary generations are not semantically cacheable
+        multiChoice || // #931: multi-choice responses are not semantically cacheable
         len(structuredSchema) > 0 ||
         !s.cacheModelCacheable(req.Model) // #829: per-model cache allowlist
     semanticKey := semanticCacheKey{}
@@ -1815,6 +1897,25 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                     w.WriteHeader(http.StatusTooManyRequests)
                     fmt.Fprintf(w, `{"error":{"message":"privacy constraints exclude cloud backends and the local backend failed, retry shortly","type":"rate_limit_error"}}`)
                     s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "privacy_rejected")
+                    return
+                } else if !router.ModelAllowedByCloudList(req.Model, s.cfg.Config.Routing.CloudModels) {
+                    // #2144: the initial route decision pinned this model local
+                    // via the routing.cloud_models allowlist
+                    // (cloud_models_allowlist_miss). The A4 overflow must honor
+                    // the same predicate — a transient local failure must not
+                    // silently divert a pinned-local model to cloud (observed:
+                    // eval traffic served by the cloud default with no usage
+                    // frames, poisoning downstream token accounting). Fail
+                    // closed like the disabled-overflow path.
+                    slog.Warn("cloud_models allowlist excludes model, refusing A4 overflow (fail-closed)",
+                        "backend", decision.Backend, "model", req.Model, "local_error", err)
+                    s.recordCloudOverflowEvent("allowlist_blocked", string(decision.Backend), "", req.Model, 0)
+                    s.stampRouteInfo(ctx, req, decision, provider.Name())
+                    w.Header().Set("Content-Type", "application/json")
+                    w.Header().Set("Retry-After", "5")
+                    w.WriteHeader(http.StatusServiceUnavailable)
+                    fmt.Fprintf(w, `{"error":{"message":"model is pinned to the local backend (routing.cloud_models) and the local backend failed; cloud overflow refused","type":"server_error"}}`)
+                    s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "allowlist_rejected")
                     return
                 } else {
                     fallbackProvider := s.resolveCloudProvider(mmDivert, req, nil)
@@ -2083,12 +2184,14 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
         Role:         canaryRoleHeader(r.Header.Get("X-Agent-Role")),
         HarnessState: harnessStateFromReq(r),
         TierHint:     tierHintFromReq(r),
+        Workload:     workloadFromReq(r),
     }
     routeReq.EscalationFailures, routeReq.LastErrorCode, routeReq.LastErrorClass = escalationFromReq(r)
     routeReq.DeadlineMS = deadlineFromReq(r)
     routeReq.RequestClass = requestClassFromReq(r)
     routeReq.PrefixHash = prefixHashForText(routeReq.Text)
     decision := s.router.Decide(ctx, routeReq)
+    stampRouteReason(ctx, decision)
     s.emitEscalationEvent(ctx, decision)
 
     // §13.2: qualified model pin (mirror /v1/chat/completions).

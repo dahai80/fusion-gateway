@@ -27,6 +27,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/attemptjournal"
 	adminui "github.com/fusion-gateway/fusion-gateway/internal/admin/ui"
 	"github.com/fusion-gateway/fusion-gateway/internal/billing"
+"github.com/fusion-gateway/fusion-gateway/internal/budgetjournal"
 	"github.com/fusion-gateway/fusion-gateway/internal/browser"
 	"github.com/fusion-gateway/fusion-gateway/internal/cache"
 	"github.com/fusion-gateway/fusion-gateway/internal/cluster"
@@ -38,6 +39,7 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/exchange"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
+	"github.com/fusion-gateway/fusion-gateway/internal/interrupt"
 	"github.com/fusion-gateway/fusion-gateway/internal/harness"
 	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 	"github.com/fusion-gateway/fusion-gateway/internal/identity"
@@ -167,6 +169,10 @@ type Server struct {
 	connectorRegistry     *connector.Registry
 	oauth2States          map[string]oauth2StateEntry
 	mcpHandler            *mcp.Handler
+	// #951: interrupt classifier — registry (session map + L3 arbiter) and
+	// the L0/L1 classifier. Both nil unless interrupt.enabled=true.
+	interruptRegistry   *interrupt.Registry
+	interruptClassifier *interrupt.Classifier
 	// #173: root mux saved by Start so the batch worker can loop batch
 	// requests back through the full middleware chain. nil until Start.
 	mux *http.ServeMux
@@ -212,6 +218,10 @@ type Server struct {
 	// first Add) so hot-reload can enable the feature without a restart.
 	// nil-safe: gates and the record sink skip when nil.
 	taskLedger *TaskBudgetLedger
+	// budgetJournal (#950): durable reservation ledger for fail-closed task
+	// budget enforcement. Non-nil only when routing.task_budget.durable is
+	// set at startup (journal lifecycle matches accounting.attempt_journal).
+	budgetJournal *budgetjournal.Journal
 	harness    *harness.Manager
 	// feedbackStore is the fusion_ops.feedback ingest (fusion-site#215),
 	// wired by main.go when the ops DSN is present; nil keeps the endpoint
@@ -563,7 +573,7 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 	// #822: accumulate the accounted call into the per-task budget ledger
 	// (trusted work-item attribution only; no-op when the feature is off or
 	// the call was unattributed).
-	s.taskBudgetRecord(ctx, tc.WorkItemID, promptTokens, completionTokens, billed)
+	s.taskBudgetRecord(ctx, tc, promptTokens, completionTokens, billed)
 	// Shell-plane daily ledger (#779 Phase 1): admission charged the
 	// estimated input tokens (enforceShellRateLimit); completion tokens are
 	// charged here once the response finished, so the web_shell daily cap
@@ -1092,6 +1102,7 @@ func New(
 		mcpHandler:        initMCPHandler(cfg),
 		taskRegistry:      NewTaskRegistry(),
 		taskLedger:        newTaskBudgetLedgerFromConfig(cfg),
+		budgetJournal:     initBudgetJournal(cfg),
 		harness:           harness.NewManager(),
 		activeReqs:        newActiveRequests(),
 		shutdownCtx:       shutdownCtx,
@@ -1275,6 +1286,8 @@ func (s *Server) Start() error {
 	s.mux = mux // #173: batch worker loops requests back through this mux
 	// fusion-site#215: in-site feedback ingest (loopback-only, Bearer-gated).
 	mux.HandleFunc("/api/feedback", s.handleFeedback)
+	// #973: fusion-code OAuth profile endpoint (new path + legacy alias).
+	s.registerProfileRoutes(mux)
 
 	mux.HandleFunc("/v1/chat/completions", s.withMiddleware(s.handleChatCompletions))
 	// #203: dedicated K-12 BNUP streaming endpoint — forces bnup model +
@@ -1304,6 +1317,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/v1/usage/report", s.withMiddleware(s.handleUsageReport))
 	mux.HandleFunc("/v1/images/generations", s.withMiddleware(s.handleImages))
 	mux.HandleFunc("/v1/messages", s.withMiddleware(s.handleAnthropicMessages))
+	mux.HandleFunc("/v1/responses", s.withMiddleware(s.handleResponses))
 	// #116 resumable SSE: replay endpoint for the local MLX path. Prefix-matched
 	// (/v1/messages/{stream_id}/events); path parsed in handleStreamResume. Only
 	// responds when routing.stream.resume_enabled — otherwise 404.
@@ -1388,6 +1402,11 @@ func (s *Server) Start() error {
 	// with FUSION_CLIENT_KEY. No-op when service_routes is unset.
 	s.registerServiceRoutes(mux)
 
+	// #949: /factory-ai/* loopback control-plane proxy for the factory-ai
+	// daemon (settlement P7 consumer leg). No-op when factory_ai.base_url
+	// is unset (fail-closed default).
+	s.registerFactoryAIProxy(mux)
+
 	// #772: /gw/distributed/{peer}/ engine-to-engine activation-transfer
 	// proxy for pipeline-parallel clusters. No-op when distributed.peers is
 	// empty (fail-closed default — engines stay loopback-only, no routes).
@@ -1407,6 +1426,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/gateway/v1/connector/list", s.withMiddleware(s.handleConnectorList))
 	mux.HandleFunc("/gateway/v1/connector/test", s.withMiddleware(s.handleConnectorTest))
 	mux.HandleFunc("/gateway/v1/connector/", s.withMiddleware(s.handleConnectorAction))
+	mux.HandleFunc("/gateway/v1/interrupt/classify", s.withMiddleware(s.handleInterruptClassify))
 	mux.HandleFunc("/gateway/v1/connection", s.withMiddleware(s.handleConnectionList))
 	mux.HandleFunc("/gateway/v1/connection/", s.withMiddleware(s.handleConnectionCRUD))
 	mux.HandleFunc("/gateway/v1/oauth2/authorize", s.withMiddleware(s.handleOAuth2Authorize))
@@ -1521,6 +1541,7 @@ func (s *Server) Start() error {
 		// #514: try-quota admin surfaces (per-sub usage + budget overrides),
 		// admin-role gated like the orgs routes.
 		mux.HandleFunc("/admin/api/try-quota/usage", s.withAdminOnly(s.handleTryQuotaUsage))
+		mux.HandleFunc("/admin/api/try-quota/quota", s.withAdminOnly(s.handleTryQuotaQuery))
 		mux.HandleFunc("/admin/api/try-quota/budget", s.withAdminOnly(s.handleTryQuotaBudget))
 		// Governance report (LiteLLM-gap dashboard wave) — exact pattern
 		// wins over the admin handler's /admin/api/reports/ prefix.
@@ -1809,6 +1830,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.attemptJournal != nil {
 		if jerr := s.attemptJournal.Close(); jerr != nil {
 			slog.Warn("attempt journal close error", "error", jerr)
+		}
+	}
+	// #950: close the budget journal so any settlement written during the
+	// drain is fsynced before exit.
+	if s.budgetJournal != nil {
+		if jerr := s.budgetJournal.Close(); jerr != nil {
+			slog.Warn("budget journal close error", "error", jerr)
 		}
 	}
 	s.cache.Close()
@@ -2522,6 +2550,9 @@ func (s *Server) tryQuotaConfigSource() middleware.TryQuotaSettings {
 		ResetWindow:      tq.ResetWindow,
 		SoftLimitPercent: tq.SoftLimitPercent,
 		AlertWebhook:     tq.AlertWebhook,
+		GuestSecret:      tq.GuestSecret,
+		GuestBudget:      tq.GuestBudget,
+		SubBudgets:       tq.SubBudgets,
 		EmitEvent:        s.recordGovernanceEvent,
 	}
 }

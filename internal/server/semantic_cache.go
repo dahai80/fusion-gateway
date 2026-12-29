@@ -24,6 +24,7 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/cache"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
+    "github.com/fusion-gateway/fusion-gateway/internal/taskpolicy"
 )
 
 // semanticPromptCap bounds the text sent to the embedding provider. Prompts
@@ -152,10 +153,15 @@ func withExactCacheBypass(ctx context.Context) context.Context {
     return context.WithValue(ctx, exactCacheBypassKey{}, true)
 }
 
-// exactCacheBypassed reports whether the request carries the #734 bypass.
+// exactCacheBypassed reports whether the request carries the #734 bypass
+// or a V2.2.1 task-policy no_cache binding — both forbid every cache read
+// and write for the request.
 func exactCacheBypassed(ctx context.Context) bool {
-    v, _ := ctx.Value(exactCacheBypassKey{}).(bool)
-    return v
+    if v, _ := ctx.Value(exactCacheBypassKey{}).(bool); v {
+        return true
+    }
+    b, _ := ctx.Value(taskPolicyNoCacheKey{}).(taskpolicy.Binding)
+    return b.NoCache
 }
 
 // requestsExactCacheBypass reports whether the request carries the #734

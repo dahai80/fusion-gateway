@@ -308,6 +308,11 @@ func (s *Server) taskBudgetAdmit(ctx context.Context, w http.ResponseWriter, rou
     if tc.WorkItemID == "" {
         return true
     }
+    // #950: durable mode replaces the check-then-charge ledger with a
+    // fsynced reservation (reserve before forwarding, settle after).
+    if tb.Durable {
+        return s.taskBudgetAdmitDurable(ctx, w, routeReq, tc, tb)
+    }
     st := s.taskLedger.check(tc.WorkItemID, tb.MaxTokens, tb.MaxCostUSD, tb.SoftRatio)
     tenantHash := taskBudgetTenantHash(ctx)
     emitBudgetEvent := func(eventType string, state taskBudgetState) {
@@ -366,16 +371,22 @@ func (s *Server) taskBudgetAdmit(ctx context.Context, w http.ResponseWriter, rou
 
 // taskBudgetRecord accumulates one accounted call into the ledger (called
 // from recordAndCharge after the billed cost is known). No-op when the
-// feature is off or the call was unattributed.
-func (s *Server) taskBudgetRecord(ctx context.Context, workItemID string, promptTokens, completionTokens int, costUSD float64) {
-    if s.taskLedger == nil || workItemID == "" {
-        return
-    }
+// feature is off or the call was unattributed. Durable mode (#950) settles
+// the attempt's reservation with the actual usage instead.
+func (s *Server) taskBudgetRecord(ctx context.Context, tc taskContext, promptTokens, completionTokens int, costUSD float64) {
     snap := config.SnapshotFromContext(ctx)
-    if snap == nil || !snap.Config.Routing.TaskBudget.Enabled {
+    if snap == nil || !snap.Config.Routing.TaskBudget.Enabled || tc.WorkItemID == "" {
         return
     }
     tb := snap.Config.Routing.TaskBudget
+    if tb.Durable {
+        s.taskBudgetSettleDurable(ctx, tc.WorkItemID, taskBudgetAttemptKey(ctx, tc), promptTokens, completionTokens, costUSD)
+        return
+    }
+    if s.taskLedger == nil {
+        return
+    }
+    workItemID := tc.WorkItemID
     st := s.taskLedger.add(workItemID, int64(promptTokens), int64(completionTokens), costUSD, tb.MaxTokens, tb.MaxCostUSD, tb.SoftRatio)
     if st.hardEdge || st.softEdge {
         slog.Info("task budget threshold crossed post-response",

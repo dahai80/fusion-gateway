@@ -146,3 +146,35 @@ func TestValidateModels_UnknownSupplyBackendWarnsNotErrors(t *testing.T) {
         t.Fatalf("unknown supply backend must WARN not error: %v", err)
     }
 }
+
+// ---- Provider catalog (operation-task plan Task 1) ----
+// config owns the vendorDefaults half of the catalog; the union with the
+// adapter factory registry is built in internal/adapter (import cycle forbids
+// config from seeing it) and tested there.
+
+func TestCatalogEntryFieldsForKnownVendor(t *testing.T) {
+	entries := (&Config{}).VendorCatalogEntries()
+	var found *BackendCatalogEntry
+	for i := range entries {
+		if entries[i].Type == "deepseek" {
+			found = &entries[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("deepseek entry missing")
+	}
+	if found.DefaultBaseURL != vendorDefaults["deepseek"].BaseURL {
+		t.Errorf("DefaultBaseURL = %q, want %q", found.DefaultBaseURL, vendorDefaults["deepseek"].BaseURL)
+	}
+	// deepseek ListModels is a hardcoded preset stub — no remote discovery.
+	if found.Discovery != DiscoveryNone {
+		t.Errorf("Discovery = %q, want %q", found.Discovery, DiscoveryNone)
+	}
+	if found.EditableBaseURL {
+		t.Error("deepseek pins the base URL — EditableBaseURL must be false")
+	}
+	if found.Purpose == "" {
+		t.Error("Purpose must be filled for catalog entries")
+	}
+}

@@ -220,6 +220,33 @@ func TestRoleAuditColumnsAndRowMapping(t *testing.T) {
     }
 }
 
+func TestReplayCorrelationColumnsAndRowMapping(t *testing.T) {
+    columns := requestLogCopyColumns()
+    indices := make(map[string]int, len(columns))
+    for i, column := range columns {
+        indices[column] = i
+    }
+    for _, column := range []string{"replay_original_request_id", "replay_id"} {
+        if _, ok := indices[column]; !ok {
+            t.Fatalf("request-log COPY must include %s", column)
+        }
+        if !strings.Contains(schemaSQL, "ADD COLUMN IF NOT EXISTS "+column) {
+            t.Fatalf("existing installations must migrate %s", column)
+        }
+    }
+    if !strings.Contains(schemaSQL, "idx_fg_request_logs_replay_original_ts") {
+        t.Fatal("replay original request lookup must have a bounded time index")
+    }
+    entry := &persist.Entry{Log: store.RequestLog{
+        ReplayOriginalRequestID: "req-original", ReplayID: "replay-new",
+    }}
+    row := requestLogCopyRow(entry, time.Unix(1, 0), resolveRowID(entry))
+    if row[indices["replay_original_request_id"]] != "req-original" ||
+        row[indices["replay_id"]] != "replay-new" {
+        t.Fatalf("replay correlation row mapping lost evidence: %#v", row)
+    }
+}
+
 func TestRequestLogCopyRowReusesResolvedJoinID(t *testing.T) {
     entry := &persist.Entry{Log: store.RequestLog{ID: "log-42", RequestID: "request-42"}}
     id := resolveRowID(entry)

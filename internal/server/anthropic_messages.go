@@ -204,12 +204,13 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
         decision = mmDecision
     } else {
         escFailures, escLastErr, escLastClass := escalationFromReq(r)
-        routeReq := &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), Role: canaryRoleHeader(r.Header.Get("X-Agent-Role")), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r), EscalationFailures: escFailures, LastErrorCode: escLastErr, LastErrorClass: escLastClass, DeadlineMS: deadlineFromReq(r), RequestClass: requestClassFromReq(r), PrefixHash: prefixHashForText(textContent)}
+        routeReq := &router.RouteRequest{Model: antReq.Model, Text: textContent, Stream: antReq.Stream, SpaceID: adapter.SpaceIDFromContext(ctx), Role: canaryRoleHeader(r.Header.Get("X-Agent-Role")), HarnessState: harnessStateFromReq(r), TierHint: tierHintFromReq(r), Workload: workloadFromReq(r), EscalationFailures: escFailures, LastErrorCode: escLastErr, LastErrorClass: escLastClass, DeadlineMS: deadlineFromReq(r), RequestClass: requestClassFromReq(r), PrefixHash: prefixHashForText(textContent)}
         // #822: task-budget gate (soft header / hard action) before routing.
         if !s.taskBudgetAdmit(ctx, w, routeReq) {
             return
         }
         decision = s.router.Decide(ctx, routeReq)
+        stampRouteReason(ctx, decision)
         s.emitEscalationEvent(ctx, decision)
     }
 
@@ -634,6 +635,8 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         logEntry.TotalTokens = fullInput + resp.Usage.OutputTokens
         // #421: upstream prompt-cache hits (cache_read_input_tokens).
         logEntry.CachedTokens = resp.Usage.CacheReadInputTokens
+        // CE-2: distinct cache-write ledger field (see store.CacheWriteInputTokens).
+        logEntry.CacheWriteInputTokens = resp.Usage.CacheCreationInputTokens
         // #805 stage 2: warm-prefix feedback for the next turn of this session.
         s.recordWarmPrefix(ctx, req.Model, resp.Usage.CacheReadInputTokens)
         // Plan §5.2 non-stream: the aggregated wait IS the first token.
@@ -858,6 +861,8 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         logEntry.OutputTokens = usageOutput
         logEntry.TotalTokens = fullInput + usageOutput
         logEntry.CachedTokens = usageCached
+        // CE-2: distinct cache-write ledger field (see store.CacheWriteInputTokens).
+        logEntry.CacheWriteInputTokens = usageCacheCreation
         // #805 stage 2: warm-prefix feedback for the next turn of this session.
         s.recordWarmPrefix(ctx, req.Model, usageCached)
     }

@@ -1,8 +1,12 @@
 import { useState, useEffect, useCallback } from "react";
 import { Card, Typography, Select, Input, Table, Tag, Button, Popconfirm, message } from "antd";
-import { Link } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import client from "../../api/client";
 import { isUnavailable, UnavailableAlert } from "./shared";
+import InvestigationBar from "./InvestigationBar";
+import { useInvestigationState } from "./useInvestigationState";
+import FindingEvidence, { type FindingEvidenceData } from "./FindingEvidence";
+import { investigationQueryParams } from "./investigation";
 
 const { Title } = Typography;
 
@@ -11,7 +15,7 @@ interface Finding {
     generated_at: string;
     rule: string;
     scope: Record<string, unknown>;
-    evidence: Record<string, unknown>;
+    evidence: FindingEvidenceData;
     action: Record<string, unknown>;
     status: string;
     applied_at?: string;
@@ -25,10 +29,12 @@ export default function Optimize() {
     const [rows, setRows] = useState<Finding[]>([]);
     const [status, setStatus] = useState("new");
     const [rule, setRule] = useState("");
+    const location = useLocation();
+    const investigation = useInvestigationState(location.search);
 
     const fetchFindings = useCallback(async () => {
         setLoading(true);
-        const params: Record<string, unknown> = {};
+        const params: Record<string, unknown> = investigationQueryParams(investigation);
         if (status) params.status = status;
         if (rule) params.rule = rule;
         try {
@@ -40,7 +46,7 @@ export default function Optimize() {
         } finally {
             setLoading(false);
         }
-    }, [status, rule]);
+    }, [status, rule, investigation]);
 
     useEffect(() => {
         fetchFindings();
@@ -94,6 +100,10 @@ export default function Optimize() {
                     />
                 </div>
             </div>
+            <InvestigationBar />
+            <Typography.Text type="secondary" style={{ display: "block", marginBottom: 16 }}>
+                Evidence links open Explorer with the finding's backend/model scope. Other finding filters (rule, status) are view-specific and do not propagate.
+            </Typography.Text>
             <Card>
                 <Table
                     dataSource={rows}
@@ -122,22 +132,8 @@ export default function Optimize() {
                             render: (v: Finding["evidence"], f: Finding) => {
                                 const model = typeof f.scope?.model === "string" ? f.scope.model : "";
                                 const backend = typeof f.scope?.backend === "string" ? f.scope.backend : "";
-                                // AC18: jump to the Explorer pre-filtered to the
-                                // finding's scope so the evidence rows are one
-                                // click away.
-                                const query = new URLSearchParams({ period: "168" });
-                                if (model) query.set("model", model);
-                                if (backend) query.set("backend", backend);
-                                return (
-                                    <>
-                                        <code style={{ fontSize: 12 }}>{JSON.stringify(v)}</code>
-                                        {(model || backend) && (
-                                            <div style={{ marginTop: 4 }}>
-                                                <Link to={`/admin/insights/explorer?${query.toString()}`}>View in Explorer →</Link>
-                                            </div>
-                                        )}
-                                    </>
-                                );
+                                const hour = typeof f.scope?.hour === "number" ? f.scope.hour : undefined;
+                                return <FindingEvidence investigation={investigation} evidence={v} scope={{ model, backend, hour }} />;
                             },
                         },
                         {
@@ -162,7 +158,7 @@ export default function Optimize() {
                                                 description="Existing entries stay as fallback. Takes effect immediately."
                                                 onConfirm={() => applyFinding(f)}
                                             >
-                                                <Button type="link" size="small">Apply</Button>
+                                                <Button type="link" size="small">Apply — Live configuration change</Button>
                                             </Popconfirm>
                                         )}
                                         <Popconfirm title="Dismiss this finding?" onConfirm={() => dismissFinding(f)}>

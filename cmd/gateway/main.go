@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -21,14 +22,18 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/correlation"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/fusevent"
+	"github.com/fusion-gateway/fusion-gateway/internal/governor"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
+	"github.com/fusion-gateway/fusion-gateway/internal/interrupt"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
 	"github.com/fusion-gateway/fusion-gateway/internal/lifecycle"
+	"github.com/fusion-gateway/fusion-gateway/internal/media"
 	"github.com/fusion-gateway/fusion-gateway/internal/observability"
 	"github.com/fusion-gateway/fusion-gateway/internal/ops"
 	"github.com/fusion-gateway/fusion-gateway/internal/persist/pg"
 	"github.com/fusion-gateway/fusion-gateway/internal/router"
 	"github.com/fusion-gateway/fusion-gateway/internal/server"
+	"github.com/fusion-gateway/fusion-gateway/internal/shm"
 	"github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
 	"github.com/fusion-gateway/fusion-gateway/internal/usagealerts"
 )
@@ -44,6 +49,29 @@ var (
 	version = "dev"
 	commit  = "unknown"
 )
+
+type persistenceStatsReader interface {
+	Stats() (int64, int64, int64)
+}
+
+type sinkPersistenceStats struct {
+	readStats func() (int64, int64, int64)
+}
+
+func newSinkPersistenceStats(sink *pg.Sink) sinkPersistenceStats {
+	if sink == nil {
+		return sinkPersistenceStats{}
+	}
+	return sinkPersistenceStats{readStats: sink.Stats}
+}
+
+func (a sinkPersistenceStats) SnapshotPersistence() insights.PersistenceSnapshot {
+	if a.readStats == nil {
+		return insights.PersistenceSnapshot{}
+	}
+	enqueued, written, dropped := a.readStats()
+	return insights.PersistenceSnapshot{Enqueued: enqueued, Written: written, Dropped: dropped}
+}
 
 // versionString (#582) is the one canonical binary identity string, used by
 // the --version flag and the startup log line. Deploy scripts assert it
@@ -116,6 +144,16 @@ func mergedPricingTable(p config.PricingConfig) map[string]config.ModelPrice {
 	}
 	slog.Info("pricing overrides applied", "overrides", len(p.Overrides), "total", len(merged))
 	return merged
+}
+
+func insightsSLOConfig(cfg config.SLOConfig) insights.SLOConfig {
+	convert := func(threshold *config.SLOThreshold) *insights.SLOThreshold {
+		if threshold == nil {
+			return nil
+		}
+		return &insights.SLOThreshold{TargetMS: threshold.TargetMS, AttainmentPct: threshold.AttainmentPct, Streaming: threshold.Streaming}
+	}
+	return insights.SLOConfig{TTFT: convert(cfg.TTFT), TPOT: convert(cfg.TPOT), EndToEnd: convert(cfg.EndToEnd)}
 }
 
 // supervisorActive reports whether fusion-supervisor (fusion-sv) owns the
@@ -459,6 +497,35 @@ func run(configPath string) error {
 	hwCollector.Start(hwCtx)
 	defer hwCollector.Stop()
 
+	// Media data plane (osagent-optim-1226.md §4): when enabled, the gateway
+	// bootstraps the anonymous fusion-shm ring and acts as epoch authority.
+	// Opt-in via FUSION_MEDIA_SHM=1; the ring is created eagerly so worker
+	// descriptors can be distributed over SCM_RIGHTS as soon as workers
+	// connect. Library path comes from FUSION_SHM_DYLIB.
+	if os.Getenv("FUSION_MEDIA_SHM") == "1" {
+		slots := 32
+		if v := os.Getenv("FUSION_MEDIA_SLOTS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				slots = n
+			}
+		}
+		stride := 8 << 20
+		if v := os.Getenv("FUSION_MEDIA_STRIDE"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				stride = n
+			}
+		}
+		mediaMgr, mediaErr := media.NewManager(media.ManagerOptions{Slots: slots, Stride: stride})
+		if mediaErr != nil {
+			return fmt.Errorf("configure media ring: %w", mediaErr)
+		}
+		if mediaErr := mediaMgr.Start(os.Getenv("FUSION_SHM_DYLIB")); mediaErr != nil {
+			return fmt.Errorf("start media ring: %w", mediaErr)
+		}
+		defer mediaMgr.Close()
+		slog.Info("media data plane enabled", "slots", slots, "stride", stride)
+	}
+
 	routerEngine := router.NewEngine(snap, hwCollector)
 
 	// D4 semantic intent layer (issue #22): wire the real fusion-router-light
@@ -533,6 +600,19 @@ func run(configPath string) error {
 	}
 
 	srv := server.New(snap, hwCollector, routerEngine, pool, tokEngine, configPath, browserHandler)
+
+    // #951: dual-layer interrupt classifier. Opt-in via interrupt.enabled;
+    // default-off leaves the classify endpoint answering 404. Sessions are
+    // registered by executors via registry.Put; the endpoint classifies
+    // utterances and pushes deduped decisions onto them. recorder_dir is
+    // passed through for per-session JSONL recording when set.
+    if snap.Config.Interrupt.Enabled {
+        reg := interrupt.NewRegistry()
+        cls := interrupt.New(interrupt.Config{})
+        srv.SetInterruptRegistry(reg, cls)
+        slog.Info("interrupt classifier enabled",
+            "recorder_dir", snap.Config.Interrupt.RecorderDir)
+    }
 	// R4 (audit): stamp build-time version/commit onto the server so /v1/status
 	// reports the running binary, not just config_version.
 	srv.SetVersion(version, commit)
@@ -575,9 +655,12 @@ func run(configPath string) error {
 			return fmt.Errorf("insights service init failed: %w", err)
 		}
 		srv.SetInsightsService(insightsSvc)
+		insightsSvc.SetBuildInfo(version, commit)
+		insightsSvc.SetPersistenceStats(newSinkPersistenceStats(sink))
 		// #564: read-time pricing for the insights aggregations, hot-reload
 		// aware (557 lesson: startup-built config features need a reload path).
 		insightsSvc.SetPricing(mergedPricingTable(snap.Config.Pricing))
+		insightsSvc.SetSLOConfig(insightsSLOConfig(snap.Config.Insights.SLO))
 		// P3b (plan §15.4): 30s hardware snapshots into fg_hw_samples, and
 		// the gateway lifecycle stamp into fg_gateway_events.
 		sink.StartHWSampler(context.Background(), hwCollector.Latest)
@@ -806,6 +889,113 @@ func run(configPath string) error {
 		slog.Info("fusion-mlx backend not configured, adapter index disabled")
 	}
 
+	// #952: MemoryGovernor. Opt-in via governor.enabled (default off): a
+	// 500ms four-tier hysteresis loop over memory pressure; on tier entry
+	// it unloads the configured fusion-mlx models (opt-in unload lists)
+	// and publishes the tier on /metrics. Zero behavior change when off.
+	if snap.Config.Governor.Enabled {
+		var unloader governor.Unloader
+		if cfg := fusionMLXBackendCfg(snap); cfg.BaseURL != "" && len(snap.Config.Governor.UnloadModelSL2)+len(snap.Config.Governor.UnloadModelSL3) > 0 {
+			unloader = &governor.MlxUnloader{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey}
+		}
+		gov := governor.New(&snap.Config.Governor, hwCollector, unloader, nil, nil)
+		govWorker := lifecycle.Start(context.Background(), "memory_governor", gov.Run)
+		bgWorkers = append(bgWorkers, govWorker)
+		slog.Info("memory governor enabled",
+			"sample_interval_ms", snap.Config.Governor.SampleIntervalMS,
+			"unload_l2", snap.Config.Governor.UnloadModelSL2,
+			"unload_l3", snap.Config.Governor.UnloadModelSL3)
+
+		// #952: LAN GPU offload. Opt-in via governor.lan_gpu (default off):
+		// a circuit breaker gates diverting planner/tts workloads at tier
+		// L2+ and grounding at tier L3 to the LAN Ubuntu GPU node. The
+		// breaker probes the node's /metrics at probe_interval_ms; 3
+		// consecutive unhealthy observations open the circuit (exp backoff),
+		// half-open canary + 2 healthy observations close it again.
+		lg := &snap.Config.Governor.LanGPU
+		if lg.Enabled {
+			probe := func(ctx context.Context) governor.LanProbeResult {
+				q, kv, err := governor.LanProbeMetrics(ctx, lg.MetricsURL)
+				return governor.LanProbeResult{QueueReqs: q, KVCacheUsage: kv, Err: err}
+			}
+			lanBreaker := governor.NewLanCircuitBreaker(lg, nil, probe)
+			lanWorker := lifecycle.Start(context.Background(), "lan_gpu_probe", func(ctx context.Context) {
+				interval := time.Duration(lg.ProbeIntervalMS) * time.Millisecond
+				if interval <= 0 {
+					interval = 2 * time.Second
+				}
+				ticker := time.NewTicker(interval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ticker.C:
+						lanBreaker.ProbeTick(ctx)
+					case <-ctx.Done():
+						return
+					}
+				}
+			})
+			bgWorkers = append(bgWorkers, lanWorker)
+			backendName := lg.BackendName
+			routerEngine.SetGovernorOffload(func(req *router.RouteRequest) *router.RouteDecision {
+				if req.Workload == "" || req.Workload == "asr" {
+					return nil
+				}
+				tier := gov.Tier()
+				l2Divert := tier >= governor.TierL2 && (req.Workload == "planner" || req.Workload == "tts")
+				l3Divert := tier >= governor.TierL3 && req.Workload == "grounding"
+				if !l2Divert && !l3Divert {
+					return nil
+				}
+				if !lanBreaker.Allowed() {
+					slog.Info("lan_gpu offload suppressed: breaker not closed",
+						"workload", req.Workload, "tier", tier.String(), "state", lanBreaker.State().String())
+					return nil
+				}
+				reason := "governor_lan_offload_l3"
+				if l2Divert {
+					reason = "governor_lan_offload_l2"
+				}
+				return &router.RouteDecision{Backend: router.Backend(backendName), Reason: reason}
+			})
+			slog.Info("lan_gpu offload enabled",
+				"backend", backendName,
+				"probe_interval_ms", lg.ProbeIntervalMS,
+				"max_queue_reqs", lg.MaxQueueReqs,
+				"max_kv_cache_usage", lg.MaxKVCacheUsage)
+		}
+	}
+
+	// #953: fusion-shm anchor. Opt-in via shm.enabled (default off): create
+	// the POSIX shm slot arena and serve the SCM_RIGHTS distributor over a
+	// Unix socket for local worker processes (Rust core + Python binding
+	// attach through the handed-out fd). Zero behavior change when off.
+	if snap.Config.Shm.Enabled {
+		geoms := []shm.RingGeometry{
+			{NumSlots: 32, SlotBytes: 8 * 1024 * 1024}, // video pool
+			{NumSlots: 128, SlotBytes: 64 * 1024},      // audio pool
+		}
+		arena, err := shm.Create(0, uint64(snap.Config.Shm.LeaseTTLMS), geoms...)
+		if err != nil {
+			slog.Error("fusion-shm arena create failed, shm disabled for this run", "error", err)
+		} else {
+			dist, err := shm.StartDistributor(snap.Config.Shm.SocketPath, arena)
+			if err != nil {
+				slog.Error("fusion-shm distributor start failed, shm disabled for this run", "error", err)
+				arena.Close()
+			} else {
+				shmWorker := lifecycle.Start(context.Background(), "fusion_shm", func(ctx context.Context) {
+					<-ctx.Done()
+					dist.Stop()
+				})
+				bgWorkers = append(bgWorkers, shmWorker)
+				slog.Info("fusion-shm anchor enabled",
+					"socket_path", snap.Config.Shm.SocketPath,
+					"lease_ttl_ms", snap.Config.Shm.LeaseTTLMS)
+			}
+		}
+	}
+
 	// Wire cluster discovery to router
 	var discovery *cluster.Discovery
 	if snap.Config.Cluster.Enabled {
@@ -912,6 +1102,7 @@ func run(configPath string) error {
 		// #564: re-apply insights pricing so price edits take effect on reload.
 		if insightsSvc != nil {
 			insightsSvc.SetPricing(mergedPricingTable(newSnap.Config.Pricing))
+			insightsSvc.SetSLOConfig(insightsSLOConfig(newSnap.Config.Insights.SLO))
 		}
 		// #453: converge the shell manifest registry's static fallback list —
 		// without this a module added to web_shell.manifests at runtime was

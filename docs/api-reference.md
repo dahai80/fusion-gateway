@@ -28,6 +28,7 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 | `POST /v1/completions` | OpenAI 兼容补全 |
 | `POST /v1/embeddings` / `POST /v1/rerank` | 向量与重排 |
 | `POST /v1/messages` | Anthropic 原生格式（自动转换） |
+| `POST /v1/responses` | OpenAI Responses API（Codex 兼容；翻译到 chat 管线，#957） |
 | `POST /v1/solve-stream` | K-12 BNUP SSE |
 | `WS /v1/realtime` | 实时语音/流会话 |
 | `POST /v1/images/generations` / `audio/transcriptions` / `audio/speech` / `moderations` | 多模态与审核 |
@@ -45,6 +46,7 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 | `GET /v1/usage/report` | key | 逐调用用量台账（`?key=&since=&until=&offset=&limit=`，自带窗口汇总与 /v1/cost 对账）；/v1/cost 与本端点均按最小权限收敛：非特权 key 只能读自己（`?key=<其它 key>` 403），master key 可读任意 key |
 | `GET /admin/api/billing/summary` | admin | #633 计费资费概览：牌价、预付套餐目录、各 key 令牌余额、账单额 vs 实际成本毛利视图 |
 | `POST /admin/api/billing/topup` | admin | #633 给 key 充值预付令牌余额（`{"key","tokens","order_ref"}`）；未知 key 拒绝 400（防隐形信用）；identity 订单面上线前为手工执行器 |
+| `GET /api/fusion_cli_profile`（别名 `/api/claude_cli_profile`） | key | #973 fusion-code OAuth profile：按 key 绑定的 team 返回 `account`/`organization` 形状；`account_uuid` 透传，缺省派生稳定伪 UUID；email 等网关无事实来源的字段不造值 |
 | `GET /v1/recommend` / `v1/analyze[-batch]` / `v1/migration-level` / `v1/convert` / `v1/quantize*` / `v1/benchmarks` | key | 模型工具面 |
 | `GET /metrics` | **master_key** | Prometheus |
 | `POST /admin/gc` / `POST /admin/config/reload` | admin JWT | 运维动作 |
@@ -60,6 +62,7 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 | `/admin/api/config/backends[/{name}]` | 后端供应商 CRUD（热生效） |
 | `/admin/api/config/models` | #709 模型路由只读视图：`models.supply` 优先级、`models.aliases`、`routing.cloud_models` 白名单、各 key 的 `allowed_models`/`allowed_backends`、合并模型目录（含来源标注）、`config_mutation_lock` 状态；写操作仅 405，key 白名单编辑走 `/admin/api/config/auth`（PUT 响应带 `warnings` 非阻断校验） |
 | `/admin/teams*` / `orgs*` / `api/try-quota/*` / `api/reports/governance` | 团队/组织/配额/治理报表 |
+| `GET /admin/api/try-quota/quota?sub=` (#999) | 余额查询：`{sub, used_in_window, window, budget, remaining}`；未知 sub 报零用量（合法新用户），缺 sub 400，无计量器 503。fusion-commerce 充值合同（`POST /admin/api/try-quota/budget` 写 free+purchased 总额）见 docs/try-quota-funnel.md |
 | `/admin/api/fine-tune/*` | MLX 微调代理 |
 | `/api/v1/keys`（+ `/ext-runner`、rotate） | key CRUD（master 门禁；用户 key 为 `fk-` 前缀，带 module×action scope） |
 | `/gateway/v1/connector/*`、`connection*`、`oauth2/authorize|callback` | 连接器与 OAuth2 |
@@ -69,6 +72,8 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 | `POST /webhooks/model-hub` | HMAC-SHA256（`X-Webhook-Signature`），非 API-key 鉴权 |
 
 ## 约定
+
+- `POST /v1/responses` (#957): deterministic translation onto the Chat Completions pipeline — attribution (`X-Fusion-Work-Item` / `X-Fusion-Attempt-Id`), task budget, DLP, allowlist and request logging apply identically. Supported request surface: `input` as string or item array (`message` / `function_call` / `function_call_output`; `reasoning` items are dropped), `instructions`, `stream`, `store:false` (stateless — `previous_response_id` returns 400), `max_output_tokens`, function tools + `tool_choice`, `text.format` → `response_format`. Streaming emits the Responses event protocol (`response.created`, `output_item.added/done`, `output_text.delta/done`, `function_call_arguments.delta/done`, `response.completed` with usage); gateway errors (402/429/403/…) pass through byte-for-byte in chat error shape.
 
 - Role requests return `X-Gateway-Model` containing the final qualified model; unknown roles return HTTP 400 `unknown_role`, exhausted candidates return HTTP 503 `role_candidates_exhausted` (#858).
 - Native JSON Schema requests are forwarded unchanged. JSON-object-only and prompt-only models receive schema instructions and gateway Draft 2020-12 validation. After invalid output, at most two provider attempts are allowed across retry, optional helper repair, and role failover. Final failure is HTTP 422 `{error:"schema_validation_failed", raw:"..."}` (#859).

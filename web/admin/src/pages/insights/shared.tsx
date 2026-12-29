@@ -20,8 +20,14 @@ export const PERIOD_OPTIONS = [
     { label: "30 Days", value: 720 },
 ];
 
-export const windowFor = (hours: number) => {
-    const to = new Date();
+export const windowFor = (hours: number, now = new Date()) => {
+    const to = now;
     const from = new Date(to.getTime() - hours * 3600 * 1000);
     return { from: from.toISOString(), to: to.toISOString() };
+};
+
+export const formatNullableMetric = (value: number | null | undefined, state: string, digits = 2): string => {
+    if (value === null || value === undefined || state === "unknown" || state === "not_collected") return "Unknown";
+    if (!Number.isFinite(value)) return "Unknown";
+    return value.toFixed(digits);
 };

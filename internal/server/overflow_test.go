@@ -247,3 +247,55 @@ func (s *Server) mustProvider(t *testing.T, name string) adapter.Provider {
     }
     return p
 }
+
+// #2144: a model pinned local by the routing.cloud_models allowlist
+// (cloud_models_allowlist_miss) must NOT overflow to cloud on local failure —
+// the A4 path must honor the same predicate as the primary route decision and
+// fail closed. Observed in the wild: qwen3.5 eval traffic was silently served
+// by glm-5 via A4 with no usage frames, poisoning downstream token accounting.
+func TestOverflow_AllowlistPinnedModelFailsClosed(t *testing.T) {
+	s, _, cloud, sink := newOverflowTestServer(t)
+	s.cfg.Config.Routing.CloudModels = []string{"other-*"}
+
+	req := overflowTestRequest()
+	decision := &router.RouteDecision{Backend: router.LocalBackend, Reason: "cloud_models_allowlist_miss"}
+	budget := tokenizer.TokenBudget{InputTokens: 100, TotalBudget: 1000}
+
+	rec := httptest.NewRecorder()
+	s.handleNonStreamChat(context.Background(), rec, s.mustProvider(t, "fusion-mlx"), req, decision, budget, time.Now(), "test")
+
+	if rec.Code == http.StatusOK {
+		t.Fatalf("allowlist-pinned model must fail closed, got 200 via cloud: %s", rec.Body.String())
+	}
+	if cloud.calls.Load() != 0 {
+		t.Fatalf("cloud provider must NOT be called for an allowlist-pinned model, got %d calls", cloud.calls.Load())
+	}
+	events := sink.recorded()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 cloud_overflow audit event, got %d", len(events))
+	}
+	if events[0].detail["reason"] != "allowlist_blocked" {
+		t.Fatalf("reason = %v, want allowlist_blocked", events[0].detail["reason"])
+	}
+}
+
+// A model that IS on the cloud_models allowlist keeps the legacy A4 behavior
+// (overflow allowed) — the pin only exists for non-allowlisted models.
+func TestOverflow_AllowlistedModelStillOverflows(t *testing.T) {
+	s, _, cloud, _ := newOverflowTestServer(t)
+	s.cfg.Config.Routing.CloudModels = []string{"test-*"}
+
+	req := overflowTestRequest()
+	decision := &router.RouteDecision{Backend: router.LocalBackend, Reason: "mode_local"}
+	budget := tokenizer.TokenBudget{InputTokens: 100, TotalBudget: 1000}
+
+	rec := httptest.NewRecorder()
+	s.handleNonStreamChat(context.Background(), rec, s.mustProvider(t, "fusion-mlx"), req, decision, budget, time.Now(), "test")
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("allowlisted model must still overflow, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cloud.calls.Load() != 1 {
+		t.Fatalf("cloud provider must be called exactly once, got %d", cloud.calls.Load())
+	}
+}

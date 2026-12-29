@@ -492,6 +492,9 @@ func (p *AnthropicProvider) setHeaders(req *http.Request) {
 
 func (p *AnthropicProvider) parseAnthropicSSE(ctx context.Context, body io.Reader, ch chan<- StreamChunk, model string) {
     var outputTokens int
+    // #956: message_start carries the authoritative prompt usage; the
+    // terminal message_delta chunk must forward it, not a zero prompt.
+    var inputTokens int
     var msgID string
     buf := make([]byte, 4096)
     var lineBuf []byte
@@ -535,6 +538,7 @@ func (p *AnthropicProvider) parseAnthropicSSE(ctx context.Context, body io.Reade
                 if event.Message != nil {
                     msgID = event.Message.ID
                     outputTokens = event.Message.Usage.OutputTokens
+                    inputTokens = event.Message.Usage.InputTokens
                 }
             case "content_block_start":
                 // #580: tool_use blocks were silently dropped — streamed
@@ -669,10 +673,17 @@ func (p *AnthropicProvider) parseAnthropicSSE(ctx context.Context, body io.Reade
                         FinishReason: &fr,
                     }},
                     Usage: &UsageResponse{
-                        PromptTokens:     0,
+                        PromptTokens:     inputTokens,
                         CompletionTokens: outputTokens,
-                        TotalTokens:      outputTokens,
+                        TotalTokens:      inputTokens + outputTokens,
                     },
+                }
+                // #956: carry the wire bytes so the relay's inline-usage
+                // capture (#915) can validate the terminal usage — a nil Raw
+                // would make captureInlineFinal fail its strict validation
+                // and drop the usage entirely.
+                if raw, err := json.Marshal(chunk); err == nil {
+                    chunk.Raw = raw
                 }
                 select {
                 case ch <- chunk:
@@ -681,6 +692,15 @@ func (p *AnthropicProvider) parseAnthropicSSE(ctx context.Context, body io.Reade
                     return
                 }
             case "message_stop":
+                // #956: surface the protocol terminal as the same [DONE]
+                // sentinel chunk the OpenAI-wire parsers emit, so the relay
+                // treats an anthropic stream end as a clean upstream
+                // completion (usage frame gating) instead of a bare EOF.
+                select {
+                case ch <- StreamChunk{Raw: json.RawMessage("[DONE]")}:
+                case <-ctx.Done():
+                    slog.Debug("anthropic sse message_stop send aborted: client canceled")
+                }
                 return
             }
         }

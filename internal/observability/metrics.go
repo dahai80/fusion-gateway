@@ -317,6 +317,7 @@ func init() {
         otelErrors,
         persistEnqueued, persistWritten, persistDropped,
         fairDispatchRejections, fairShadowDivergence, fairQueueWaiters, fairQueueOccupied,
+        governorMemoryTier,
     )
 }
 
@@ -491,6 +492,17 @@ func UpdateHardwareMetrics(
 
 func RecordCollectionError(source string) {
     hwCollectionErrors.WithLabelValues(source).Inc()
+}
+
+// governorMemoryTier publishes the #952 MemoryGovernor tier (0=L0 GREEN
+// .. 3=L3 RED). A single value gauge — consumers read the number.
+var governorMemoryTier = prometheus.NewGauge(prometheus.GaugeOpts{
+    Name: "fusion_gateway_governor_memory_tier",
+    Help: "MemoryGovernor tier (0=L0 GREEN, 1=L1 YELLOW, 2=L2 ORANGE, 3=L3 RED)",
+})
+
+func SetGovernorTier(tier int) {
+    governorMemoryTier.Set(float64(tier))
 }
 
 func UpdateConfigVersion(ver uint64) {

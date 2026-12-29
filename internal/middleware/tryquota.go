@@ -12,6 +12,9 @@ package middleware
 
 import (
     "bytes"
+    "crypto/hmac"
+    "crypto/sha256"
+    "encoding/hex"
     "encoding/json"
     "fmt"
     "log/slog"
@@ -58,6 +61,35 @@ type TryQuotaSettings struct {
     // the fg_gateway_events stream (wired from the server's persistence
     // sink). Nil = log-only; never gates the request.
     EmitEvent func(level, event string, detail map[string]any)
+    // GuestSecret is the HMAC shared secret held by trusted server-side
+    // callers (#999, fusion-site funnel). Empty = the guest plane is off and
+    // guest credentials are rejected like any other anonymous call.
+    GuestSecret string
+    // GuestBudget is the daily token budget for `anon:<uuid>` subs. 0 =
+    // anon subs fall back to the global Budget.
+    GuestBudget int
+    // SubBudgets is the static per-sub budget map (config: try_quota
+    // sub_budgets). Resolved below admin overrides, above guest/global.
+    SubBudgets map[string]int
+}
+
+// EffectiveBudget resolves the per-sub daily budget (#999): admin override >
+// static sub_budgets entry > anon guest budget > global default. Zero-valued
+// entries are skipped (they mean "unset", not "free"). SubB budgets never
+// apply to non-anon subs through the guest path — a guest sub is always
+// `anon:<uuid>`, so identity users can never be silently downgraded by a
+// guest-budget entry.
+func (s TryQuotaSettings) EffectiveBudget(sub string, override int, hasOverride bool) int {
+    if hasOverride && override > 0 {
+        return override
+    }
+    if b, ok := s.SubBudgets[sub]; ok && b > 0 {
+        return b
+    }
+    if strings.HasPrefix(sub, "anon:") && s.GuestBudget > 0 {
+        return s.GuestBudget
+    }
+    return s.Budget
 }
 
 // TryQuotaConfigSource resolves the current try_quota config (hot-reload
@@ -208,6 +240,21 @@ func TryQuota(cfgSrc TryQuotaConfigSource, meter *tryquota.Store, estimate func(
             if patIdent != nil {
                 sub = patIdent.Sub
             } else if token == "" {
+                // #999: guest credentials (HMAC-signed by a trusted
+                // server-side caller) meter the anonymous funnel. Presenting
+                // either header opts into the guest contract: both must
+                // verify or the request is rejected — a present-but-invalid
+                // guest credential never falls through to a different
+                // rejection path.
+                if gk, gs := guestCredentials(r); gk != "" || gs != "" {
+                    gsub, ok := verifyGuestKey(gk, gs, settings.GuestSecret)
+                    if !ok {
+                        slog.Info("try-quota: guest credentials rejected", "key_present", gk != "", "sig_present", gs != "")
+                        writeTryQuotaError(w, http.StatusUnauthorized, "invalid guest credentials", 0, budget, 0)
+                        return
+                    }
+                    sub = gsub
+                } else {
                 // #619: a RECOGNIZED static API key (the auth chain already
                 // validated it and stamped Principal.KeyConfig) is a machine
                 // caller — local daemons hold no identity JWT and with an
@@ -224,6 +271,7 @@ func TryQuota(cfgSrc TryQuotaConfigSource, meter *tryquota.Store, estimate func(
                         0, budget, 0)
                     return
                 }
+                }
             } else {
                 var err error
                 sub, err = verifier.Verify(token, time.Now())
@@ -235,7 +283,9 @@ func TryQuota(cfgSrc TryQuotaConfigSource, meter *tryquota.Store, estimate func(
                 }
             }
             if b, ok := meter.BudgetOverride(sub); ok {
-                budget = b
+                budget = settings.EffectiveBudget(sub, b, true)
+            } else {
+                budget = settings.EffectiveBudget(sub, 0, false)
             }
             est := estFallback
             if estimate != nil {
@@ -349,6 +399,55 @@ func postBudgetAlert(url, sub, window string, used, budget, softPct int) {
         }
         slog.Info("try-quota: budget alert webhook delivered", "status", resp.StatusCode)
     })
+}
+
+// guestCredentials extracts the #999 guest key + signature pair from the
+// dedicated guest headers. They deliberately stay separate from the identity
+// token and Authorization planes: the guest contract is signed by the
+// trusted caller's server, not by the end user.
+func guestCredentials(r *http.Request) (string, string) {
+    return strings.TrimSpace(r.Header.Get("X-Fusion-Guest-Key")),
+        strings.TrimSpace(r.Header.Get("X-Fusion-Guest-Sig"))
+}
+
+// verifyGuestKey validates the HMAC-signed guest credentials (#999). The key
+// must be exactly `anon:<uuid>` — guest subs can never collide with identity
+// or key-plane subs. The signature is hex(HMAC-SHA256(secret, key)) compared
+// in constant time. Any mismatch is a reject; the caller fail-closes.
+func verifyGuestKey(key, sig, secret string) (string, bool) {
+    if secret == "" || key == "" || sig == "" {
+        return "", false
+    }
+    if !strings.HasPrefix(key, "anon:") || !validUUID(key[len("anon:"):]) {
+        return "", false
+    }
+    mac := hmac.New(sha256.New, []byte(secret))
+    mac.Write([]byte(key))
+    want := hex.EncodeToString(mac.Sum(nil))
+    if !hmac.Equal([]byte(sig), []byte(want)) {
+        return "", false
+    }
+    return key, true
+}
+
+// validUUID checks the canonical 8-4-4-4-12 hex form (case-insensitive).
+func validUUID(s string) bool {
+    if len(s) != 36 {
+        return false
+    }
+    for i, c := range s {
+        switch i {
+        case 8, 13, 18, 23:
+            if c != '-' {
+                return false
+            }
+        default:
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // identityToken extracts the fusion-identity credential from the dedicated

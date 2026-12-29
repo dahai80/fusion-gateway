@@ -1,3 +1,19 @@
+---
+doc_id: fusion-gateway/deploy-observability
+product: fusion-gateway
+class: core
+entry: service
+doc_type: guide
+title: { zh: "可观测性部署套件", en: "Observability Deployment Kit" }
+audience: engineer
+status: draft
+version: 0.9.281
+updated: 2026-12-29
+owner: "@dahai"
+source_of_truth:
+  - deploy/observability/README.md
+---
+
 # Fusion-Gateway Observability
 
 Production monitoring stack for Fusion-Gateway. Closes the metrics → alerting
