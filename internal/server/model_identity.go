@@ -6,6 +6,7 @@ import (
     "net/http"
     "strings"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/middleware"
     "github.com/fusion-gateway/fusion-gateway/internal/router"
@@ -18,7 +19,10 @@ import (
 // traceability. No-op (Bare == input, Backend == "") when the client sent
 // a plain bare model with no alias entry.
 func (s *Server) resolveModelIdentity(raw string) config.ResolvedModel {
-    snap := s.cfg
+    return resolveModelAt(s.snapshot(), raw)
+}
+
+func resolveModelAt(snap *config.ConfigSnapshot, raw string) config.ResolvedModel {
     res := config.ResolveModel(raw, snap.Config.Backends, snap.Config.Models)
     if len(res.AliasHops) > 0 {
         slog.Info("model alias resolved",
@@ -52,6 +56,73 @@ func stampModelIdentity(r *http.Request, res config.ResolvedModel) {
         return
     }
     entry.ModelMapped = res.Requested
+}
+
+// Bind only configured keys. An absent pool entry must not turn a local pin
+// into a cloud pin or a default-engine request during a reload.
+func (s *Server) prepareLocalPin(w http.ResponseWriter, r *http.Request, req *adapter.ChatRequest, name string, backend config.BackendConfig) bool {
+    if name == "" || !adapter.IsLocalBackend(backend) {
+        return true
+    }
+    if name != "fusion-mlx" && !s.checkBackendAccess(w, r, name) {
+        return false
+    }
+    req.LocalPin = name
+    w.Header().Set("X-Cache", "BYPASS")
+    if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Cache")), "only-if-cached") {
+        writeTypedGatewayError(w, http.StatusGatewayTimeout, "cache_miss", "a local backend pin requires a fresh upstream response")
+        return false
+    }
+    return true
+}
+
+func (s *Server) localChatProvider(pin string, backend config.BackendConfig) (adapter.Provider, bool) {
+    if pin == "" {
+        return s.pool.Get("fusion-mlx")
+    }
+    return s.pool.GetLocalChat(pin, backend)
+}
+
+func chatBreaker(req *adapter.ChatRequest, decision *router.RouteDecision) router.Backend {
+    if req.LocalPin != "" && req.LocalPin != "fusion-mlx" {
+        return router.Backend("local:" + req.LocalPin)
+    }
+    return decision.Backend
+}
+
+func (s *Server) admitLocalPin(w http.ResponseWriter, req *adapter.ChatRequest) bool {
+    if req.LocalPin == "" || req.LocalPin == "fusion-mlx" {
+        return true
+    }
+    if s.router.AdmitLocalPin(req.LocalPin, s.snapshot().Config.Routing.CircuitBreaker) {
+        return true
+    }
+    writeTypedGatewayError(w, http.StatusServiceUnavailable, "local_pin_unavailable", "pinned local backend breaker open")
+    return false
+}
+
+func (s *Server) applyChatModelLock(ctx context.Context, res config.ResolvedModel, decision *router.RouteDecision, pin string) *router.RouteDecision {
+    if pin == "" {
+        return s.applyQualifiedModelLock(ctx, res, decision)
+    }
+    if decision.Rejected {
+        return decision
+    }
+    // Never undo a breaker, admission or policy diversion to satisfy a pin.
+    if decision.Backend != router.LocalBackend || s.router.CircuitBreakerState(string(router.LocalBackend)) == router.StateOpen {
+        slog.Warn("qualified local route unavailable", "backend", pin, "reason", decision.Reason)
+        return &router.RouteDecision{
+            Backend: router.LocalBackend, Reason: "qualified_local_unavailable",
+            Rejected: true, RejectStatus: http.StatusServiceUnavailable,
+            RejectDetail: `{"error":{"type":"server_error","message":"pinned local route unavailable"}}`,
+        }
+    }
+    if pin != "fusion-mlx" {
+        // A secondary engine cannot prove recovery of the default engine.
+        s.router.ReleaseProbe(string(router.LocalBackend))
+    }
+    decision.Reason = "qualified_lock:" + decision.Reason
+    return decision
 }
 
 // applyQualifiedModelLock pins the routing decision to the backend named

@@ -317,6 +317,38 @@ func TestPool_ShadowLocalEngine_RR4SlotCap(t *testing.T) {
     }
 }
 
+func TestLocalPinKeepsCanonicalEngine(t *testing.T) {
+    backend := httptest.NewServer(http.NotFoundHandler())
+    defer backend.Close()
+    for _, kind := range []string{"openai-compatible", "fusion-mlx"} {
+        p := NewPool()
+        cfg := &config.ConfigSnapshot{Config: config.DefaultConfig()}
+        cfg.Config.Backends = map[string]config.BackendConfig{
+            "fusion-mlx": {Type: kind, BaseURL: backend.URL, Enabled: true},
+            "candidate":  {Type: "fusion-mlx", BaseURL: backend.URL, Enabled: true},
+        }
+        if err := p.BuildProviders(cfg); err != nil {
+            t.Fatal(err)
+        }
+        name, engine := p.FusionMLXName()
+        candidate, _ := p.Get("candidate")
+        if name != "fusion-mlx" || engine == nil || engine == candidate || p.GetFusionMLX() != engine || p.localEngine != engine {
+            t.Fatalf("default %s lost canonical engine role to %q", kind, name)
+        }
+        bc := cfg.Config.Backends["candidate"]
+        replacement := NewFusionMLXProvider(bc, cfg.Config.Routing)
+        p.Register("fusion-mlx", replacement, bc)
+        if p.GetFusionMLX() != replacement {
+            t.Error("stale engine after registration")
+        }
+        bc.Type = "openai-compatible"
+        p.Register("unwrapped", NewOpenAICompatibleProvider("unwrapped", bc), bc)
+        if _, ok := p.GetLocalChat("unwrapped", bc); ok {
+            t.Error("accepted a pin without slot accounting")
+        }
+    }
+}
+
 func TestPool_GetFusionMLX(t *testing.T) {
     slog.Info("test Pool_GetFusionMLX")
     p := NewPool()

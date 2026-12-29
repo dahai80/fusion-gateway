@@ -445,10 +445,10 @@ type FusionMLXChatRequest struct {
 }
 
 func branchClient(client *http.Client, req *ChatRequest) *http.Client {
-    if req.LocalKVBranch == nil {
+    if req.LocalKVBranch == nil && req.LocalPin == "" {
         return client
     }
-    // Never replay local metadata to a redirect target. Do not mutate the
+    // Never replay a pinned request or local metadata to a redirect target. Do not mutate the
     // shared client: concurrent ordinary requests retain their redirect policy.
     local := *client
     local.CheckRedirect = func(*http.Request, []*http.Request) error {

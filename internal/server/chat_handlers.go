@@ -1,6 +1,7 @@
 package server
 
 import (
+    "cmp"
     "context"
     "encoding/json"
     "errors"
@@ -177,13 +178,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     roleDefinition := config.RoleConfig{}
     roleAlias := req.Model
     isRole := strings.HasPrefix(roleAlias, "role:")
-    var roleErr error
-    modelIdent, roleErr := s.resolveRole(ctx, req.Model)
-    if roleErr != nil {
-        writeRoleResolutionError(w, roleErr)
-        return
-    }
+    modelSnapshot := s.snapshot()
+    var modelIdent config.ResolvedModel
     if isRole {
+        var roleErr error
+        modelIdent, roleErr = s.resolveRole(ctx, req.Model)
+        if roleErr != nil {
+            writeRoleResolutionError(w, roleErr)
+            return
+        }
         if snap := s.snapshot(); snap != nil {
             roleDefinition = snap.Config.Roles[req.Model]
         }
@@ -193,10 +196,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
             entry.FinalModel = modelIdent.Qualified()
             entry.FallbackUsed = modelIdent.Qualified() != roleDefinition.Primary
         }
+    } else {
+        slog.Warn("direct model name is deprecated; migrate to role aliases", "model", req.Model)
+        modelIdent = resolveModelAt(modelSnapshot, req.Model)
     }
     if modelIdent.Bare != req.Model || isRole {
         req.Model = modelIdent.Bare
         stampModelIdentity(r, modelIdent)
+    }
+
+    if !isRole && !s.prepareLocalPin(w, r, &req, modelIdent.Backend, modelSnapshot.Config.Backends[modelIdent.Backend]) {
+        return
+    }
+    if req.LocalPin != "" {
+        ctx = withExactCacheBypass(ctx)
     }
 
     // #330: language-aware routing — rewrite to a loaded model declaring the
@@ -355,7 +368,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
     // §13.2: a qualified model id pins the backend deterministically
     // (engine reason preserved; cloud_models guard still outranks cloud pins).
-    decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
+    decision = s.applyChatModelLock(ctx, modelIdent, decision, req.LocalPin)
     stampRouteReceipt(ctx, w, decision)
 
     // V2.2.1: verify the actual route after selection, before any provider
@@ -387,7 +400,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // timeout latency again only to overflow on the error path. Placed before
     // checkBackendAccess so the access check runs against the actual target
     // (cloud). Cooldown 0 / never-armed = no-op, hybrid behavior unchanged.
-    if decision.Backend == router.LocalBackend {
+    if decision.Backend == router.LocalBackend && req.LocalPin == "" {
         ov := s.overflowConfig(ctx)
         if ov.Enabled && ov.Cooldown > 0 && s.overflow.cooldownActive(time.Now()) {
             // #389: a multimodal request carries the LOCAL vision model id at
@@ -464,7 +477,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     var provider adapter.Provider
     switch decision.Backend {
     case router.LocalBackend:
-        p, ok := s.pool.Get("fusion-mlx")
+        p, ok := s.localChatProvider(req.LocalPin, modelSnapshot.Config.Backends[modelIdent.Backend])
         if !ok {
             warnLocalBackendUnavailable(r, req.Model)
             http.Error(w, localBackendUnavailableBody(), http.StatusServiceUnavailable)
@@ -561,7 +574,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         req.ResponseFormat = structuredFormat
         req.Messages = appendStructuredInstruction(req.Messages, []byte(schemaText), false)
         structuredSchema = []byte(schemaText)
-        ctx = withStructuredRepairResolver(ctx, s.structuredRepairResolver, modelIdent.Qualified())
+        if req.LocalPin == "" {
+            ctx = withStructuredRepairResolver(ctx, s.structuredRepairResolver, modelIdent.Qualified())
+        }
         if req.Stream {
             slog.Warn("structured streaming rejected before provider dispatch", "model", modelIdent.Qualified())
             writeTypedGatewayError(w, http.StatusBadRequest, "structured_stream_unsupported", "json_schema streaming requires a validated buffered response; retry with stream=false")
@@ -574,7 +589,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
         provider = newRoleProvider(s, roleAlias, modelIdent, provider, decision, w)
     }
 
-    if spaceID := adapter.SpaceIDFromContext(ctx); spaceID != "" {
+    if spaceID := adapter.SpaceIDFromContext(ctx); spaceID != "" && req.LocalPin == "" {
         s.router.RecordAffinity(spaceID, provider.Name())
     }
 
@@ -587,7 +602,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
     // the derived correlation row.
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         logEntry.Model = req.Model
-        logEntry.ChannelName = provider.Name()
+        logEntry.ChannelName = cmp.Or(req.LocalPin, provider.Name())
         logEntry.ChannelType = string(decision.Backend)
     }
 
@@ -993,6 +1008,9 @@ func (s *Server) applyBnupMode(req *adapter.ChatRequest, force bool) {
 }
 
 func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, provider adapter.Provider, req *adapter.ChatRequest, decision *router.RouteDecision, budget tokenizer.TokenBudget, start time.Time) {
+    if !s.admitLocalPin(w, req) {
+        return
+    }
     // InitRequestLog reads the stream flag from the URL query only; OpenAI
     // clients put it in the JSON body. The stream handler is authoritative.
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
@@ -1004,7 +1022,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     // resumable (upstream has no cursor protocol) and fall through to the plain
     // forward loop below. The resumable handler owns its own watchdog/slot/
     // metrics, so it returns without reaching the plain path.
-    if s.streamBuffers != nil && decision.Backend == router.LocalBackend {
+    if s.streamBuffers != nil && decision.Backend == router.LocalBackend && taskIDFromContext(ctx) != "" {
         s.handleStreamChatResumable(ctx, w, provider, req, decision, budget, start)
         return
     }
@@ -1034,7 +1052,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
             // #568: the aborted request may have been the half-open probe —
             // release the slot or recovery starves until the window expires.
             if decision.Backend == router.LocalBackend {
-                s.router.ReleaseProbe(string(decision.Backend))
+                s.router.ReleaseProbe(string(chatBreaker(req, decision)))
             }
             s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, true, "client_canceled")
             return
@@ -1045,10 +1063,17 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         // a real cloud SSE stream instead of a 502. No breaker failure record
         // (would trip local + cascade) and no ERROR log (normal load-shed).
         if errors.Is(err, adapter.ErrLocalSlotFull) && decision.Backend == router.LocalBackend {
+            if req.LocalPin != "" {
+                s.router.ReleaseProbe(string(chatBreaker(req, decision)))
+                s.stampRouteInfo(ctx, req, decision, req.LocalPin)
+                s.emitHarnessPost(ctx, req.LocalPin, req.Model, budget.InputTokens, 0, false, "upstream_error")
+                writeTypedGatewayError(w, http.StatusServiceUnavailable, "local_slot_full", "pinned local backend is busy")
+                return
+            }
             slog.Info("RR4 local slot full, diverting stream chat to cloud",
                 "model", req.Model, "reason", "max_concurrent reached")
             // #568: diverted probe neither succeeds nor fails — release the slot.
-            s.router.ReleaseProbe(string(decision.Backend))
+            s.router.ReleaseProbe(string(chatBreaker(req, decision)))
             // #389: a multimodal request must not divert to the text-only
             // cloud_default — the local VLM id would be rejected upstream
             // (400 → 502). No cloud VLM configured → clear 503 instead.
@@ -1058,7 +1083,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     "model", req.Model,
                     "hint", "configure routing.multimodal.cloud_backend + cloud_model or raise routing.local_priority.max_concurrent")
                 // #568: request never reaches local — release the probe slot.
-                s.router.ReleaseProbe(string(decision.Backend))
+                s.router.ReleaseProbe(string(chatBreaker(req, decision)))
                 s.stampRouteInfo(ctx, req, decision, provider.Name())
                 s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, false, "upstream_error")
                 http.Error(w, `{"error":{"message":"local slot cap reached and the multimodal request cannot be diverted to the text-only cloud default (routing.fallback.cloud_default); configure routing.multimodal.cloud_backend + cloud_model or raise routing.local_priority.max_concurrent","type":"server_error"}}`, http.StatusServiceUnavailable)
@@ -1082,7 +1107,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         s.recordCanaryTerminal(decision, req, true, err, "")
         slog.Error("stream chat failed", "provider", provider.Name(), "error", err)
         observability.RecordRequest(string(decision.Backend), req.Model, "error")
-        s.recordOutcome(decision.Backend, decision.NodeID, false)
+        s.recordOutcome(chatBreaker(req, decision), decision.NodeID, false)
         // #301: stream-establish error on local/cluster → cloud overflow,
         // mirroring the non-stream A4 path (only establish errors — once
         // bytes flowed to the client a mid-stream failure cannot be retried
@@ -1091,7 +1116,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
         // conservatively (over-counts when cloud also fails, never
         // under-counts). Fail-closed / ceiling-reached → the local error
         // surfaces, same policy as non-stream.
-        if decision.Backend == router.LocalBackend {
+        if decision.Backend == router.LocalBackend && req.LocalPin == "" {
             ov := s.overflowConfig(ctx)
             now := time.Now()
             if !ov.Enabled {
@@ -1310,7 +1335,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                 // generating — close a half-open probe now instead of at
                 // stream completion, so a minutes-long generation cannot
                 // starve recovery.
-                s.router.ProbeFirstByte(string(decision.Backend))
+                s.router.ProbeFirstByte(string(chatBreaker(req, decision)))
             }
             if !writeChunk(chunk) {
                 endReason = "write_failed"
@@ -1501,7 +1526,7 @@ streamDone:
         // #568: client gone mid-stream — no Record* will pair with the probe
         // reservation taken at dispatch; release it so recovery is not starved.
         if decision.Backend == router.LocalBackend {
-            s.router.ReleaseProbe(string(decision.Backend))
+            s.router.ReleaseProbe(string(chatBreaker(req, decision)))
         }
         return
     }
@@ -1531,14 +1556,14 @@ streamDone:
     // keep their own branches above.
     if endReason == "watchdog_tripped" {
         observability.RecordRequest(string(decision.Backend), req.Model, "stall")
-        s.recordOutcome(decision.Backend, decision.NodeID, false)
+        s.recordOutcome(chatBreaker(req, decision), decision.NodeID, false)
     } else if !sawFinishReason && endReason == "ch_closed_no_done" {
         // Upstream closed the channel without ever emitting a terminal chunk.
         endReason = "incomplete"
         slog.Warn("stream chat closed without finish_reason, recording incomplete",
             "provider", provider.Name(), "model", req.Model, "chunks", chunkCount)
         observability.RecordRequest(string(decision.Backend), req.Model, "incomplete")
-        s.recordOutcome(decision.Backend, decision.NodeID, false)
+        s.recordOutcome(chatBreaker(req, decision), decision.NodeID, false)
         // #844: durably record the partial attempt with zero billable usage
         // and mark the context so the follow-up recordAndCharge cannot
         // settle estimated truncation as exact usage. The journal record
@@ -1548,7 +1573,7 @@ streamDone:
         ctx = context.WithValue(ctx, attemptJournalIncompleteKey{}, true)
     } else {
         observability.RecordRequest(string(decision.Backend), req.Model, "success")
-        s.recordOutcome(decision.Backend, decision.NodeID, true)
+        s.recordOutcome(chatBreaker(req, decision), decision.NodeID, true)
     }
     observability.RecordDuration(string(decision.Backend), req.Model, duration)
     observability.RecordTokens("input", string(decision.Backend), budget.InputTokens)
@@ -1557,7 +1582,7 @@ streamDone:
     // Update request log with model/channel/token details
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         logEntry.Model = req.Model
-        logEntry.ChannelName = provider.Name()
+        logEntry.ChannelName = cmp.Or(req.LocalPin, provider.Name())
         logEntry.ChannelType = string(decision.Backend)
         logEntry.InputTokens = budget.InputTokens
         logEntry.OutputTokens = outputTokens
@@ -1588,6 +1613,9 @@ streamDone:
 }
 
 func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter, provider adapter.Provider, req *adapter.ChatRequest, decision *router.RouteDecision, budget tokenizer.TokenBudget, start time.Time, tenantName string, structuredSchema ...[]byte) {
+    if !s.admitLocalPin(w, req) {
+        return
+    }
     // #734: X-Cache: bypass (bench hygiene, fusion-bench #47) — neither the
     // exact-key cache nor the semantic cache may read or store for this
     // request. Leaving cacheKey empty disables every store site below; the
@@ -1825,7 +1853,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                 "provider", provider.Name(), "model", req.Model, "error", err, "ctx_err", ctx.Err())
             s.recordCanaryTerminal(decision, req, false, ctx.Err(), "incomplete")
             if decision.Backend == router.LocalBackend {
-                s.router.ReleaseProbe(string(decision.Backend))
+                s.router.ReleaseProbe(string(chatBreaker(req, decision)))
             }
             s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, true, "client_canceled")
             return
@@ -1841,12 +1869,12 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         if !slotFull {
             slog.Error("chat failed", "provider", provider.Name(), "error", err)
             observability.RecordRequest(string(decision.Backend), req.Model, "error")
-            s.recordOutcome(decision.Backend, decision.NodeID, false)
+            s.recordOutcome(chatBreaker(req, decision), decision.NodeID, false)
         } else {
-            slog.Info("RR4 local slot full, diverting chat to cloud",
+            slog.Info("RR4 local slot full", "local_pin", req.LocalPin,
                 "model", req.Model, "reason", "max_concurrent reached")
             // #568: diverted probe neither succeeds nor fails — release the slot.
-            s.router.ReleaseProbe(string(decision.Backend))
+            s.router.ReleaseProbe(string(chatBreaker(req, decision)))
         }
 
         // A4 fix / #301: runtime backend switch fallback — if local fails, try
@@ -1855,7 +1883,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         // surfaces, no cloud call); cost_ceiling caps the daily overflow spend
         // with an explicit error instead of a silent fallback to the broken
         // local backend; every overflow lands in fg_gateway_events.
-        if decision.Backend == router.LocalBackend && len(structuredSchema) == 0 {
+        if decision.Backend == router.LocalBackend && req.LocalPin == "" && len(structuredSchema) == 0 {
             if !slotFull {
                 s.recordCanaryTerminal(decision, req, true, err, "")
             }
@@ -2026,6 +2054,10 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             errorClass = "client_canceled"
         }
         s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, 0, abort, errorClass)
+        if slotFull && req.LocalPin != "" {
+            writeTypedGatewayError(w, http.StatusServiceUnavailable, "local_slot_full", "pinned local backend is busy")
+            return
+        }
         writeChatFailedError(ctx, w, "Chat failed", failErr)
         return
     }
@@ -2039,14 +2071,14 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "output", resp.Usage.CompletionTokens)
     }
     observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "input", budget.InputTokens)
-    s.recordOutcome(decision.Backend, decision.NodeID, true)
+    s.recordOutcome(chatBreaker(req, decision), decision.NodeID, true)
     s.recordCanaryTerminal(decision, req, true, nil, "")
     s.recordRoleLatency(config.ResolvedModel{Backend: provider.Name(), Bare: req.Model}, float64(duration)/float64(time.Millisecond))
 
     // Update request log with model/channel/token details
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         logEntry.Model = req.Model
-        logEntry.ChannelName = provider.Name()
+        logEntry.ChannelName = cmp.Or(req.LocalPin, provider.Name())
         logEntry.ChannelType = string(decision.Backend)
         logEntry.InputTokens = budget.InputTokens
         logEntry.OutputTokens = resp.Usage.CompletionTokens
@@ -2132,7 +2164,8 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     }
 
     // §13.2/§13.4: alias/qualified-id resolution (mirror /v1/chat/completions).
-    modelIdent := s.resolveModelIdentity(chatReq.Model)
+    modelSnapshot := s.snapshot()
+    modelIdent := resolveModelAt(modelSnapshot, chatReq.Model)
     if modelIdent.Bare != chatReq.Model {
         chatReq.Model = modelIdent.Bare
         stampModelIdentity(r, modelIdent)
@@ -2143,6 +2176,13 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 
     // Re-encode and forward to chat completions handler via internal call
     ctx := adapter.WithFusionHeaders(r.Context(), r)
+
+    if !s.prepareLocalPin(w, r, &chatReq, modelIdent.Backend, modelSnapshot.Config.Backends[modelIdent.Backend]) {
+        return
+    }
+    if chatReq.LocalPin != "" {
+        ctx = withExactCacheBypass(ctx)
+    }
 
     if !middleware.CheckModelAllowlist(r, chatReq.Model) {
         slog.Warn("model not allowed for this key", "model", chatReq.Model)
@@ -2195,7 +2235,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     s.emitEscalationEvent(ctx, decision)
 
     // §13.2: qualified model pin (mirror /v1/chat/completions).
-    decision = s.applyQualifiedModelLock(ctx, modelIdent, decision)
+    decision = s.applyChatModelLock(ctx, modelIdent, decision, chatReq.LocalPin)
     stampRouteReceipt(ctx, w, decision)
 
     // #199/#20: laya-guard 403 short-circuit (mirror /v1/chat/completions +
@@ -2224,7 +2264,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
     var provider adapter.Provider
     switch decision.Backend {
     case router.LocalBackend:
-        p, ok := s.pool.Get("fusion-mlx")
+        p, ok := s.localChatProvider(chatReq.LocalPin, modelSnapshot.Config.Backends[modelIdent.Backend])
         if !ok {
             warnLocalBackendUnavailable(r, chatReq.Model)
             http.Error(w, localBackendUnavailableBody(), http.StatusServiceUnavailable)
@@ -2424,7 +2464,7 @@ func (s *Server) stampRouteInfo(ctx context.Context, req *adapter.ChatRequest, d
         return
     }
     logEntry.Model = req.Model
-    logEntry.ChannelName = providerName
+    logEntry.ChannelName = cmp.Or(req.LocalPin, providerName)
     logEntry.ChannelType = string(decision.Backend)
 }
 
