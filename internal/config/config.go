@@ -2064,6 +2064,13 @@ type TokenEconomyConfig struct {
 	// leg (POST /api/wallet/consume, X-Fusion-Tenant header) — charged only
 	// when a non-whitelisted user is past the daily free budget.
 	CommerceURL string `mapstructure:"commerce_url"`
+	// CommerceToken is the fusion-commerce internal token (the commerce
+	// deployment's FUSION_COMMERCE_INTERNAL_TOKEN). Commerce's
+	// /api/wallet/consume sits behind internalAuth in mTLS mode "token"
+	// (the default) and rejects requests without
+	// "Authorization: Bearer <token>"; without this field the charge is
+	// skipped with a WARN. Empty = no Authorization header (mTLS mode only).
+	CommerceToken string `mapstructure:"commerce_token"`
 	// IntrospectTimeoutSecs bounds a single PAT introspect HTTP call
 	// (default 3). Cross-region identity replicas behind a WAN tunnel need
 	// more headroom than a same-host identity.

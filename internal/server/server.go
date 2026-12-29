@@ -633,6 +633,12 @@ func (s *Server) consumeWallet(ident *middleware.PATIdentity, entry *store.Reque
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Fusion-Tenant", tenant)
+	// Commerce /api/wallet/consume sits behind internalAuth (mTLS mode
+	// "token", the default) — present the configured internal token or the
+	// charge is rejected 401 and logged as skipped.
+	if token := strings.TrimSpace(s.cfg.Config.TokenEconomy.CommerceToken); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	// #779 phase 4: commerce wallets are keyed (tenant_id, user_sub) — without
 	// this header the charge lands on the shared tenant pool instead of the
 	// individual user's wallet.
