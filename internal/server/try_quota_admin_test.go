@@ -12,6 +12,7 @@ import (
     "testing"
     "time"
 
+    "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/tryquota"
 )
 
@@ -98,5 +99,81 @@ func TestTryQuotaBudgetHandlerNoMeter503(t *testing.T) {
     s.handleTryQuotaBudget(rec, httptest.NewRequest(http.MethodPost, "/admin/api/try-quota/budget", strings.NewReader(`{"sub":"u1","daily_budget":5}`)))
     if rec.Code != http.StatusServiceUnavailable {
         t.Fatalf("code = %d, want 503", rec.Code)
+    }
+}
+
+func TestTryQuotaQueryHandlerContract(t *testing.T) {
+    meter := tryquota.NewStore("")
+    meter.Record("u1", 120, tryquota.CallDetail{Tokens: 120}, time.Now())
+    s := &Server{tryQuotaMeter: meter, cfg: &config.ConfigSnapshot{Config: config.Config{TryQuota: config.TryQuotaConfig{DailyTokenBudget: 1000}}}}
+    rec := httptest.NewRecorder()
+    s.handleTryQuotaQuery(rec, httptest.NewRequest(http.MethodGet, "/admin/api/try-quota/quota?sub=u1", nil))
+    if rec.Code != http.StatusOK {
+        t.Fatalf("code = %d body=%q", rec.Code, rec.Body.String())
+    }
+    var out map[string]any
+    if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+        t.Fatalf("unmarshal: %v", err)
+    }
+    if out["sub"] != "u1" || out["used_in_window"].(float64) != 120 {
+        t.Fatalf("out = %+v", out)
+    }
+    if out["window"] != "daily" || out["remaining"].(float64) != 880 {
+        t.Fatalf("window/remaining = %+v (budget default 1000)", out)
+    }
+}
+
+func TestTryQuotaQueryHandlerUnknownSubZeroUsage(t *testing.T) {
+    s := &Server{tryQuotaMeter: tryquota.NewStore(""), cfg: &config.ConfigSnapshot{Config: config.Config{TryQuota: config.TryQuotaConfig{DailyTokenBudget: 1000}}}}
+    rec := httptest.NewRecorder()
+    s.handleTryQuotaQuery(rec, httptest.NewRequest(http.MethodGet, "/admin/api/try-quota/quota?sub=new-user", nil))
+    if rec.Code != http.StatusOK {
+        t.Fatalf("code = %d, want 200 (new user, not 404)", rec.Code)
+    }
+    var out map[string]any
+    _ = json.Unmarshal(rec.Body.Bytes(), &out)
+    if out["used_in_window"].(float64) != 0 || out["remaining"].(float64) != 1000 {
+        t.Fatalf("out = %+v", out)
+    }
+}
+
+func TestTryQuotaQueryHandlerGuards(t *testing.T) {
+    s := &Server{tryQuotaMeter: tryquota.NewStore("")}
+    rec := httptest.NewRecorder()
+    s.handleTryQuotaQuery(rec, httptest.NewRequest(http.MethodGet, "/admin/api/try-quota/quota", nil))
+    if rec.Code != http.StatusBadRequest {
+        t.Fatalf("missing sub: code=%d want 400", rec.Code)
+    }
+    rec = httptest.NewRecorder()
+    s.handleTryQuotaQuery(rec, httptest.NewRequest(http.MethodPost, "/admin/api/try-quota/quota?sub=u", nil))
+    if rec.Code != http.StatusMethodNotAllowed {
+        t.Fatalf("method: code=%d want 405", rec.Code)
+    }
+    rec = httptest.NewRecorder()
+    (&Server{}).handleTryQuotaQuery(rec, httptest.NewRequest(http.MethodGet, "/admin/api/try-quota/quota?sub=u", nil))
+    if rec.Code != http.StatusServiceUnavailable {
+        t.Fatalf("no meter: code=%d want 503", rec.Code)
+    }
+}
+
+func TestTryQuotaQueryHandlerBudgetResolution(t *testing.T) {
+    meter := tryquota.NewStore("")
+    meter.SetBudgetOverride("u-ovr", 7000)
+    s := &Server{
+        tryQuotaMeter: meter,
+        cfg: &config.ConfigSnapshot{Config: config.Config{TryQuota: config.TryQuotaConfig{
+            DailyTokenBudget: 1000, GuestBudget: 100,
+            SubBudgets: map[string]int{"u-map": 250},
+        }}},
+    }
+    cases := map[string]int{"u-ovr": 7000, "u-map": 250}
+    for sub, want := range cases {
+        rec := httptest.NewRecorder()
+        s.handleTryQuotaQuery(rec, httptest.NewRequest(http.MethodGet, "/admin/api/try-quota/quota?sub="+sub, nil))
+        var out map[string]any
+        _ = json.Unmarshal(rec.Body.Bytes(), &out)
+        if int(out["budget"].(float64)) != want {
+            t.Fatalf("sub %s: budget = %v, want %d", sub, out["budget"], want)
+        }
     }
 }

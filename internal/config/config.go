@@ -2026,6 +2026,20 @@ type TryQuotaConfig struct {
 	// AlertWebhook (G3): URL that receives the budget.soft_limit alert JSON.
 	// Empty = log-only alerting. Delivery is best-effort, async, 5s timeout.
 	AlertWebhook string `mapstructure:"alert_webhook"`
+	// GuestSecret is the HMAC-SHA256 shared secret held by trusted
+	// server-side callers (#999, fusion-site funnel). A caller presents
+	// X-Fusion-Guest-Key: anon:<uuid> plus X-Fusion-Guest-Sig =
+	// hex(HMAC-SHA256(secret, key)); valid credentials meter under the
+	// anon:<uuid> sub. Empty = the guest plane is off (guest headers are
+	// rejected like any other anonymous call).
+	GuestSecret string `mapstructure:"guest_secret"`
+	// GuestBudget is the daily token budget for anon:<uuid> subs (#999).
+	// 0 = anon subs use daily_token_budget.
+	GuestBudget int `mapstructure:"guest_budget"`
+	// SubBudgets is the static per-sub budget map (#999): sub → daily token
+	// budget. Resolution order: admin override (POST /admin/api/try-quota/
+	// budget) > sub_budgets entry > anon guest budget > daily_token_budget.
+	SubBudgets map[string]int `mapstructure:"sub_budgets"`
 }
 
 // TokenEconomyConfig wires the personal-access-token plane (gateway#779).
