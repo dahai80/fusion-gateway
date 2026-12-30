@@ -24,11 +24,11 @@ import (
 
 	"github.com/fusion-gateway/fusion-gateway/internal/adapter"
 	"github.com/fusion-gateway/fusion-gateway/internal/admin"
-	"github.com/fusion-gateway/fusion-gateway/internal/attemptjournal"
 	adminui "github.com/fusion-gateway/fusion-gateway/internal/admin/ui"
+	"github.com/fusion-gateway/fusion-gateway/internal/attemptjournal"
 	"github.com/fusion-gateway/fusion-gateway/internal/billing"
-"github.com/fusion-gateway/fusion-gateway/internal/budgetjournal"
 	"github.com/fusion-gateway/fusion-gateway/internal/browser"
+	"github.com/fusion-gateway/fusion-gateway/internal/budgetjournal"
 	"github.com/fusion-gateway/fusion-gateway/internal/cache"
 	"github.com/fusion-gateway/fusion-gateway/internal/cluster"
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
@@ -39,12 +39,12 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/exchange"
 	"github.com/fusion-gateway/fusion-gateway/internal/filelog"
 	"github.com/fusion-gateway/fusion-gateway/internal/hardware"
-	"github.com/fusion-gateway/fusion-gateway/internal/interrupt"
 	"github.com/fusion-gateway/fusion-gateway/internal/harness"
 	"github.com/fusion-gateway/fusion-gateway/internal/httpx"
 	"github.com/fusion-gateway/fusion-gateway/internal/identity"
 	pb "github.com/fusion-gateway/fusion-gateway/internal/identity/pb"
 	"github.com/fusion-gateway/fusion-gateway/internal/insights"
+	"github.com/fusion-gateway/fusion-gateway/internal/interrupt"
 	"github.com/fusion-gateway/fusion-gateway/internal/lifecycle"
 	"github.com/fusion-gateway/fusion-gateway/internal/mcp"
 	"github.com/fusion-gateway/fusion-gateway/internal/middleware"
@@ -112,7 +112,7 @@ type Server struct {
 	// per-attempt token usage. nil when accounting.attempt_journal.enabled
 	// is false — every touchpoint is nil-safe and behavior is unchanged.
 	attemptJournal *attemptjournal.Journal
-	cache      *cache.Cache
+	cache          *cache.Cache
 	// R2: coalesces concurrent same-key non-stream chat fetches to prevent
 	// cold-key cache stampede (N misses → N upstream calls). nil-safe: the
 	// fetch path skips coalescing when this is nil (e.g. cache disabled).
@@ -222,7 +222,7 @@ type Server struct {
 	// budget enforcement. Non-nil only when routing.task_budget.durable is
 	// set at startup (journal lifecycle matches accounting.attempt_journal).
 	budgetJournal *budgetjournal.Journal
-	harness    *harness.Manager
+	harness       *harness.Manager
 	// feedbackStore is the fusion_ops.feedback ingest (fusion-site#215),
 	// wired by main.go when the ops DSN is present; nil keeps the endpoint
 	// answering 503.
@@ -1402,10 +1402,10 @@ func (s *Server) Start() error {
 	// with FUSION_CLIENT_KEY. No-op when service_routes is unset.
 	s.registerServiceRoutes(mux)
 
-	// #949: /factory-ai/* loopback control-plane proxy for the factory-ai
-	// daemon (settlement P7 consumer leg). No-op when factory_ai.base_url
+	// #949: /domain-factory/* loopback control-plane proxy for the domain-factory
+	// daemon (settlement P7 consumer leg). No-op when domain_factory.base_url
 	// is unset (fail-closed default).
-	s.registerFactoryAIProxy(mux)
+	s.registerDomainFactoryProxy(mux)
 
 	// #772: /gw/distributed/{peer}/ engine-to-engine activation-transfer
 	// proxy for pipeline-parallel clusters. No-op when distributed.peers is

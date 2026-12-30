@@ -427,8 +427,8 @@ type ShmConfig struct {
 // (the closest reliable cross-source gauge). LAN GPU offload routing lives
 // in governor.lan_gpu.
 type GovernorConfig struct {
-	Enabled         bool `mapstructure:"enabled"`
-	SampleIntervalMS int `mapstructure:"sample_interval_ms"`
+	Enabled          bool `mapstructure:"enabled"`
+	SampleIntervalMS int  `mapstructure:"sample_interval_ms"`
 	// Memory thresholds (used/total ratio) per tier line.
 	MemoryRatioL1 float64 `mapstructure:"memory_ratio_l1"`
 	MemoryRatioL2 float64 `mapstructure:"memory_ratio_l2"`
@@ -453,14 +453,14 @@ type GovernorConfig struct {
 // sustained unhealthiness opens the circuit and diverts work back to
 // cloud/local with exponential backoff on re-open attempts.
 type LanGPUConfig struct {
-	Enabled  bool   `mapstructure:"enabled"`
-	BaseURL  string `mapstructure:"base_url"`
-	APIKey   string `mapstructure:"api_key"`
-	HealthURL string `mapstructure:"health_url"`
+	Enabled    bool   `mapstructure:"enabled"`
+	BaseURL    string `mapstructure:"base_url"`
+	APIKey     string `mapstructure:"api_key"`
+	HealthURL  string `mapstructure:"health_url"`
 	MetricsURL string `mapstructure:"metrics_url"`
 	// BackendName: the backends: entry used when diverting (e.g. "lan-gpu").
 	// Empty = divert disabled even when the breaker is healthy.
-	BackendName string `mapstructure:"backend_name"`
+	BackendName     string  `mapstructure:"backend_name"`
 	MaxQueueReqs    int     `mapstructure:"max_queue_reqs"`
 	MaxKVCacheUsage float64 `mapstructure:"max_kv_cache_usage"`
 	ProbeIntervalMS int     `mapstructure:"probe_interval_ms"`
@@ -468,8 +468,8 @@ type LanGPUConfig struct {
 	CanaryMS int `mapstructure:"canary_ms"`
 	// OpenCooldownMS: initial cooldown after the breaker opens; doubles on
 	// each re-open, capped at MaxBackoffMS.
-	OpenCooldownMS       int `mapstructure:"open_cooldown_ms"`
-	MaxBackoffMS         int `mapstructure:"max_backoff_ms"`
+	OpenCooldownMS int `mapstructure:"open_cooldown_ms"`
+	MaxBackoffMS   int `mapstructure:"max_backoff_ms"`
 }
 
 type CanaryRollbackConfig struct {
@@ -1692,13 +1692,13 @@ type Config struct {
 	// FUSION_CLIENT_KEY, never sibling ports directly. Default off — no
 	// routes registered until service_routes is configured (fail-closed).
 	ServiceRoutes map[string]ServiceRouteConfig `mapstructure:"service_routes"`
-	// FactoryAI is the factory_ai.* namespace (#949, settlement P7 consumer
-	// leg): loopback TCP control plane of the factory-ai daemon, reachable
-	// through the gateway at /factory-ai/* instead of direct-dialing the
+	// DomainFactory is the domain_factory.* namespace (#949, settlement P7 consumer
+	// leg): loopback TCP control plane of the domain-factory daemon, reachable
+	// through the gateway at /domain-factory/* instead of direct-dialing the
 	// daemon port. Default off — unset base_url registers no routes
 	// (fail-closed, model-hub pattern). Non-loopback base_url is rejected by
 	// validate: loopback-only stays a daemon-side invariant.
-	FactoryAI FactoryAIConfig `mapstructure:"factory_ai"`
+	DomainFactory DomainFactoryConfig `mapstructure:"domain_factory"`
 	// Persistence is the persistence.* namespace (plan §6): PostgreSQL sink
 	// for request logs + payloads. Default off — zero behavior change.
 	Persistence PersistenceConfig `mapstructure:"persistence"`
@@ -1954,10 +1954,10 @@ type ServiceRouteConfig struct {
 	Prefix string `mapstructure:"prefix"`
 }
 
-// FactoryAIConfig wires the factory-ai loopback TCP control plane (#949).
+// DomainFactoryConfig wires the domain-factory loopback TCP control plane (#949).
 // base_url must be loopback (127.0.0.1 / ::1 / localhost) — validate rejects
 // anything else. Timeout caps upstream response headers; 0 = default (30s).
-type FactoryAIConfig struct {
+type DomainFactoryConfig struct {
 	BaseURL string        `mapstructure:"base_url"`
 	Timeout time.Duration `mapstructure:"timeout"`
 }
@@ -2941,6 +2941,9 @@ func Load(path string) (*ConfigSnapshot, error) {
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+	if err := rejectLegacyFactoryAIKey(v.AllSettings()); err != nil {
+		return nil, err
+	}
 	warnUnknownKeys(v.AllSettings())
 
 	// #363 F1: fail loud when FUSION_MLX_API_KEY disagrees with the file value
@@ -3278,15 +3281,26 @@ func ValidManifestCategory(c string) bool {
 	return false
 }
 
+// rejectLegacyFactoryAIKey fails the load loudly when a config file still
+// carries the pre-rename top-level `factory_ai:` section (the daemon repo
+// renamed to domain-factory on 2026-12-30). Silently ignoring it would leave
+// the operator with a control plane that configures nothing.
+func rejectLegacyFactoryAIKey(settings map[string]any) error {
+	if _, ok := settings["factory_ai"]; ok {
+		return fmt.Errorf("config key \"factory_ai\" was renamed to \"domain_factory\" (daemon repo dahai80/factory-ai is now dahai80/domain-factory); rename the section")
+	}
+	return nil
+}
+
 func validate(cfg *Config) error {
 	if err := validateInsightsSLO(cfg.Insights.SLO); err != nil {
 		return err
 	}
 
-	// #949: the factory-ai control plane is loopback-only by contract; the
+	// #949: the domain-factory control plane is loopback-only by contract; the
 	// gateway refuses to become the bypass to a remote daemon.
-	if u := cfg.FactoryAI.BaseURL; u != "" && !IsLoopbackBaseURL(u) {
-		return fmt.Errorf("factory_ai.base_url must be loopback (127.0.0.1/::1/localhost), got: %q", u)
+	if u := cfg.DomainFactory.BaseURL; u != "" && !IsLoopbackBaseURL(u) {
+		return fmt.Errorf("domain_factory.base_url must be loopback (127.0.0.1/::1/localhost), got: %q", u)
 	}
 	if cfg.Server.Port <= 0 || cfg.Server.Port > 65535 {
 		return fmt.Errorf("invalid server port: %d", cfg.Server.Port)
