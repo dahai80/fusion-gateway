@@ -42,11 +42,10 @@ func NewCollector(cfg *config.HardwareConfig) *Collector {
     // via host.docker.internal, not the in-container loopback) /metrics dialed
     // 127.0.0.1:11434 and failed every collect tick. cfg.MLXMetrics.URL is the
     // documented override (DefaultConfig seeds 127.0.0.1 for bare-metal parity).
-    if cfg != nil && cfg.MLXMetrics.URL != "" {
-        mlxMetricsURL = cfg.MLXMetrics.URL
-    }
-    if cfg != nil && cfg.MLXMetrics.APIKey != "" {
-        mlxMetricsAPIKey = cfg.MLXMetrics.APIKey
+    if cfg != nil {
+        // #1008: single guarded write path — hot-reload reuses the same
+        // updater, so the collect loop never races a torn read.
+        UpdateMLXMetricsConfig(cfg.MLXMetrics.URL, cfg.MLXMetrics.APIKey)
     }
     return &Collector{
         cfg: cfg,

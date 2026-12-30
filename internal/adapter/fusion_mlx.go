@@ -12,6 +12,7 @@ import (
     "net/url"
     "sort"
     "strings"
+    "sync"
     "sync/atomic"
     "time"
     "unicode/utf8"
@@ -48,6 +49,73 @@ type FusionMLXProvider struct {
     gcPending        atomic.Bool
     reverseProxy     *httputil.ReverseProxy
     reverseProxyOnce atomic.Bool
+
+    // #1008: auth-failure backoff state. A 401/403 from the engine during
+    // model refresh is config drift (key mismatch), not a transient fault —
+    // the refresh loop retries every 5s, which buried one drift under ~5k
+    // identical WARN lines a day. While the backoff window is open the
+    // provider short-circuits refresh attempts (no upstream call) and logs
+    // ONE distinct ERROR per escalation instead of a WARN per attempt.
+    authMu         sync.Mutex
+    authFails      int
+    authRetryAfter time.Time
+}
+
+// authBackoffBase is the initial backoff after the first auth failure; it
+// doubles per consecutive failure up to authBackoffMax. Package vars so
+// tests can shrink the windows.
+var (
+    authBackoffBase = 5 * time.Second
+    authBackoffMax  = 5 * time.Minute
+)
+
+// isAuthStatusError reports whether the error is an HTTP 401/403 from the
+// upstream (key mismatch / insufficient scope) rather than a transport or
+// server fault. Error strings are produced by the ListModels/Chat paths as
+// "list models returned status %d: %s".
+func isAuthStatusError(err error) bool {
+    if err == nil {
+        return false
+    }
+    s := err.Error()
+    return strings.Contains(s, "status 401") || strings.Contains(s, "status 403")
+}
+
+// authBackoffAllowed reports whether a refresh attempt may reach upstream
+// right now (backoff window closed or never armed).
+func (p *FusionMLXProvider) authBackoffAllowed() bool {
+    p.authMu.Lock()
+    defer p.authMu.Unlock()
+    return !time.Now().Before(p.authRetryAfter)
+}
+
+// recordAuthFailure escalates the backoff and emits the single distinct
+// ERROR for this window. Subsequent failures inside the window are silent.
+func (p *FusionMLXProvider) recordAuthFailure(err error) {
+    p.authMu.Lock()
+    p.authFails++
+    fails := p.authFails
+    backoff := authBackoffBase << (fails - 1)
+    if backoff > authBackoffMax || backoff <= 0 {
+        backoff = authBackoffMax
+    }
+    p.authRetryAfter = time.Now().Add(backoff)
+    p.authMu.Unlock()
+    // One loud, greppable line per escalation — the operator signal that the
+    // backend api_key no longer matches the engine (issue #1008).
+    slog.Error("backend auth rejected on model refresh (401/403) — backend api_key does not match the engine key",
+        "backend", "fusion-mlx",
+        "consecutive_failures", fails,
+        "retry_in", backoff.String(),
+        "error", err)
+}
+
+// clearAuthFailure resets the backoff state after a successful refresh.
+func (p *FusionMLXProvider) clearAuthFailure() {
+    p.authMu.Lock()
+    p.authFails = 0
+    p.authRetryAfter = time.Time{}
+    p.authMu.Unlock()
 }
 
 func NewFusionMLXProvider(backendCfg config.BackendConfig, routingCfg config.RoutingConfig) *FusionMLXProvider {
@@ -199,11 +267,21 @@ func (p *FusionMLXProvider) AcquireLocalSlot() (func(), bool) {
 // initial refresh left the router with a nil local model set for up to 60s,
 // disabling the P0.2 local-exclusive hoist and P6 availability guard.
 func (p *FusionMLXProvider) RefreshModelSet(ctx context.Context) bool {
-    models, err := p.ListModels(ctx)
-    if err != nil {
-        slog.Warn("failed to refresh model set", "error", err)
+    // #1008: short-circuit inside the auth backoff window — no upstream call,
+    // no log line (the single ERROR was already emitted on escalation).
+    if !p.authBackoffAllowed() {
         return false
     }
+    models, err := p.ListModels(ctx)
+    if err != nil {
+        if isAuthStatusError(err) {
+            p.recordAuthFailure(err)
+        } else {
+            slog.Warn("failed to refresh model set", "error", err)
+        }
+        return false
+    }
+    p.clearAuthFailure()
     // Loaded overlay (#59/#330): /v1/models lists registered models, not
     // residency — the authoritative loaded set is /health loaded_models,
     // same source the models endpoint uses. Stamped here so the stored

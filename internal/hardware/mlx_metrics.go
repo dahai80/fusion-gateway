@@ -7,6 +7,7 @@ import (
     "log/slog"
     "net/http"
     "strconv"
+    "sync"
     "strings"
     "time"
 
@@ -18,6 +19,31 @@ var mlxMetricsURL = "http://127.0.0.1:11434/metrics"
 // mlxMetricsAPIKey is the optional Bearer token sent on /metrics fetches.
 // Empty means no Authorization header (older fusion-mlx without auth).
 var mlxMetricsAPIKey = ""
+
+// mlxMetricsMu guards both vars: the collect loop reads them every tick
+// while config hot-reload may rewrite them (issue #1008 — a rotated engine
+// key used to require a gateway restart because the wiring happened only at
+// NewCollector time).
+var mlxMetricsMu sync.RWMutex
+
+// UpdateMLXMetricsConfig re-wires the /metrics fetch target and credential.
+// Called by NewCollector at startup and by the config OnReload hook. An
+// empty url keeps the current one (DefaultConfig always seeds a url); an
+// empty apiKey clears the Authorization header.
+func UpdateMLXMetricsConfig(url, apiKey string) {
+    mlxMetricsMu.Lock()
+    defer mlxMetricsMu.Unlock()
+    if url != "" {
+        mlxMetricsURL = url
+    }
+    mlxMetricsAPIKey = apiKey
+}
+
+func currentMLXMetricsTarget() (string, string) {
+    mlxMetricsMu.RLock()
+    defer mlxMetricsMu.RUnlock()
+    return mlxMetricsURL, mlxMetricsAPIKey
+}
 
 var mlxHTTPDoFn func(req *http.Request) (*http.Response, error)
 
@@ -32,15 +58,15 @@ func defaultMLXHTTPDo(req *http.Request) (*http.Response, error) {
 
 // collectMLXMetrics fetches Prometheus metrics from fusion-mlx /metrics endpoint
 func collectMLXMetrics(m *HardwareMetrics) error {
-    url := mlxMetricsURL
+    url, apiKey := currentMLXMetricsTarget()
 
     req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
     if err != nil {
         return fmt.Errorf("create mlx metrics request: %w", err)
     }
 
-    if mlxMetricsAPIKey != "" {
-        req.Header.Set("Authorization", "Bearer "+mlxMetricsAPIKey)
+    if apiKey != "" {
+        req.Header.Set("Authorization", "Bearer "+apiKey)
     }
 
     resp, err := mlxHTTPDoFn(req)
