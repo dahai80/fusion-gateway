@@ -75,13 +75,15 @@ func (c *Collector) ConfigureRouteTelemetry(cfg config.RouteTelemetryConfig, sna
     }
     if snapshotPath == "" {
         var err error
-        snapshotPath, _, err = RouteTelemetryPaths(mlxMetricsURL)
+        curURL, _ := currentMLXMetricsTarget()
+        snapshotPath, _, err = RouteTelemetryPaths(curURL)
         if err != nil {
             return err
         }
     }
     if socketPath == "" {
-        _, derivedSocketPath, err := RouteTelemetryPaths(mlxMetricsURL)
+        curURL, _ := currentMLXMetricsTarget()
+        _, derivedSocketPath, err := RouteTelemetryPaths(curURL)
         if err != nil {
             return err
         }

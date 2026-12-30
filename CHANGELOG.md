@@ -7,8 +7,8 @@ doc_type: changelog
 title: { zh: "更新日志", en: "Changelog" }
 audience: engineer
 status: draft
-version: 0.9.283
-updated: 2026-12-29
+version: 0.9.284
+updated: 2026-12-30
 owner: "@dahai"
 source_of_truth:
   - CHANGELOG.md
@@ -28,6 +28,16 @@ on tag push; this file is the maintained, human-curated counterpart.
 ### Changed
 
 - **domain-factory rename (dahai80/fusion-gateway#1011)**: the `factory_ai.*` config namespace is now `domain_factory.*` (`DomainFactoryConfig`), the control-plane proxy mount moved `/factory-ai/*` → `/domain-factory/*` (`domain_factory_proxy.go`), and `config.example.yaml` documents the `domain-factory` service route. A legacy top-level `factory_ai:` section now fails the config load loudly instead of silently configuring nothing. The domain terms `factory_ring`, `factory_gate`, `FUSION_FACTORY_API_URL`, and the shell factory dashboard/orders surfaces are intentionally unchanged.
+
+## [0.9.284] - 2026-12-30
+
+### Fixed
+
+- **Auth-drift hardening for backend model refresh (#1008, #1010)**: a 401/403 from fusion-mlx during model refresh is config drift (the backend `api_key` no longer matches the engine key), not a transient fault — but the refresh loop retried every 5s and buried one real drift under ~5k identical WARN lines a day. Auth failures now arm an exponential backoff (5s doubling to a 5m cap); inside the window the refresh short-circuits with no upstream call, and one distinct greppable ERROR is emitted per escalation instead of a WARN per attempt. A successful refresh resets the state, so a fixed key recovers without a gateway restart. Non-auth errors keep the historical probe-plus-WARN behavior.
+
+- **Startup authenticated probe per keyed backend (#1008, #1010)**: one background GET /v1/models per backend carrying an `api_key` at startup; a 401/403 is raised as a single loud ERROR naming the backend and the config key to fix, instead of surfacing later as a per-refresh WARN storm. Transport errors stay silent (upstream may still be warming), backends without a /v1/models endpoint (404) are not auth failures, keyless backends are skipped.
+
+- **`hardware.mlx_metrics.url/api_key` hot-reload (#1008, #1010)**: the /metrics fetch target and Bearer key were wired into package-level state only at collector construction — a rotated engine key kept 401-ing /metrics every collect tick until a gateway restart (observed live). The vars are now RWMutex-guarded, read through accessors, and re-wired from the config `OnReload` hook, so a rotated key takes effect on the next reload.
 
 ## [0.9.283] - 2026-12-29
 
