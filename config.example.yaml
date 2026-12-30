@@ -1185,6 +1185,14 @@ web_shell:
 # clients migrated to (#370); without it the route mounts at /svc/<name>/
 # with the prefix stripped.
 service_routes:
+  # domain-factory: the domain-factory daemon's loopback TCP control plane
+  # (dahai80/domain-factory, renamed from factory-ai 2026-12-30). Serves the
+  # same JSON-RPC surface as its UDS; /svc/domain-factory/rpc is the only
+  # off-process entry. No upstream auth: the plane trusts host-local callers.
+  # A legacy `factory-ai:` key here fails the config load (renamed).
+  domain-factory:
+    url: http://127.0.0.1:11519
+
   memory:
     url: http://127.0.0.1:11435
     upstream_auth: inject

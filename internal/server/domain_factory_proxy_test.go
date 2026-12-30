@@ -1,8 +1,8 @@
 package server
 
-// factory_ai_proxy_test.go — #949 settlement P7 consumer leg: the
-// factory-ai loopback TCP control plane (JSON-RPC 2.0 over POST, plus the
-// stage REST surface) is reachable through the gateway at /factory-ai/*
+// domain_factory_proxy_test.go — #949 settlement P7 consumer leg: the
+// domain-factory loopback TCP control plane (JSON-RPC 2.0 over POST, plus the
+// stage REST surface) is reachable through the gateway at /domain-factory/*
 // instead of direct-dialing 127.0.0.1:11519. Loopback-only stays a
 // daemon-side invariant; the gateway refuses a non-loopback base_url.
 
@@ -15,9 +15,9 @@ import (
 	"github.com/fusion-gateway/fusion-gateway/internal/config"
 )
 
-// factoryAIUpstream stands in for the factory-ai daemon control plane: it
+// domainFactoryUpstream stands in for the domain-factory daemon control plane: it
 // records the hit path and body and answers a JSON-RPC result.
-func factoryAIUpstream(t *testing.T) (*httptest.Server, *[]string, *[]string) {
+func domainFactoryUpstream(t *testing.T) (*httptest.Server, *[]string, *[]string) {
 	t.Helper()
 	pathSeen, bodySeen := &[]string{}, &[]string{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,16 +31,16 @@ func factoryAIUpstream(t *testing.T) (*httptest.Server, *[]string, *[]string) {
 	return srv, pathSeen, bodySeen
 }
 
-// Test949_RouteDisabledWhenUnset: no factory_ai.base_url — no routes
+// Test949_RouteDisabledWhenUnset: no domain_factory.base_url — no routes
 // registered (the model-hub disable-able pattern; unset = absent).
 func Test949_RouteDisabledWhenUnset(t *testing.T) {
 	s := newTestServer()
 	mux := http.NewServeMux()
-	s.registerFactoryAIProxy(mux)
+	s.registerDomainFactoryProxy(mux)
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/factory-ai/", strings.NewReader(`{}`)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/domain-factory/", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusNotFound {
-		t.Fatalf("unset factory_ai must leave the route unregistered, got status %d", rec.Code)
+		t.Fatalf("unset domain_factory must leave the route unregistered, got status %d", rec.Code)
 	}
 }
 
@@ -49,29 +49,29 @@ func Test949_RouteDisabledWhenUnset(t *testing.T) {
 // daemon's invariant and the gateway must not become the bypass.
 func Test949_NonLoopbackBaseURLRefused(t *testing.T) {
 	s := newTestServer()
-	s.cfg.Config.FactoryAI = config.FactoryAIConfig{BaseURL: "http://10.1.2.3:11519"}
+	s.cfg.Config.DomainFactory = config.DomainFactoryConfig{BaseURL: "http://10.1.2.3:11519"}
 	mux := http.NewServeMux()
-	s.registerFactoryAIProxy(mux)
+	s.registerDomainFactoryProxy(mux)
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/factory-ai/", strings.NewReader(`{}`)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/domain-factory/", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusNotFound {
-		t.Fatalf("non-loopback factory_ai.base_url must be refused (no route), got status %d", rec.Code)
+		t.Fatalf("non-loopback domain_factory.base_url must be refused (no route), got status %d", rec.Code)
 	}
 }
 
-// Test949_JSONRPCPostPassthrough: POST /factory-ai/<path> strips the mount
+// Test949_JSONRPCPostPassthrough: POST /domain-factory/<path> strips the mount
 // prefix and relays the JSON-RPC body and the upstream result both ways.
 func Test949_JSONRPCPostPassthrough(t *testing.T) {
-	srv, pathSeen, bodySeen := factoryAIUpstream(t)
+	srv, pathSeen, bodySeen := domainFactoryUpstream(t)
 	defer srv.Close()
 	s := newTestServer()
-	s.cfg.Config.FactoryAI = config.FactoryAIConfig{BaseURL: srv.URL}
+	s.cfg.Config.DomainFactory = config.DomainFactoryConfig{BaseURL: srv.URL}
 	mux := http.NewServeMux()
-	s.registerFactoryAIProxy(mux)
+	s.registerDomainFactoryProxy(mux)
 
 	body := `{"jsonrpc":"2.0","id":7,"method":"task.status","params":{"id":"t1"}}`
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/factory-ai/rpc", strings.NewReader(body)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/domain-factory/rpc", strings.NewReader(body)))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body: %s", rec.Code, rec.Body.String())
@@ -87,18 +87,18 @@ func Test949_JSONRPCPostPassthrough(t *testing.T) {
 	}
 }
 
-// Test949_StageRESTPassthrough: the stage REST surface (factory-ai PR #31,
+// Test949_StageRESTPassthrough: the stage REST surface (domain-factory PR #31,
 // POST /v1/factory/stages/{stage}) reaches the same upstream paths.
 func Test949_StageRESTPassthrough(t *testing.T) {
-	srv, pathSeen, _ := factoryAIUpstream(t)
+	srv, pathSeen, _ := domainFactoryUpstream(t)
 	defer srv.Close()
 	s := newTestServer()
-	s.cfg.Config.FactoryAI = config.FactoryAIConfig{BaseURL: srv.URL}
+	s.cfg.Config.DomainFactory = config.DomainFactoryConfig{BaseURL: srv.URL}
 	mux := http.NewServeMux()
-	s.registerFactoryAIProxy(mux)
+	s.registerDomainFactoryProxy(mux)
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/factory-ai/v1/factory/stages/build", strings.NewReader(`{}`)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/domain-factory/v1/factory/stages/build", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}

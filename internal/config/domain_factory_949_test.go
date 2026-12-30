@@ -3,23 +3,23 @@ package config
 import "testing"
 
 // Test949_FactoryAIValidateRejectsNonLoopback (#949): loopback-only is the
-// factory-ai daemon's invariant; validate refuses a remote base_url at
+// domain-factory daemon's invariant; validate refuses a remote base_url at
 // load/reload instead of letting the gateway become the bypass.
 func Test949_FactoryAIValidateRejectsNonLoopback(t *testing.T) {
 	cfg := DefaultConfig()
 	if err := validate(&cfg); err != nil {
-		t.Fatalf("unset factory_ai must validate: %v", err)
+		t.Fatalf("unset domain_factory must validate: %v", err)
 	}
-	cfg.FactoryAI = FactoryAIConfig{BaseURL: "http://127.0.0.1:11519"}
+	cfg.DomainFactory = DomainFactoryConfig{BaseURL: "http://127.0.0.1:11519"}
 	if err := validate(&cfg); err != nil {
 		t.Fatalf("loopback base_url must validate: %v", err)
 	}
-	cfg.FactoryAI = FactoryAIConfig{BaseURL: "http://localhost:11519"}
+	cfg.DomainFactory = DomainFactoryConfig{BaseURL: "http://localhost:11519"}
 	if err := validate(&cfg); err != nil {
 		t.Fatalf("localhost base_url must validate: %v", err)
 	}
 	for _, bad := range []string{"http://10.1.2.3:11519", "http://factory.internal:11519", "not-a-url"} {
-		cfg.FactoryAI = FactoryAIConfig{BaseURL: bad}
+		cfg.DomainFactory = DomainFactoryConfig{BaseURL: bad}
 		if err := validate(&cfg); err == nil {
 			t.Fatalf("base_url %q must be rejected", bad)
 		}
