@@ -2775,8 +2775,11 @@ func TestTranscriptions_ProviderNoTranscription(t *testing.T) {
     rec := httptest.NewRecorder()
     s.handleTranscriptions(rec, req)
 
-    if rec.Code != http.StatusBadRequest {
-        t.Fatalf("expected 400, got %d", rec.Code)
+    // #1012: the handler falls back to the local fusion-mlx proxy when the
+    // cloud provider lacks transcription support; with no local backend
+    // configured the fallback degrades to 503.
+    if rec.Code != http.StatusServiceUnavailable {
+        t.Fatalf("expected 503, got %d, body: %s", rec.Code, rec.Body.String())
     }
     slog.Info("TestTranscriptions_ProviderNoTranscription passed")
 }
@@ -5007,8 +5010,11 @@ func TestSpeech_ProviderNoSpeechSupport(t *testing.T) {
     rec := httptest.NewRecorder()
     s.handleSpeech(rec, req)
 
-    if rec.Code != http.StatusBadRequest {
-        t.Fatalf("expected 400, got %d", rec.Code)
+    // #1012: the handler falls back to the local fusion-mlx proxy when the
+    // cloud provider lacks speech support; with no local backend configured
+    // the fallback degrades to 503.
+    if rec.Code != http.StatusServiceUnavailable {
+        t.Fatalf("expected 503, got %d, body: %s", rec.Code, rec.Body.String())
     }
     slog.Info("TestSpeech_ProviderNoSpeechSupport passed")
 }
