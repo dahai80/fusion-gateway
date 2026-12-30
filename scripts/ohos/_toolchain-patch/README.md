@@ -1,3 +1,20 @@
+---
+doc_id: fusion-gateway/ohos-toolchain-patch
+product: fusion-gateway
+class: core
+entry: developer
+doc_type: guide
+title: { zh: "鸿蒙 musl 构建的 Go 工具链补丁", en: "Go toolchain patch for HarmonyOS musl builds" }
+audience: engineer
+status: draft
+version: 0.9.286
+updated: 2026-12-30
+owner: "@dahai"
+source_of_truth:
+  - docs/ohos.md
+  - docs/ohos_CN.md
+---
+
 # Go 1.26.12 toolchain patch for HarmonyOS (musl) c-shared builds
 
 This directory holds a byte-identical copy of the 6 files modified in the

@@ -1,3 +1,21 @@
+---
+doc_id: fusion-gateway/ohos-cn
+product: fusion-gateway
+class: core
+entry: developer
+doc_type: guide
+title: { zh: "鸿蒙 (HarmonyOS NEXT) 运行指南", en: "Running on HarmonyOS NEXT" }
+audience: engineer
+status: draft
+version: 0.9.286
+updated: 2026-12-30
+owner: "@dahai"
+source_of_truth:
+  - scripts/hap-stage.sh
+  - scripts/ohos/hap-smoke.sh
+  - config.ohos.yaml
+---
+
 # fusion-gateway 鸿蒙 (HarmonyOS NEXT) 运行指南
 
 fusion-gateway 以 debug 签名的 HAP 载体壳（`hap/fusion-gateway-shell`）方式
