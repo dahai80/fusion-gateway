@@ -64,6 +64,8 @@ go build -o fusion-gateway ./cmd/gateway
 ./fusion-gateway --config config.yaml
 ```
 
+在鸿蒙 (HarmonyOS NEXT) 设备上运行, 见 [docs/ohos_CN.md](docs/ohos_CN.md)。
+
 网关默认监听 **11432 端口**。当 `auto_start.enabled: true` 时,会在启动时自动拉起 11434 端口的 fusion-mlx,并等待其健康就绪后再开始对外服务。
 
 ### 服务生命周期 (`start.sh`,#344)

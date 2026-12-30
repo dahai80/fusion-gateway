@@ -1,0 +1,52 @@
+# Minimal HarmonyOS (鸿蒙 NEXT) device-side config.
+#
+# Modeled on config.container.yaml. Deployed next to the GOOS=linux static
+# binary produced by scripts/build-ohos.sh; scripts/ohos/start.sh points at
+# this file by default (override with FUSION_GW_CONFIG).
+#
+# HarmonyOS NEXT devices run a Linux kernel but have NO darwin IOKit, no
+# portable gopsutil data source, and no fusion-mlx engine on the device —
+# every hardware source below is explicitly disabled so the collector does
+# not log an error every tick. routing.telemetry.shm_enabled is intentionally
+# omitted: it is opt-in and defaults to false (internal/config/config.go:354),
+# so the SHM/media stack (darwin-only dlopen) never engages.
+#
+# server.host binds loopback only (port rule: bind 127.0.0.1 unless
+# documented). Port 11432 is fixed=true in architecture/port-registry.yaml.
+#
+# Device writable paths vary by sandbox; data_dir/log_file default to paths
+# next to the deployed binary. Adjust per device (docs/ohos.md).
+
+server:
+    host: "127.0.0.1"
+    port: 11432
+    auto_start:
+        enabled: false
+
+auth:
+    enabled: false      # set master_key + api_keys before exposing beyond loopback
+    master_key: ""
+    api_keys: []
+
+backends: {}            # no local fusion-mlx on the device; add remote
+                        # backends via the admin console or hot-reload config
+
+routing:
+    mode: hybrid
+
+hardware:
+    gopsutil:
+        enabled: false  # gopsutil has no HarmonyOS port — errors every tick
+    iokit:
+        enabled: false  # darwin-only IOKit/CoreFoundation GPU source
+    mlx_metrics:
+        enabled: false  # no fusion-mlx engine on the device
+    swap:
+        page_rate_sampling: false
+
+store:
+    backend: "memory"
+    data_dir: "./data"  # adjust to a device-writable path if the deploy dir is read-only
+
+observability:
+    log_file: "./logs/gateway.log"

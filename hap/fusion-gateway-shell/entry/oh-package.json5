@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "fusion-gateway carrier shell entry module",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libgateway_spawn.so": "file:./src/main/cpp/types/libgateway_spawn"
+  }
+}

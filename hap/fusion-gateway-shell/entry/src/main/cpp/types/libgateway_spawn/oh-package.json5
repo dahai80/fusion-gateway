@@ -1,0 +1,6 @@
+{
+  "name": "libgateway_spawn",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Native spawn helper for the gateway binary"
+}

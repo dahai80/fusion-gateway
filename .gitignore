@@ -4,6 +4,7 @@
 /gateway
 /bin/
 /gateway.log
+/dist/
 
 # Local only
 .worktrees/
@@ -50,3 +51,21 @@ gateway.stdout.log
 fusion-shm/target/
 fusion-shm/**/*.dylib
 fusion-shm/**/*.so
+
+# Patched Go toolchain for OHOS musl bootstrap (232MB, local-only; the 6
+# patched files are captured in scripts/ohos/_toolchain-patch/)
+/.toolchain-ohos/
+
+# HAP carrier shell build artifacts
+hap/**/oh_modules/
+hap/**/.sign/
+# DevEco-generated signing config: contains encrypted key/store passwords
+# (see build-profile.json5.example for the sanitized shape)
+hap/**/build-profile.json5
+# 36MB c-shared payload — rebuilt by scripts/hap-stage.sh
+hap/**/libs/arm64-v8a/libgateway.so
+hap/**/.hvigor/
+hap/**/build/
+hap/**/.cxx/
+hap/**/local.properties
+*.hap
