@@ -1,3 +1,20 @@
+---
+doc_id: fusion-gateway/task-settlement
+product: fusion-gateway
+class: core
+entry: service
+doc_type: api-reference
+title: { zh: "任务身份与用量结算", en: "Task identity and usage settlement" }
+audience: engineer
+status: draft
+version: 1.0.0
+updated: 2026-12-31
+owner: "@dahai"
+source_of_truth:
+  - internal/taskidentity/identity.go
+  - internal/server/task_context.go
+  - internal/cost/tracker.go
+---
 # Task identity and usage settlement (FP-002)
 
 ## HTTP task identity
