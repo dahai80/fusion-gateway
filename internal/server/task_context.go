@@ -6,6 +6,7 @@ import (
     "net/http"
     "strings"
     "unicode"
+    "unicode/utf8"
 
     "github.com/google/uuid"
 
@@ -73,7 +74,8 @@ func parseTaskContext(r *http.Request) taskContext {
             return ""
         }
         v := strings.TrimSpace(values[0])
-        if len(values) != 1 || v == "" || len(v) > taskHeaderMaxLen || strings.ContainsRune(v, ',') || strings.ContainsFunc(v, unicode.IsControl) {
+        if len(values) != 1 || v == "" || len(v) > taskHeaderMaxLen || (tc.versioned && !utf8.ValidString(v)) ||
+            strings.ContainsRune(v, ',') || strings.ContainsFunc(v, unicode.IsControl) {
             tc.invalid = true
             return ""
         }
@@ -178,7 +180,7 @@ func admitTaskIdentity(w http.ResponseWriter, r *http.Request, trustedKeys []str
     }
     tc := taskContextForSink(ctx, keyName, p.IsMaster, trustedKeys)
     if raw.invalid || raw.WorkItemID == "" || (raw.versioned && (raw.Schema != taskidentity.Schema ||
-        tc.OrganizationID == "" || tc.TaskID == "" || tc.AttemptID == "" || tc.IdempotencyKey == "")) {
+        tc.OrganizationID == "" || !utf8.ValidString(tc.OrganizationID) || tc.TaskID == "" || tc.AttemptID == "" || tc.IdempotencyKey == "")) {
         return reject(http.StatusBadRequest, "invalid_input", "Missing or invalid task identity")
     }
     if raw.versioned {

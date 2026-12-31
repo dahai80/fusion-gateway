@@ -617,12 +617,19 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         s.writeMessagesError(ctx, w, &streamReq, err)
         return
     }
+    observeFairOutput(ctx, resp.Usage.OutputTokens)
     if !resp.UpstreamMessageStop {
-        s.recordCanaryAnthropicTerminal(ctx, req, true, errors.New("upstream closed without message_stop"), "incomplete")
+        err := errors.New("upstream closed without message_stop")
+        s.recordCanaryAnthropicTerminal(ctx, req, true, err, "incomplete")
+        if task := taskContextFromCtx(ctx); task.accepted && task.versioned {
+            settleFairOutput(ctx, false)
+            s.releaseHarnessReservation(ctx)
+            s.writeMessagesError(ctx, w, req, err)
+            return
+        }
     } else {
         s.recordCanaryAnthropicTerminal(ctx, req, true, nil, "")
     }
-    observeFairOutput(ctx, resp.Usage.OutputTokens)
     settleFairOutput(ctx, true)
     w.Header().Set("Content-Type", "application/json")
     // #log-tokens: the aggregate response carries final usage — stamp it so
@@ -654,7 +661,8 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         nativeBackend = taskSettlementProvider(ctx, logEntry.ChannelType, logEntry.ChannelName)
     }
-    s.recordLLMAndCharge(ctx, nativeBackend, req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens)
+    settlementCtx := deferIncompleteTaskSettlement(ctx, resp.UpstreamMessageStop)
+    s.recordLLMAndCharge(settlementCtx, nativeBackend, req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens)
     _ = json.NewEncoder(w).Encode(resp)
 }
 

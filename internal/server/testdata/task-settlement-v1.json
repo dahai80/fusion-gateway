@@ -1,0 +1,35 @@
+{
+    "schema": "usage.settlement.v1",
+    "request_id": "request-41",
+    "provider": "fixture-provider",
+    "model": "fixture-model",
+    "metered_tokens": 9,
+    "raw_tokens": 12,
+    "cached_tokens": 3,
+    "generation_duration_ms": 0,
+    "abort": false,
+    "error": "",
+    "prompt_total": 10,
+    "completion_tokens": 2,
+    "trace_context": {
+        "work_item_id": "legacy-graph-7",
+        "dispatch_id": "dispatch-8",
+        "brain_mode": "fixture-mode",
+        "agent_name": "fixture-worker"
+    },
+    "task_identity": {
+        "schema": "task.identity.v1",
+        "task_id": "task-11",
+        "work_item_id": "work-item-13",
+        "organization_id": "org-17",
+        "tenant_id": "tenant-19",
+        "workspace_id": "workspace-23",
+        "project_id": "project-29",
+        "agent_id": "agent-31",
+        "session_id": "session-37",
+        "attempt_id": "attempt-39",
+        "idempotency_key": "dispatch-key-43",
+        "trace_id": "trace-47",
+        "request_id": "request-41"
+    }
+}

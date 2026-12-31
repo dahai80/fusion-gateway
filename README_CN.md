@@ -22,7 +22,7 @@ source_of_truth:
 
 Fusion-Agent Studio、Fusion-MLX、Fusion-Coder 的核心流量入口。使用 **Go** 编写,避免与 fusion-mlx 争夺 UMA 内存。
 
-> FP-002：可信服务可在对话、Messages 和 Responses 请求中声明 `task.identity.v1`。组织身份来自已认证的团队绑定；不可信任务声明在模型分发前返回 `403 denied`，缺失或无效的任务身份返回 `400 invalid_input`。普通推理及可信旧工作项标头仍受支持。用量按组织、任务/工作项和逻辑键去重，详见[契约](docs/task-settlement.md)。
+> FP-002：可信服务可在对话、Messages 和 Responses 请求中声明 `task.identity.v1`。组织身份来自已认证的团队绑定；不可信任务声明在模型分发前返回 `403 denied`，缺失或无效的任务身份返回 `400 invalid_input`。普通推理及可信旧工作项标头仍受支持。用量按组织、任务/工作项和逻辑键去重，旧版与 v1 任务预算分别累计。原生非流式 Messages 若未收到上游 `message_stop`，v1 请求返回 `502` 且不结算，完整重试仍可结算；旧版响应不变。Harness 套接字继续发送未经验证的旧版事件；v1 派生的 `post_llm` 使用隔离的投递键，旧版 `post_llm` 仅转义以保留前缀开头的请求 ID。两种映射均不改变公开请求 ID。详见[契约](docs/task-settlement.md)。
 
 ## 架构
 

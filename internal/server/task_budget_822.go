@@ -400,7 +400,9 @@ func taskBudgetKey(tc taskContext) string {
         return tc.WorkItemID
     }
     scope := fmt.Sprintf("%q/%q/%q", tc.OrganizationID, tc.TaskID, tc.WorkItemID)
-    return fmt.Sprintf("v1:%x", sha256.Sum256([]byte(scope)))
+    // Work-item headers cannot contain NUL. Reserve this namespace without
+    // remapping existing legacy balances; JSONL escapes the separator.
+    return fmt.Sprintf("\x00v1:%x", sha256.Sum256([]byte(scope)))
 }
 
 // taskBudgetTenantHash resolves the ops-event tenant hash (best-effort).

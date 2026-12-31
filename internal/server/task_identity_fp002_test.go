@@ -5,11 +5,14 @@ import (
     "encoding/json"
     "net/http"
     "net/http/httptest"
+    "os"
+    "reflect"
     "strings"
     "testing"
     "time"
 
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
+    "github.com/fusion-gateway/fusion-gateway/internal/budgetjournal"
     "github.com/fusion-gateway/fusion-gateway/internal/cache"
     "github.com/fusion-gateway/fusion-gateway/internal/config"
     "github.com/fusion-gateway/fusion-gateway/internal/cost"
@@ -50,9 +53,10 @@ func TestFP002TaskDeclarationAtHTTPBoundary(t *testing.T) {
         calls <- call
         return "pass"
     })
+    walDir := t.TempDir()
     s.harness = harness.NewManager()
     t.Cleanup(s.harness.Close)
-    if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socket, WALDir: t.TempDir()}); err != nil {
+    if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socket, WALDir: walDir}); err != nil {
         t.Fatal(err)
     }
     s.buildMiddlewareChain()
@@ -123,8 +127,18 @@ func TestFP002TaskDeclarationAtHTTPBoundary(t *testing.T) {
             if call.Params["request_id"] == "request-v1-replay" && call.Method == "post_llm" {
                 t.Fatal("v1 replay emitted a duplicate post_llm")
             }
-            if call.Params["request_id"] != "request-trusted-v1" {
-                continue
+            switch call.Method {
+            case "pre_llm":
+                if call.Params["request_id"] != "request-trusted-v1" {
+                    continue
+                }
+            case "post_llm":
+                if call.Params["tenant_id"] != "org-real" {
+                    continue
+                }
+                if call.Params["request_id"] != "gw-task-v1:190f6820b7d93f3ec663cd11abccf4edbc3b0c0d720d407dff30a2064d7a174c" {
+                    t.Errorf("unexpected v1 socket delivery ID: %v", call.Params["request_id"])
+                }
             }
             if call.Method == "pre_llm" && (call.Params["graph_id"] != "" || call.Params["session_id"] != "session-1") {
                 t.Errorf("pre_llm conflated graph/session with work item: %+v", call.Params)
@@ -149,6 +163,91 @@ func TestFP002TaskDeclarationAtHTTPBoundary(t *testing.T) {
         t.Fatalf("unexpected extra Harness call: %s, request %v", call.Method, call.Params["request_id"])
     case <-time.After(100*time.Millisecond):
     }
+}
+
+func TestFP002LegacySocketSettlementsSeparateOrganizations(t *testing.T) {
+    s := fp002SettlementServer(t)
+    s.cfg.Config.Routing.Mode = "local"
+    s.cfg.Config.Auth.APIKeys = append(s.cfg.Config.Auth.APIKeys,
+        config.AuthKeyConfig{Key: "fixture-other", Name: "other", TeamID: "org-other", Unlimited: true})
+    s.cfg.Config.Correlation.TrustedTaskKeys = append(s.cfg.Config.Correlation.TrustedTaskKeys, "other")
+    provider := &fp002Provider{mockProvider: mockProvider{name: "fusion-mlx", healthy: true}}
+    s.pool.Register("fusion-mlx", provider, config.BackendConfig{Enabled: true, Type: "fusion-mlx"})
+    events := make(chan harnessRPC863, 2)
+    socket := startHarnessPrePeer863(t, func(call harnessRPC863) any {
+        if call.Method == "post_llm" {
+            events <- call
+        }
+        return "pass"
+    })
+    walDir := t.TempDir()
+    s.harness = harness.NewManager()
+    t.Cleanup(s.harness.Close)
+    if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socket, WALDir: walDir}); err != nil {
+        t.Fatal(err)
+    }
+    s.buildMiddlewareChain()
+    handler := s.withMiddleware(s.handleChatCompletions)
+    for _, key := range []string{"fixture-worker", "fixture-other"} {
+        req := fp002ChatRequest("v1")
+        req.Header.Set("Authorization", "Bearer "+key)
+        req.Header.Set("X-Request-ID", "shared-client-id")
+        req.Header.Set("X-Fusion-Agent", "unverified-worker")
+        rec := httptest.NewRecorder()
+        handler(rec, req)
+        if rec.Code != http.StatusOK || rec.Header().Get("X-Request-ID") != "shared-client-id" {
+            t.Fatalf("public response changed: %d %v %s", rec.Code, rec.Header(), rec.Body)
+        }
+    }
+    want := map[string]string{
+        "org-real": "gw-task-v1:190f6820b7d93f3ec663cd11abccf4edbc3b0c0d720d407dff30a2064d7a174c",
+        "org-other": "gw-task-v1:031ea09b59718407c5e3057f74f84f8d55f0ccf6f7f92c5bae65481d47a4bc99",
+    }
+    for range 2 {
+        select {
+        case event := <-events:
+            organization, _ := event.Params["tenant_id"].(string)
+            if expected, ok := want[organization]; !ok || event.Params["request_id"] != expected {
+                t.Errorf("unexpected legacy socket delivery for %q: %v", organization, event.Params["request_id"])
+            }
+            if event.Params["schema"] != nil || event.Params["task_identity"] != nil {
+                t.Errorf("unexpected authenticated settlement fields on legacy socket: %+v", event.Params)
+            }
+            delete(want, organization)
+        case <-time.After(2*time.Second):
+            t.Fatal("timed out waiting for legacy settlement deliveries")
+        }
+    }
+    for _, key := range []string{"worker", "other"} {
+        rows, n := s.costTracker.Ledger(key, time.Time{}, time.Time{}, 0, 10)
+        if n != 1 || rows[0].Task == nil || rows[0].Task.RequestID != "shared-client-id" {
+            t.Fatalf("internal settlement request identity changed for %s: %+v", key, rows)
+        }
+    }
+    t.Run("legacy delivery namespace", func(t *testing.T) {
+        const v1ID = "gw-task-v1:190f6820b7d93f3ec663cd11abccf4edbc3b0c0d720d407dff30a2064d7a174c"
+        delivered := map[string]bool{v1ID: true}
+        for _, id := range []string{"ordinary-id", v1ID, "gw-legacy:" + v1ID} {
+            req := fp002ChatRequest("ordinary")
+            req.Header.Set("Authorization", "Bearer fixture-worker")
+            req.Header.Set("X-Request-ID", id)
+            rec := httptest.NewRecorder()
+            handler(rec, req)
+            if rec.Code != http.StatusOK || rec.Header().Get("X-Request-ID") != id {
+                t.Fatalf("public request ID changed: %d %v %s", rec.Code, rec.Header(), rec.Body)
+            }
+            select {
+            case event := <-events:
+                delivery, _ := event.Params["request_id"].(string)
+                if delivery == "" || delivered[delivery] || (id == "ordinary-id" && delivery != id) {
+                    t.Errorf("incompatible or shared delivery ID %q for public ID %q", delivery, id)
+                }
+                delivered[delivery] = true
+            case <-time.After(2*time.Second):
+                t.Fatal("timed out waiting for ordinary settlement delivery")
+            }
+        }
+    })
 }
 
 func fp002SettlementServer(t *testing.T) *Server {
@@ -203,22 +302,32 @@ func TestFP002TaskOrgRequiresCredentialBinding(t *testing.T) {
     }
 }
 
-func TestFP002TaskRequestIDRejectsMalformedDeclarations(t *testing.T) {
+func TestFP002TaskRejectsMalformedIdentityHeaders(t *testing.T) {
     s := fp002SettlementServer(t)
     s.cfg.Config.Routing.Mode = "local"
     provider := &fp002Provider{mockProvider: mockProvider{name: "fusion-mlx", healthy: true}}
     s.pool.Register("fusion-mlx", provider, config.BackendConfig{Enabled: true, Type: "fusion-mlx"})
     s.buildMiddlewareChain()
-    for _, values := range [][]string{{""}, {"request,other"}, {"request", "other"}, {strings.Repeat("r", 257)}} {
+    for _, tc := range []struct {
+        header string
+        values []string
+    }{
+        {"X-Request-ID", []string{""}},
+        {"X-Request-ID", []string{"request,other"}},
+        {"X-Request-ID", []string{"request", "other"}},
+        {"X-Request-ID", []string{strings.Repeat("r", 257)}},
+        {"X-Fusion-Idempotency-Key", []string{"invalid\xff"}},
+    } {
         req := fp002ChatRequest("v1")
         req.Header.Set("Authorization", "Bearer fixture-worker")
-        for _, value := range values {
-            req.Header.Add("X-Request-ID", value)
+        req.Header.Del(tc.header)
+        for _, value := range tc.values {
+            req.Header.Add(tc.header, value)
         }
         rec := httptest.NewRecorder()
         s.withMiddleware(s.handleChatCompletions)(rec, req)
         if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_input"`) {
-            t.Errorf("invalid X-Request-ID %q got status %d, body %s", values, rec.Code, rec.Body)
+            t.Errorf("invalid %s %q got status %d, body %s", tc.header, tc.values, rec.Code, rec.Body)
         }
     }
     if provider.calls != 0 {
@@ -280,7 +389,7 @@ func (p *fp002NativeStream) StreamMessages(context.Context, *adapter.AnthropicRe
 }
 
 func TestFP002TaskStreamIncompleteLeavesLogicalSettlementOpen(t *testing.T) {
-    for _, mode := range []string{"plain EOF", "plain write failure", "plain watchdog", "resumable EOF", "native EOF"} {
+    for _, mode := range []string{"plain EOF", "plain write failure", "plain watchdog", "resumable EOF", "native EOF", "native aggregate EOF"} {
         t.Run(mode, func(t *testing.T) {
             s := fp002SettlementServer(t)
             s.cfg.Config.Routing.Mode = "local"
@@ -299,16 +408,23 @@ func TestFP002TaskStreamIncompleteLeavesLogicalSettlementOpen(t *testing.T) {
             var provider adapter.Provider = chat
             handler := s.withMiddleware(s.handleChatCompletions)
             path, body := "/v1/chat/completions", `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
-            if mode == "native EOF" {
+            if strings.HasPrefix(mode, "native ") {
                 provider = native
                 handler = s.withMiddleware(s.handleAnthropicMessages)
                 path, body = "/v1/messages", `{"model":"m","stream":true,"max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`
+                if mode == "native aggregate EOF" {
+                    body = strings.Replace(body, `"stream":true`, `"stream":false`, 1)
+                }
             }
             s.pool.Register("fusion-mlx", provider, config.BackendConfig{Enabled: true, Type: "fusion-mlx"})
             for _, complete := range []bool{false, true, true} {
-                if mode == "native EOF" {
+                if provider == native {
+                    output := 1
+                    if complete {
+                        output = 3
+                    }
                     native.events = make(chan adapter.AnthropicStreamEvent, 2)
-                    native.events <- adapter.AnthropicStreamEvent{Type: "message_delta", Usage: &adapter.AnthropicUsage{InputTokens: 7, OutputTokens: 3}}
+                    native.events <- adapter.AnthropicStreamEvent{Type: "message_delta", Usage: &adapter.AnthropicUsage{InputTokens: 7, OutputTokens: output}}
                     if complete {
                         native.events <- adapter.AnthropicStreamEvent{Type: "message_stop"}
                     }
@@ -329,7 +445,11 @@ func TestFP002TaskStreamIncompleteLeavesLogicalSettlementOpen(t *testing.T) {
                     w = &failingResponseWriterGW002{header: make(http.Header)}
                 }
                 handler(w, fp002SettlementRequest(path, body))
-                if w == rec && rec.Code != http.StatusOK {
+                if !complete && mode == "native aggregate EOF" {
+                    if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "upstream closed without message_stop") {
+                        t.Errorf("incomplete aggregate must report the upstream failure: status %d, body %s", rec.Code, rec.Body)
+                    }
+                } else if w == rec && rec.Code != http.StatusOK {
                     t.Fatalf("stream failed before forwarding: status %d, body %s", rec.Code, rec.Body)
                 }
                 summary := s.costTracker.Summary()
@@ -344,44 +464,76 @@ func TestFP002TaskStreamIncompleteLeavesLogicalSettlementOpen(t *testing.T) {
     }
 }
 
+func TestFP002LegacyNativeAggregateKeepsEOFResponse(t *testing.T) {
+    s := fp002SettlementServer(t)
+    s.cfg.Config.Routing.Mode = "local"
+    native := &fp002NativeStream{
+        mockProvider: mockProvider{name: "fusion-mlx", healthy: true},
+        events: make(chan adapter.AnthropicStreamEvent, 1),
+    }
+    native.events <- adapter.AnthropicStreamEvent{Type: "message_delta", Usage: &adapter.AnthropicUsage{InputTokens: 7, OutputTokens: 1}}
+    close(native.events)
+    s.pool.Register("fusion-mlx", native, config.BackendConfig{Enabled: true, Type: "fusion-mlx"})
+    s.buildMiddlewareChain()
+    req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"m","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`))
+    req.Header = fp002ChatRequest("legacy").Header
+    req.Header.Set("Authorization", "Bearer fixture-worker")
+    rec := httptest.NewRecorder()
+    s.withMiddleware(s.handleAnthropicMessages)(rec, req)
+    var resp adapter.AnthropicResponse
+    if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != http.StatusOK || resp.StopReason != "end_turn" {
+        t.Fatalf("legacy aggregate EOF behavior changed: status %d, body %s, err %v", rec.Code, rec.Body, err)
+    }
+    if summary := s.costTracker.Summary(); summary.TotalRequests != 1 || summary.TotalTokens != 8 || summary.TaskAttributed != 1 {
+        t.Errorf("legacy partial usage settlement changed: %+v", summary)
+    }
+}
+
 func TestFP002SyntheticAuthenticatedSettlementEnvelope(t *testing.T) {
-    identity := taskidentity.Identity{
-        Schema: taskidentity.Schema, TaskID: "task-1", WorkItemID: "work-1", OrganizationID: "org-real",
-        WorkspaceID: "workspace-1", ProjectID: "project-1", AgentID: "agent-version-1", SessionID: "session-1",
-        AttemptID: "attempt-1", IdempotencyKey: "logical-1", RequestID: "request-1", TraceID: "trace-1",
+    type authenticatedTask struct {
+        taskidentity.Identity
+        TenantID string `json:"tenant_id"`
     }
     fixture := struct {
         harness.PostLLMEvent
-        Schema string `json:"schema"`
-        TaskIdentity taskidentity.Identity `json:"task_identity"`
+        Schema       string            `json:"schema"`
+        PromptTotal  int               `json:"prompt_total"`
+        TaskIdentity authenticatedTask `json:"task_identity"`
     }{
         PostLLMEvent: harness.PostLLMEvent{
-            RequestID: "request-1", TraceContext: harness.TraceContext{WorkItemID: "work-1", DispatchID: "attempt-1"},
+            RequestID: "request-41", Provider: "fixture-provider", Model: "fixture-model",
+            MeteredTokens: 9, RawTokens: 12, CachedTokens: 3, CompletionTokens: 2,
+            TraceContext: harness.TraceContext{
+                WorkItemID: "legacy-graph-7", DispatchID: "dispatch-8", BrainMode: "fixture-mode", AgentName: "fixture-worker",
+            },
         },
-        Schema: taskidentity.SettlementSchema, TaskIdentity: identity,
+        Schema: taskidentity.SettlementSchema, PromptTotal: 10,
+        TaskIdentity: authenticatedTask{
+            Identity: taskidentity.Identity{
+                Schema: taskidentity.Schema, TaskID: "task-11", WorkItemID: "work-item-13", OrganizationID: "org-17",
+                WorkspaceID: "workspace-23", ProjectID: "project-29", AgentID: "agent-31", SessionID: "session-37",
+                AttemptID: "attempt-39", IdempotencyKey: "dispatch-key-43", RequestID: "request-41", TraceID: "trace-47",
+            },
+            TenantID: "tenant-19",
+        },
     }
     data, err := json.Marshal(fixture)
     if err != nil {
         t.Fatal(err)
     }
-    var wire struct {
-        Schema string `json:"schema"`
-        RequestID string `json:"request_id"`
-        TaskIdentity map[string]string `json:"task_identity"`
-        TraceContext map[string]string `json:"trace_context"`
+    golden, err := os.ReadFile("testdata/task-settlement-v1.json")
+    if err != nil {
+        t.Fatal(err)
     }
-    want := map[string]string{
-        "schema": "task.identity.v1", "task_id": "task-1", "work_item_id": "work-1", "organization_id": "org-real",
-        "workspace_id": "workspace-1", "project_id": "project-1", "agent_id": "agent-version-1", "session_id": "session-1",
-        "attempt_id": "attempt-1", "idempotency_key": "logical-1", "request_id": "request-1", "trace_id": "trace-1",
+    var got, want map[string]any
+    if err := json.Unmarshal(data, &got); err != nil {
+        t.Fatal(err)
     }
-    if err := json.Unmarshal(data, &wire); err != nil || wire.Schema != "usage.settlement.v1" || wire.RequestID != want["request_id"] || len(wire.TaskIdentity) != len(want) || wire.TraceContext["work_item_id"] != "work-1" || wire.TraceContext["dispatch_id"] != "attempt-1" {
-        t.Fatalf("invalid future authenticated settlement envelope: %s (%v)", data, err)
+    if err := json.Unmarshal(golden, &want); err != nil {
+        t.Fatal(err)
     }
-    for key, value := range want {
-        if wire.TaskIdentity[key] != value {
-            t.Errorf("future task_identity %s = %q, want %q", key, wire.TaskIdentity[key], value)
-        }
+    if !reflect.DeepEqual(got, want) {
+        t.Fatalf("future settlement envelope differs from canonical fixture\ngot: %s\nwant: %s", data, golden)
     }
 }
 
@@ -424,9 +576,10 @@ func TestFP002SettlementUpdatesTaskBudgetOnce(t *testing.T) {
         events <- call
         return "pass"
     })
+    walDir := t.TempDir()
     s.harness = harness.NewManager()
     t.Cleanup(s.harness.Close)
-    if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socket, WALDir: t.TempDir()}); err != nil {
+    if err := s.harness.Configure(config.HarnessConfig{Enabled: true, SocketPath: socket, WALDir: walDir}); err != nil {
         t.Fatal(err)
     }
     ctx := budgetAdmitCtx(s, "budget-work", true)
@@ -456,6 +609,67 @@ func TestFP002SettlementUpdatesTaskBudgetOnce(t *testing.T) {
     }
     if summary := s.costTracker.Summary(); summary.TotalRequests != 1 || summary.TaskQuarantined != 1 {
         t.Fatalf("unexpected settlement counts: %+v", summary)
+    }
+}
+
+func TestFP002TaskBudgetNamespacesDoNotShareSpend(t *testing.T) {
+    // This is a legal legacy header and was the v1 key for the scope below.
+    const legacyID = "v1:f0d4c92fcea6264774c620e2b4b870c9ced442a58456f008471bc5d6814788b6"
+    for _, mode := range []string{"memory", "durable"} {
+        t.Run(mode, func(t *testing.T) {
+            var s *Server
+            var path string
+            if mode == "durable" {
+                s, path = durableBudgetServer(t, "reject_402")
+            } else {
+                s = budgetServer(t, "reject_402")
+            }
+            ctx := budgetAdmitCtx(s, legacyID, true)
+            s.taskBudgetRecord(ctx, taskContext{WorkItemID: legacyID, AttemptID: "legacy-attempt"}, 1000, 0, 0)
+            req := fp002ChatRequest("v1")
+            v1ctx := config.WithSnapshot(req.Context(), s.cfg)
+            v1ctx = middleware.ContextWithPrincipal(v1ctx, &middleware.Principal{
+                KeyConfig: &config.AuthKeyConfig{Name: "worker", TeamID: "org-real"}, Team: &middleware.TeamInfo{ID: "org-real"},
+            })
+            req = withTaskContext(req.WithContext(v1ctx), parseTaskContext(req))
+            admitted, tc, ok := admitTaskIdentity(httptest.NewRecorder(), req, s.cfg.Config.Correlation.TrustedTaskKeys)
+            if !ok || !s.taskBudgetAdmit(admitted.Context(), httptest.NewRecorder(), &router.RouteRequest{Model: "m"}) {
+                t.Fatal("v1 budget inherited an unrelated legacy balance")
+            }
+            s.taskBudgetRecord(admitted.Context(), tc, 50, 0, 0)
+            if mode == "durable" {
+                if err := s.budgetJournal.Close(); err != nil {
+                    t.Fatal(err)
+                }
+                // Compact after loading the prior records, then reopen and verify both balances.
+                journal, err := budgetjournal.Open(path, 1)
+                if err != nil {
+                    t.Fatal(err)
+                }
+                t.Cleanup(func() { _ = journal.Close() })
+                if err := journal.Append(budgetjournal.Record{TaskID: legacyID, AttemptID: "noop", Kind: budgetjournal.KindRelease}); err != nil {
+                    t.Fatal(err)
+                }
+                if err := journal.Close(); err != nil {
+                    t.Fatal(err)
+                }
+                reopened, err := budgetjournal.Open(path, 1<<20)
+                if err != nil {
+                    t.Fatal(err)
+                }
+                t.Cleanup(func() { _ = reopened.Close() })
+                s.budgetJournal = reopened
+                legacy, _ := reopened.Entry(legacyID)
+                versioned, _ := reopened.Entry(taskBudgetKey(tc))
+                if legacy.SettledTokens != 1000 || versioned.SettledTokens != 50 || len(versioned.Reservations) != 0 {
+                    t.Fatalf("durable replay merged or lost spend: legacy %+v, v1 %+v", legacy, versioned)
+                }
+            }
+            rec := httptest.NewRecorder()
+            if s.taskBudgetAdmit(ctx, rec, &router.RouteRequest{Model: "m"}) || rec.Code != http.StatusPaymentRequired {
+                t.Fatalf("legacy balance no longer denies admission: %d %s", rec.Code, rec.Body)
+            }
+        })
     }
 }
 

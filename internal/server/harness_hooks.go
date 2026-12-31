@@ -2,6 +2,8 @@ package server
 
 import (
     "context"
+    "crypto/sha256"
+    "encoding/json"
     "errors"
     "fmt"
     "log/slog"
@@ -140,8 +142,19 @@ func (s *Server) publishHarnessSettlement(ctx context.Context, provider, model s
     }
     task := s.trustedHarnessTask(ctx)
     _, tenantID, _ := harnessIdentity(ctx)
+    const v1Prefix = "gw-task-v1:"
+    const legacyEscapePrefix = "gw-legacy:"
+    deliveryID := requestID
+    if task.accepted && task.versioned {
+        // The legacy receiver deduplicates on request_id alone. Translate only
+        // the post_llm delivery key, never the public request ID or local usage.
+        scope, _ := json.Marshal([4]string{task.OrganizationID, task.TaskID, task.WorkItemID, task.IdempotencyKey})
+        deliveryID = fmt.Sprintf("%s%x", v1Prefix, sha256.Sum256(scope))
+    } else if strings.HasPrefix(requestID, v1Prefix) || strings.HasPrefix(requestID, legacyEscapePrefix) {
+        deliveryID = legacyEscapePrefix + requestID
+    }
     event := harness.PostLLMEvent{
-        RequestID: requestID, Provider: provider, Model: model,
+        RequestID: deliveryID, Provider: provider, Model: model,
         MeteredTokens: int64(max(promptTokens-cachedTokens, 0) + completionTokens),
         RawTokens: int64(promptTokens + completionTokens), CachedTokens: int64(cachedTokens),
         // #902 (RFC-012): explicit split + tenant for the Harness ledger.
@@ -154,7 +167,7 @@ func (s *Server) publishHarnessSettlement(ctx context.Context, provider, model s
         },
     }
     if !s.harness.PostLLM(event) {
-        slog.Warn("harness post_llm event not queued", "request_id", requestID, "abort", abort, "error", errorClass)
+        slog.Warn("harness post_llm event not queued", "request_id", requestID, "delivery_id", deliveryID, "abort", abort, "error", errorClass)
     }
     _, sessionID := task.harnessScope()
     s.harness.RecordUsage(harness.Usage{RequestID: requestID, LocalReservationID: task.reservationID,
