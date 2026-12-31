@@ -13,6 +13,7 @@ package server
 
 import (
     "context"
+    "crypto/sha256"
     "fmt"
     "log/slog"
     "net/http"
@@ -313,7 +314,7 @@ func (s *Server) taskBudgetAdmit(ctx context.Context, w http.ResponseWriter, rou
     if tb.Durable {
         return s.taskBudgetAdmitDurable(ctx, w, routeReq, tc, tb)
     }
-    st := s.taskLedger.check(tc.WorkItemID, tb.MaxTokens, tb.MaxCostUSD, tb.SoftRatio)
+    st := s.taskLedger.check(taskBudgetKey(tc), tb.MaxTokens, tb.MaxCostUSD, tb.SoftRatio)
     tenantHash := taskBudgetTenantHash(ctx)
     emitBudgetEvent := func(eventType string, state taskBudgetState) {
         if s.opsEmitter == nil {
@@ -380,18 +381,26 @@ func (s *Server) taskBudgetRecord(ctx context.Context, tc taskContext, promptTok
     }
     tb := snap.Config.Routing.TaskBudget
     if tb.Durable {
-        s.taskBudgetSettleDurable(ctx, tc.WorkItemID, taskBudgetAttemptKey(ctx, tc), promptTokens, completionTokens, costUSD)
+        s.taskBudgetSettleDurable(ctx, taskBudgetKey(tc), taskBudgetAttemptKey(ctx, tc), promptTokens, completionTokens, costUSD)
         return
     }
     if s.taskLedger == nil {
         return
     }
     workItemID := tc.WorkItemID
-    st := s.taskLedger.add(workItemID, int64(promptTokens), int64(completionTokens), costUSD, tb.MaxTokens, tb.MaxCostUSD, tb.SoftRatio)
+    st := s.taskLedger.add(taskBudgetKey(tc), int64(promptTokens), int64(completionTokens), costUSD, tb.MaxTokens, tb.MaxCostUSD, tb.SoftRatio)
     if st.hardEdge || st.softEdge {
         slog.Info("task budget threshold crossed post-response",
             "task", workItemID, "ratio", st.ratio, "hard", st.hard)
     }
+}
+
+func taskBudgetKey(tc taskContext) string {
+    if !tc.versioned {
+        return tc.WorkItemID
+    }
+    scope := fmt.Sprintf("%q/%q/%q", tc.OrganizationID, tc.TaskID, tc.WorkItemID)
+    return fmt.Sprintf("v1:%x", sha256.Sum256([]byte(scope)))
 }
 
 // taskBudgetTenantHash resolves the ops-event tenant hash (best-effort).

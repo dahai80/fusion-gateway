@@ -501,14 +501,55 @@ func (s *Server) chargeQuota(keyName, teamID string, costUSD float64) {
 // costTracker.Record-only call sites so a request actually decrements the
 // budget it consumed. ctx carries the Principal (key name + bound team).
 func (s *Server) recordLLMAndCharge(ctx context.Context, backend, model string, promptTokens, completionTokens int) {
-	s.emitHarnessPost(ctx, backend, model, promptTokens, completionTokens, false, "")
-	s.recordAndCharge(ctx, backend, model, promptTokens, completionTokens)
+    s.recordLLMOutcome(ctx, backend, model, promptTokens, completionTokens, false, "")
 }
 
-func (s *Server) recordAndCharge(ctx context.Context, backend, model string, promptTokens, completionTokens int) {
-	if s.costTracker == nil {
-		return
-	}
+func (s *Server) recordLLMOutcome(ctx context.Context, backend, model string, promptTokens, completionTokens int, abort bool, errorClass string) {
+    if s.recordAndCharge(ctx, backend, model, promptTokens, completionTokens) {
+        s.publishHarnessSettlement(ctx, backend, model, promptTokens, completionTokens, abort, errorClass)
+    } else {
+        s.releaseHarnessReservation(ctx)
+    }
+}
+
+func (s *Server) recordAndCharge(ctx context.Context, backend, model string, promptTokens, completionTokens int) bool {
+    if s.costTracker == nil {
+        return true
+    }
+    keyName, teamID, isMaster := harnessIdentity(ctx)
+    trustedKeys := []string(nil)
+    if snap := config.SnapshotFromContext(ctx); snap != nil {
+        trustedKeys = snap.Config.Correlation.TrustedTaskKeys
+        s.costTracker.SyncConfigMarkup(snap.Config.CostMarkup.Enabled, snap.Config.CostMarkup.GlobalMarkup)
+        s.costTracker.SyncConfigBilling(snap.Config.Billing.Enabled, snap.Config.Billing.ListPricePer1KTokensUSD)
+    }
+    if p := middleware.PrincipalFromContext(ctx); p == nil || p.Team == nil {
+        // Harness falls back to the key name, but quota deductions require an actual team.
+        teamID = ""
+    }
+    tc := taskContextForSink(ctx, keyName, isMaster, trustedKeys)
+    task := tc.toCostTask()
+    cachedTokens := 0
+    entry := middleware.GetRequestLog(ctx)
+    if tc.IdempotencyKey != "" && attemptJournalIncomplete(ctx) {
+        // A partial delivery is not a settled logical call. Keep the durable
+        // reservation for reconciliation without blocking a completed retry.
+        if entry != nil {
+            entry.SettlementSkipped = true
+        }
+        slog.Warn("task settlement deferred", "outcome", "incomplete_attempt")
+        return false
+    }
+    if entry != nil {
+        cachedTokens = entry.CachedTokens
+    }
+    if s.costTracker.AdmitTaskSettlement(keyName, backend, model, promptTokens, completionTokens, cachedTokens, task, tc.IdempotencyKey) != cost.SettlementAccepted {
+        if entry != nil {
+            entry.SettlementSkipped = true
+        }
+        s.releaseTaskBudgetReservation(ctx, tc)
+        return false
+    }
 	// #844: fsync the exact usage to the durable journal BEFORE publication
 	// so a crash between the two is recoverable without loss or
 	// double-counting. An incomplete attempt (upstream closed without a
@@ -534,34 +575,7 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 			}
 		}
 	}
-	// #172: propagate the config file's cost_markup into the tracker on the
-	// request path so the admin knob actually affects billing. Reads the live
-	// ConfigSnapshot from ctx, so hot-reloaded config takes effect on the next
-	// billed request (same mechanism as the router's Decide).
-	if snap := config.SnapshotFromContext(ctx); snap != nil {
-		s.costTracker.SyncConfigMarkup(snap.Config.CostMarkup.Enabled, snap.Config.CostMarkup.GlobalMarkup)
-		s.costTracker.SyncConfigBilling(snap.Config.Billing.Enabled, snap.Config.Billing.ListPricePer1KTokensUSD)
-	}
-	keyName := "anonymous"
-	teamID := ""
-	isMaster := false
-	if keyCfg := middleware.GetAuthKeyConfig(ctx); keyCfg != nil && keyCfg.Name != "" {
-		keyName = keyCfg.Name
-	}
-	if p := middleware.PrincipalFromContext(ctx); p != nil {
-		isMaster = p.IsMaster
-		if p.Team != nil {
-			teamID = p.Team.ID
-		}
-	}
-	// #790: trusted callers carry work-item attribution + idempotency into
-	// the cost ledger; everyone else records unattributed as before.
-	trustedKeys := []string(nil)
-	if snap := config.SnapshotFromContext(ctx); snap != nil {
-		trustedKeys = snap.Config.Correlation.TrustedTaskKeys
-	}
-	tc := taskContextForSink(ctx, keyName, isMaster, trustedKeys)
-	billed := s.costTracker.RecordWithTask(keyName, backend, model, promptTokens, completionTokens, trafficFeaturesFromLog(ctx), tc.toCostTask(), tc.IdempotencyKey)
+    billed := s.costTracker.RecordWithTask(keyName, backend, model, promptTokens, completionTokens, trafficFeaturesFromLog(ctx), task, "")
 	// #844: the publication succeeded — mark the durable record published so
 	// a restart never replays it (idempotency: no double-count).
 	if journalKey != "" {
@@ -594,6 +608,7 @@ func (s *Server) recordAndCharge(ctx context.Context, backend, model string, pro
 			s.consumeWallet(p.PAT, entry)
 		}
 	}
+    return true
 }
 
 // consumeWallet charges one finished paid call's real token usage to the
@@ -2012,6 +2027,7 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		s.middlewareChainMu.RUnlock()
 
 		start := time.Now()
+		r = withTaskContext(r, parseTaskContext(r))
 		entry := middleware.InitRequestLog(r)
 		// Drain diagnostics: record the handler for as long as it runs so a
 		// shutdown drain timeout can name the requests it is about to cut.
@@ -2019,9 +2035,6 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		defer s.activeReqs.End(slot)
 		r = middleware.WithRequestLogContext(r, entry)
 		r = r.WithContext(adapter.WithFusionHeaders(r.Context(), r))
-		// #790: parse the task-context headers once (trust is decided later,
-		// at each sink, from the authenticated principal).
-		r = withTaskContext(r, parseTaskContext(r))
 		// #800: parse the privacy pin headers once (taint trust is decided
 		// inside the engine from the authenticated principal) so Decide can
 		// resolve the allowed backend set from the request context.
@@ -2076,7 +2089,15 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 			s.warnPersistNoSinkOnce()
 		}
 
-		var final http.Handler = snapMiddleware(chain(handler))
+        var acceptedTask taskContext
+        authenticatedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            admittedReq, tc, ok := admitTaskIdentity(w, r, snap.Config.Correlation.TrustedTaskKeys)
+            if ok {
+                acceptedTask = tc
+                handler(w, admittedReq)
+            }
+        })
+        var final http.Handler = snapMiddleware(chain(authenticatedHandler))
 		// Traffic record/replay (fusion-autotest#117 Phase 2). Env-gated,
 		// lazy-init once; nil = off = zero behavior change. Record mode is
 		// observational; replay mode is test-only and short-circuits upstream
@@ -2167,7 +2188,7 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 			}
 			// #790: stamp task context only for trusted callers — the key
 			// name on the entry is the gateway-authoritative identity.
-			if tc := taskContextForSink(r.Context(), tenant, tenant == "master", snap.Config.Correlation.TrustedTaskKeys); tc.WorkItemID != "" {
+			if tc := acceptedTask; tc.WorkItemID != "" {
 				corrRec.WorkItemID = tc.WorkItemID
 				corrRec.AttemptID = tc.AttemptID
 				corrRec.Arm = tc.Arm
@@ -2177,10 +2198,12 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 		}
 		// #514: account real usage against the identity-keyed daily quota
 		// after finalize (entry carries the metering key stamped by the gate).
-		middleware.TryQuotaFinalize(entry, s.tryQuotaMeter)
 		// #633: deduct the request's real token count from the key's prepaid
 		// balance (bucket users only — ledger entries are the opt-in).
-		s.deductBilling(entry)
+        if !entry.SettlementSkipped {
+            middleware.TryQuotaFinalize(entry, s.tryQuotaMeter)
+            s.deductBilling(entry)
+        }
 		if s.persistSink != nil && snap.Config.Persistence.Enabled {
 			s.enqueuePersistEntry(entry, r, rec, snap.Config.Persistence, start)
 		}
@@ -2275,6 +2298,9 @@ func (s *Server) releaseIdentityLease(ctx context.Context, entry *store.RequestL
 		reason = "inference-failed"
 	}
 	s.identityClient.ReleaseLease(leaseID, tenantID, reason)
+    if entry.SettlementSkipped {
+        return
+    }
 	s.identityClient.ReportUsage(identity.UsageReport{
 		LeaseID:          leaseID,
 		TenantID:         tenantID,

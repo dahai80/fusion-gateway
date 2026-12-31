@@ -1,6 +1,8 @@
 package harness
 
 import (
+    "cmp"
+    "fmt"
     "time"
 )
 
@@ -9,6 +11,9 @@ type reservation struct {
 }
 
 func budgetKey(req PreLLMRequest) string {
+    if tc := req.TaskIdentity; tc != nil {
+        return fmt.Sprintf("task:%q/%q/%q", req.TenantID, tc.TaskID, tc.WorkItemID)
+    }
     scope := "tenant:" + req.TenantID + ":"
     if req.SessionID != "" {
         return scope + "session:" + req.SessionID
@@ -33,11 +38,11 @@ func (g *Gate) reserveLocked(req PreLLMRequest) (*budgetBucket, bool, error) {
         return bucket, false, &BudgetDeniedError{Code: "L3_GLOBAL_BUDGET_EXHAUSTED", Reason: "local token bucket exhausted", SpentTokens: bucket.spent + bucket.reserved, LimitTokens: bucket.limit}
     }
     bucket.reserved += req.BudgetTokens
-    if req.RequestID != "" {
+    if delivery := cmp.Or(req.LocalReservationID, req.RequestID); delivery != "" {
         if bucket.reservations == nil {
             bucket.reservations = make(map[string]reservation)
         }
-        bucket.reservations[req.RequestID] = reservation{tokens: req.BudgetTokens}
+        bucket.reservations[delivery] = reservation{tokens: req.BudgetTokens}
     }
     return bucket, true, nil
 }
@@ -64,9 +69,10 @@ func (g *Gate) cacheDecisionLocked(req PreLLMRequest, decision PreLLMDecision) {
         g.buckets[key] = bucket
     }
     current := int64(0)
-    if req.RequestID != "" {
-        current = bucket.reservations[req.RequestID].tokens
-        delete(bucket.reservations, req.RequestID)
+    delivery := cmp.Or(req.LocalReservationID, req.RequestID)
+    if delivery != "" {
+        current = bucket.reservations[delivery].tokens
+        delete(bucket.reservations, delivery)
     } else {
         current = req.BudgetTokens
     }
@@ -76,11 +82,11 @@ func (g *Gate) cacheDecisionLocked(req PreLLMRequest, decision PreLLMDecision) {
     bucket.reserved = max(bucket.reserved-current, 0)
     if req.BudgetTokens > 0 {
         bucket.reserved += req.BudgetTokens
-        if req.RequestID != "" {
+        if delivery != "" {
             if bucket.reservations == nil {
                 bucket.reservations = make(map[string]reservation)
             }
-            bucket.reservations[req.RequestID] = reservation{tokens: req.BudgetTokens}
+            bucket.reservations[delivery] = reservation{tokens: req.BudgetTokens}
         }
     }
     bucket.refreshed = time.Now()
@@ -94,13 +100,13 @@ func (g *Gate) releaseReservation(req PreLLMRequest) {
         return
     }
     tokens := req.BudgetTokens
-    if req.RequestID != "" {
-        item, ok := bucket.reservations[req.RequestID]
+    if delivery := cmp.Or(req.LocalReservationID, req.RequestID); delivery != "" {
+        item, ok := bucket.reservations[delivery]
         if !ok {
             return
         }
         tokens = item.tokens
-        delete(bucket.reservations, req.RequestID)
+        delete(bucket.reservations, delivery)
     }
     bucket.reserved = max(bucket.reserved-tokens, 0)
 }
@@ -108,16 +114,17 @@ func (g *Gate) releaseReservation(req PreLLMRequest) {
 func (g *Gate) RecordUsage(usage Usage) {
     g.mu.Lock()
     defer g.mu.Unlock()
-    bucket := g.buckets[budgetKey(PreLLMRequest{TenantID: usage.TenantID, SessionID: usage.SessionID})]
+    bucket := g.buckets[budgetKey(PreLLMRequest{TenantID: usage.TenantID, SessionID: usage.SessionID, TaskIdentity: usage.TaskIdentity})]
     if bucket == nil {
         return
     }
     reserved := int64(0)
-    if item, ok := bucket.reservations[usage.RequestID]; ok {
+    delivery := cmp.Or(usage.LocalReservationID, usage.RequestID)
+    if item, ok := bucket.reservations[delivery]; ok {
         reserved = item.tokens
-        delete(bucket.reservations, usage.RequestID)
+        delete(bucket.reservations, delivery)
         bucket.reserved -= reserved
-    } else if usage.RequestID == "" && bucket.reserved > 0 {
+    } else if delivery == "" && bucket.reserved > 0 {
         reserved = bucket.reserved
         bucket.reserved = 0
         bucket.reservations = nil

@@ -22,6 +22,8 @@ source_of_truth:
 
 Fusion-Agent Studio、Fusion-MLX、Fusion-Coder 的核心流量入口。使用 **Go** 编写,避免与 fusion-mlx 争夺 UMA 内存。
 
+> FP-002：可信服务可在对话、Messages 和 Responses 请求中声明 `task.identity.v1`。组织身份来自已认证的团队绑定；不可信任务声明在模型分发前返回 `403 denied`，缺失或无效的任务身份返回 `400 invalid_input`。普通推理及可信旧工作项标头仍受支持。用量按组织、任务/工作项和逻辑键去重，详见[契约](docs/task-settlement.md)。
+
 ## 架构
 
 ```

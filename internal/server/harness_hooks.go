@@ -13,6 +13,7 @@ import (
     "github.com/fusion-gateway/fusion-gateway/internal/adapter"
     "github.com/fusion-gateway/fusion-gateway/internal/harness"
     "github.com/fusion-gateway/fusion-gateway/internal/middleware"
+    "github.com/fusion-gateway/fusion-gateway/internal/taskidentity"
     "github.com/fusion-gateway/fusion-gateway/internal/tokenizer"
 )
 
@@ -34,6 +35,9 @@ func harnessIdentity(ctx context.Context) (string, string, bool) {
         if principal.Team != nil {
             teamID = principal.Team.ID
         }
+    }
+    if task := taskContextFromCtx(ctx); task.accepted && task.versioned {
+        teamID = task.OrganizationID
     }
     if teamID == "" {
         teamID = keyName
@@ -68,9 +72,10 @@ func (s *Server) preLLMHarness(ctx context.Context, w http.ResponseWriter, r *ht
     if parsed, err := strconv.ParseBool(r.Header.Get("X-Fusion-High-Risk")); err == nil {
         highRisk = highRisk || (task.WorkItemID != "" && parsed)
     }
+    graphID, sessionID := task.harnessScope()
     decision, err := s.harness.PreLLM(ctx, harness.PreLLMRequest{
-        RequestID: requestID, TenantID: tenantID, TraceID: traceID, Model: req.Model,
-        NodeLabel: "gateway", GraphID: task.WorkItemID, SessionID: task.WorkItemID,
+        RequestID: requestID, LocalReservationID: task.reservationID, TenantID: tenantID, TraceID: traceID, Model: req.Model,
+        NodeLabel: "gateway", GraphID: graphID, SessionID: sessionID, TaskIdentity: task.harnessIdentity(),
         Role: r.Header.Get("X-Fusion-Role"), PlanMode: r.Header.Get("X-Fusion-Plan-Mode"),
         BudgetTokens: int64(budget.TotalBudget), RawTokens: int64(budget.InputTokens),
         Messages: messages, HighRisk: highRisk,
@@ -104,6 +109,15 @@ func (s *Server) preLLMHarness(ctx context.Context, w http.ResponseWriter, r *ht
 }
 
 func (s *Server) emitHarnessPost(ctx context.Context, provider, model string, promptTokens, completionTokens int, abort bool, errorClass string) {
+    if s.trustedHarnessTask(ctx).IdempotencyKey != "" {
+        // There is no accepted usage settlement on this terminal path.
+        s.releaseHarnessReservation(ctx)
+        return
+    }
+    s.publishHarnessSettlement(ctx, provider, model, promptTokens, completionTokens, abort, errorClass)
+}
+
+func (s *Server) publishHarnessSettlement(ctx context.Context, provider, model string, promptTokens, completionTokens int, abort bool, errorClass string) {
     if s.harness == nil {
         return
     }
@@ -142,5 +156,34 @@ func (s *Server) emitHarnessPost(ctx context.Context, provider, model string, pr
     if !s.harness.PostLLM(event) {
         slog.Warn("harness post_llm event not queued", "request_id", requestID, "abort", abort, "error", errorClass)
     }
-    s.harness.RecordUsage(harness.Usage{RequestID: requestID, TenantID: tenantID, SessionID: task.WorkItemID, MeteredTokens: event.MeteredTokens})
+    _, sessionID := task.harnessScope()
+    s.harness.RecordUsage(harness.Usage{RequestID: requestID, LocalReservationID: task.reservationID,
+        TenantID: tenantID, SessionID: sessionID, TaskIdentity: task.harnessIdentity(), MeteredTokens: event.MeteredTokens})
+}
+
+func (tc taskContext) harnessIdentity() *taskidentity.Identity {
+    if tc.Schema != taskidentity.Schema {
+        return nil
+    }
+    identity := tc.toCostTask()
+    identity.Arm = ""
+    return identity
+}
+
+func (tc taskContext) harnessScope() (graphID, sessionID string) {
+    if tc.Schema == taskidentity.Schema {
+        // The contract does not carry a graph ID. Never fabricate one from the work item.
+        return "", tc.SessionID
+    }
+    return tc.WorkItemID, tc.WorkItemID
+}
+
+func (s *Server) releaseHarnessReservation(ctx context.Context) {
+    tc := s.trustedHarnessTask(ctx)
+    if s.harness != nil && tc.RequestID != "" {
+        _, tenantID, _ := harnessIdentity(ctx)
+        _, sessionID := tc.harnessScope()
+        s.harness.RecordUsage(harness.Usage{RequestID: tc.RequestID, LocalReservationID: tc.reservationID,
+            TenantID: tenantID, SessionID: sessionID, TaskIdentity: tc.harnessIdentity()})
+    }
 }

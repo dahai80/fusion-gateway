@@ -6,9 +6,12 @@ import (
     "os"
     "sync"
     "time"
+
+    "github.com/fusion-gateway/fusion-gateway/internal/taskidentity"
 )
 
 type UsageRecord struct {
+    Schema           string    `json:"schema,omitempty"`
     Timestamp        time.Time `json:"timestamp"`
     KeyName          string    `json:"key_name"`
     Backend          string    `json:"backend"`
@@ -32,26 +35,25 @@ type UsageRecord struct {
     Task *TaskContext `json:"task,omitempty"`
 }
 
-// TaskContext (#790) mirrors the task-efficiency plan §2 vocabulary and the
-// fusion-bench schema field names: one independently acceptable deliverable
-// is a work item; a retry/rework carries the same WorkItemID with a new
-// AttemptID; Arm labels an A/B experiment branch.
-type TaskContext struct {
-    WorkItemID string `json:"work_item_id"`
-    AttemptID  string `json:"attempt_id,omitempty"`
-    Arm        string `json:"arm,omitempty"`
+type TaskContext = taskidentity.Identity
+
+type settlementKey struct {
+    organization, legacyCaller, task, workItem, logicalKey string
 }
 
-// usageSig (#790) is the idempotency fingerprint of one accounted call:
-// the same idempotency key with the same signature is a duplicate delivery
-// (account once); with a different signature it is a ledger conflict
-// (quarantine — do not silently merge).
 type usageSig struct {
-    keyName    string
-    model      string
-    inTokens   int
-    outTokens  int
+    identity TaskContext
+    backend, model string
+    inTokens, outTokens, cachedTokens int
 }
+
+type SettlementOutcome string
+
+const (
+    SettlementAccepted SettlementOutcome = "accepted"
+    SettlementDuplicate SettlementOutcome = "duplicate"
+    SettlementConflict SettlementOutcome = "conflict"
+)
 
 // TrafficFeatures (#752) mirrors the traffic-shape dimensions persisted on
 // fg_request_logs: prompt identity, length bucket, request params, session
@@ -82,7 +84,7 @@ type Tracker struct {
     // #790 task-accounting plane: idempotent ledger keyed by the caller's
     // idempotency key. Same key + same usage = duplicate delivery, accounted
     // once; same key + different usage = quarantined (alerted, not merged).
-    idemSeen      map[string]usageSig
+    idemSeen      map[settlementKey]usageSig
     duplicates    int64
     quarantined   []UsageRecord
 }
@@ -95,7 +97,7 @@ func NewTracker(maxRecords int) *Tracker {
         records:     make([]UsageRecord, 0, maxRecords),
         maxRecords:  maxRecords,
         keyMarkups:  make(map[string]float64),
-        idemSeen:    make(map[string]usageSig),
+        idemSeen:    make(map[settlementKey]usageSig),
     }
 }
 
@@ -127,60 +129,59 @@ func (t *Tracker) RecordWithTraffic(keyName, backend, model string, promptTokens
     return t.RecordWithTask(keyName, backend, model, promptTokens, completionTokens, tf, nil, "")
 }
 
-// RecordWithTask (#790) is the task-accounting entry point: task carries the
-// trusted-upstream work-item attribution (nil = unattributed), idemKey the
-// caller's idempotency key ("" = no dedup). Idempotency semantics:
-//   - same key, same usage signature → duplicate delivery: accounted ONCE
-//     (returns 0 so the caller's quota deduction skips the replay too)
-//   - same key, different usage → ledger conflict: the record goes to the
-//     quarantine ring with a WARN alert, never silently merged
 func (t *Tracker) RecordWithTask(keyName, backend, model string, promptTokens, completionTokens int, tf *TrafficFeatures, task *TaskContext, idemKey string) float64 {
-    if idemKey != "" {
-        t.mu.Lock()
-        sig := usageSig{keyName: keyName, model: model, inTokens: promptTokens, outTokens: completionTokens}
-        prev, seen := t.idemSeen[idemKey]
-        switch {
-        case !seen:
-            if len(t.idemSeen) >= idemCap {
-                // Bounded window: log loudly, account normally. Partial dedup
-                // coverage is disclosed via the attribution reporting, never hidden.
-                slog.Warn("task idempotency window full, accounting without dedup",
-                    "idempotency_key", idemKey, "cap", idemCap)
-            } else {
-                t.idemSeen[idemKey] = sig
-            }
-            t.mu.Unlock()
-        case prev == sig:
-            t.duplicates++
-            t.mu.Unlock()
-            slog.Info("task accounting duplicate delivery accounted once",
-                "idempotency_key", idemKey, "key", keyName, "duplicates_total", t.duplicates)
-            return 0
-        default:
-            t.duplicates++
-            q := UsageRecord{
-                Timestamp:        time.Now(),
-                KeyName:          keyName,
-                Backend:          backend,
-                Model:            model,
-                PromptTokens:     promptTokens,
-                CompletionTokens: completionTokens,
-                TotalTokens:      promptTokens + completionTokens,
-                Task:             task,
-            }
-            t.quarantined = append(t.quarantined, q)
-            if len(t.quarantined) > 1000 {
-                t.quarantined = t.quarantined[len(t.quarantined)-1000:]
-            }
-            t.mu.Unlock()
-            slog.Warn("task accounting idempotency conflict quarantined",
-                "idempotency_key", idemKey, "key", keyName,
-                "first_usage", []int{prev.inTokens, prev.outTokens},
-                "conflict_usage", []int{promptTokens, completionTokens})
-            return 0
-        }
+    if t.AdmitTaskSettlement(keyName, backend, model, promptTokens, completionTokens, 0, task, idemKey) != SettlementAccepted {
+        return 0
     }
     return t.recordLocked(keyName, backend, model, promptTokens, completionTokens, tf, task)
+}
+
+// AdmitTaskSettlement arbitrates before the caller publishes usage or writes any settlement journal.
+func (t *Tracker) AdmitTaskSettlement(keyName, backend, model string, promptTokens, completionTokens, cachedTokens int, task *TaskContext, idemKey string) SettlementOutcome {
+    if idemKey == "" {
+        return SettlementAccepted
+    }
+    key := settlementKey{legacyCaller: keyName, logicalKey: idemKey}
+    sig := usageSig{backend: backend, model: model, inTokens: promptTokens, outTokens: completionTokens, cachedTokens: cachedTokens}
+    if task != nil {
+        key.organization, key.task, key.workItem = task.OrganizationID, task.TaskID, task.WorkItemID
+        if key.organization != "" {
+            key.legacyCaller = ""
+        }
+        sig.identity = *task
+        sig.identity.RequestID = ""
+        if task.Schema == "" {
+            // Legacy callers could omit a trace, in which case the Gateway mints one per delivery.
+            sig.identity.TraceID = ""
+        }
+    }
+    t.mu.Lock()
+    defer t.mu.Unlock()
+    prev, seen := t.idemSeen[key]
+    if !seen {
+        if len(t.idemSeen) >= idemCap {
+            slog.Warn("task idempotency window full, accounting without dedup", "cap", idemCap)
+        } else {
+            t.idemSeen[key] = sig
+        }
+        return SettlementAccepted
+    }
+    t.duplicates++
+    if prev == sig {
+        slog.Debug("task settlement replay skipped", "outcome", SettlementDuplicate, "duplicates_total", t.duplicates)
+        return SettlementDuplicate
+    }
+    t.quarantined = append(t.quarantined, UsageRecord{
+        Timestamp: time.Now(), KeyName: keyName, Backend: backend, Model: model,
+        PromptTokens: promptTokens, CompletionTokens: completionTokens, TotalTokens: promptTokens + completionTokens, Task: task,
+    })
+    if len(t.quarantined) > 1000 {
+        t.quarantined = t.quarantined[len(t.quarantined)-1000:]
+    }
+    slog.Warn("task settlement conflict quarantined", "outcome", SettlementConflict,
+        "first_prompt_tokens", prev.inTokens, "first_completion_tokens", prev.outTokens,
+        "conflict_prompt_tokens", promptTokens, "conflict_completion_tokens", completionTokens)
+    return SettlementConflict
 }
 
 // recordLocked is the accounting hot path shared by every entry point.
@@ -202,6 +203,10 @@ func (t *Tracker) recordLocked(keyName, backend, model string, promptTokens, com
 
     t.mu.Lock()
     defer t.mu.Unlock()
+
+    if task != nil && task.Schema == taskidentity.Schema {
+        rec.Schema = taskidentity.SettlementSchema
+    }
 
     // #633: apply the rate-plan list price (hot-synced from config).
     if t.billEnabled && t.billPer1K > 0 {

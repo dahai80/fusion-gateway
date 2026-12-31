@@ -83,6 +83,9 @@ func filepathJoinBudget(dataDir string) string {
 // id (unique per request). Callers that retry without an attempt id get a
 // fresh key (logged) — retries that must not double-count need the header.
 func taskBudgetAttemptKey(ctx context.Context, tc taskContext) string {
+    if tc.reservationID != "" {
+        return tc.reservationID
+    }
     if tc.AttemptID != "" {
         return tc.AttemptID
     }
@@ -175,7 +178,8 @@ func (s *Server) taskBudgetAdmitDurable(ctx context.Context, w http.ResponseWrit
         writeTaskBudgetJournalUnavailable(w)
         return false
     }
-    s.taskBudgetSweepExpired(tc.WorkItemID, tb, time.Now())
+    taskID := taskBudgetKey(tc)
+    s.taskBudgetSweepExpired(taskID, tb, time.Now())
     budget, hasBudget := tokenizer.BudgetFromContext(ctx)
     attemptKey := taskBudgetAttemptKey(ctx, tc)
     if attemptKey == "" {
@@ -188,14 +192,14 @@ func (s *Server) taskBudgetAdmitDurable(ctx context.Context, w http.ResponseWrit
     reserveTokens := taskBudgetReserveTokens(tb, budget, hasBudget)
     reserveCost := float64(reserveTokens) / 1000 * tb.ReservationCostPer1KUSD
     if err := s.budgetJournal.Append(budgetjournal.Record{
-        TaskID: tc.WorkItemID, AttemptID: attemptKey, Kind: budgetjournal.KindReserve,
+        TaskID: taskID, AttemptID: attemptKey, Kind: budgetjournal.KindReserve,
         Tokens: reserveTokens, CostUSD: reserveCost,
     }); err != nil {
         slog.Error("task budget: reserve append failed; failing closed", "error", err, "task", tc.WorkItemID)
         writeTaskBudgetJournalUnavailable(w)
         return false
     }
-    entry, _ := s.budgetJournal.Entry(tc.WorkItemID)
+    entry, _ := s.budgetJournal.Entry(taskID)
     ratio := taskBudgetDurableRatio(entry, 0, 0, float64(tb.MaxCostUSD), tb.MaxCostUSD, tb.MaxTokens)
     if ratio >= 1.0 {
         switch tb.HardAction {
@@ -210,7 +214,7 @@ func (s *Server) taskBudgetAdmitDurable(ctx context.Context, w http.ResponseWrit
             return true
         default: // reject_402: release the just-made reservation, then 402.
             if err := s.budgetJournal.Append(budgetjournal.Record{
-                TaskID: tc.WorkItemID, AttemptID: attemptKey, Kind: budgetjournal.KindRelease,
+                TaskID: taskID, AttemptID: attemptKey, Kind: budgetjournal.KindRelease,
             }); err != nil {
                 slog.Warn("task budget: reject release append failed; reservation held until TTL",
                     "error", err, "task", tc.WorkItemID)
@@ -234,6 +238,26 @@ func (s *Server) taskBudgetAdmitDurable(ctx context.Context, w http.ResponseWrit
         slog.Debug("task budget soft warn (durable)", "task", tc.WorkItemID, "ratio", ratio)
     }
     return true
+}
+
+func (s *Server) releaseTaskBudgetReservation(ctx context.Context, tc taskContext) {
+    snap := config.SnapshotFromContext(ctx)
+    if tc.reservationID == "" || s.budgetJournal == nil || snap == nil || !snap.Config.Routing.TaskBudget.Durable {
+        return
+    }
+    taskID := taskBudgetKey(tc)
+    entry, ok := s.budgetJournal.Entry(taskID)
+    if !ok {
+        return
+    }
+    if _, reserved := entry.Reservations[tc.reservationID]; !reserved {
+        return
+    }
+    if err := s.budgetJournal.Append(budgetjournal.Record{
+        TaskID: taskID, AttemptID: tc.reservationID, Kind: budgetjournal.KindRelease,
+    }); err != nil {
+        slog.Warn("task budget replay reservation release failed", "error", err)
+    }
 }
 
 // taskBudgetSettleDurable replaces the attempt's reservation with actual

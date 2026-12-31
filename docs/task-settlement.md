@@ -1,0 +1,42 @@
+# Task identity and usage settlement (FP-002)
+
+## HTTP task identity
+
+`POST /v1/chat/completions`, `POST /v1/messages`, and `POST /v1/responses` accept `X-Fusion-Task-Identity: task.identity.v1`. The bearer or API key must be the actual Gateway master credential or an authenticated key named in `correlation.trusted_task_keys`. A v1 call also requires an authenticated team binding. Gateway derives `organization_id` from that binding, which can come from Identity; a request header cannot set it. These correlation IDs do not grant access.
+
+| Field | Header | Required |
+|---|---|---|
+| `task_id` | `X-Fusion-Task-Id` | Yes |
+| `work_item_id` | `X-Fusion-Work-Item-Id` (legacy `X-Fusion-Work-Item`) | Yes |
+| `attempt_id` | `X-Fusion-Attempt-Id` | Yes |
+| `idempotency_key` | `X-Fusion-Idempotency-Key` | Yes; stable per logical model-call settlement, not per job |
+| `workspace_id` | `X-Fusion-Workspace-Id` | When known |
+| `project_id` | `X-Fusion-Project-Id` | When known |
+| `agent_id` | `X-Fusion-Agent-Id` | When known; identifies the executing agent version, not its display name |
+| `session_id` | `X-Fusion-Session-Id` | When known; never inferred from the work item |
+| `trace_id` | `X-Fusion-Trace-Id` (legacy `X-Fusion-Trace`) | When known |
+| `request_id` | `X-Request-ID` | The Gateway generates a request ID if the caller omits it |
+
+Synthetic request headers (besides the authenticated credential):
+
+```http
+X-Fusion-Task-Identity: task.identity.v1
+X-Fusion-Task-Id: task-27
+X-Fusion-Work-Item-Id: work-6
+X-Fusion-Attempt-Id: attempt-4
+X-Fusion-Idempotency-Key: model-call-2
+X-Fusion-Session-Id: session-8
+X-Fusion-Trace-Id: trace-23
+```
+
+A trusted legacy caller can continue sending `X-Fusion-Work-Item` with optional `X-Fusion-Attempt-Id`, `X-Fusion-Idempotency-Key`, `X-Fusion-Arm`, `X-Fusion-Agent` and `X-Fusion-Brain-Mode`. The latter two remain legacy labels. A blank, repeated, conflicting, or malformed identity header or an unknown version is rejected (`400 invalid_input`). Untrusted declarations are rejected before dispatch (`403 denied`) rather than silently becoming unattributed inference. Requests carrying only ordinary project, session or trace metadata do not declare task execution. The task policy header, where supported, remains a separate control.
+
+## Settlement and replay
+
+Gateway attaches `task.identity.v1` as `task` in internal cost records with `schema: usage.settlement.v1`. It retains the same v1 identity for local budgets and replay arbitration. The current Harness Unix socket has no authenticated producer ingress. Gateway sends only the existing legacy `pre_llm` and `post_llm` payloads on that socket, with unchanged `trace_context` and without `schema` or `task_identity`. Harness treats those events as legacy/unverified even when Gateway internally settled a v1 request.
+
+The future authenticated `post_llm` envelope retains legacy fields and adds top-level `schema: usage.settlement.v1` and `task_identity` with `schema: task.identity.v1`. Its nested `request_id` must match the existing outer `request_id`. The `TestFP002SyntheticAuthenticatedSettlementEnvelope` fixture checks the agreed shape without sending it on the socket. Authenticated Gateway-to-Harness ingress and live verification are required before enabling versioned writes.
+
+The scope is `(organization_id, task_id, work_item_id, idempotency_key)`; a teamless legacy key uses its authenticated key namespace, not a fabricated organization. The fingerprint includes metered token splits, provider backend, model, and task attribution, excluding the per-delivery request ID. Exact replay publishes no additional usage. A conflicting replay is rejected from settlement, quarantined, and logged; neither outcome adds a task-budget settlement or a Harness usage event. The logical key is not a request replay cache and is not a way to retrieve an earlier response. Issue a new logical key for a new model call.
+
+Deduplication is process-local and bounded to 100,000 admitted keys. Existing keys still deduplicate at capacity; new keys are accounted without deduplication and generate a warning. This contract does not make cross-process or restart guarantees. Durable task-budget recovery and reconciliation are follow-up scope (FP-026).
