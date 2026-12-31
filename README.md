@@ -2719,6 +2719,8 @@ Typical results on Apple M5 Max:
 
 ## Development
 
+The macOS ARM64 G1 job runs for changes to `fusion-shm/`, root Cargo or Rust toolchain inputs, or `.github/workflows/ci.yml`. Go-only PRs still run the build, Go tests and vulnerability checks without requesting a separate Rust runner. The race suite runs nightly or on manual dispatch.
+
 ```bash
 # Run all tests
 go test ./... -v

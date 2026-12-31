@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      shm: ${{ steps.filter.outputs.shm }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -39,14 +40,22 @@ jobs:
               - 'docs/insights-investigation.md'
               - 'config.container.yaml'
               - '.github/workflows/ci.yml'
+            shm:
+              - 'fusion-shm/**'
+              - '.cargo/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain'
+              - 'rust-toolchain.toml'
+              - '.github/workflows/ci.yml'
 
   # #953 CI gate G1: fusion-shm slot-arena correctness (zero-tear
   # 1w/4r x 2000 publishes, TTL seizure, orphan cleanup) on the deployment
-  # architecture (macOS ARM64). Rust job runs only when fusion-shm changes.
+  # architecture (macOS ARM64) when the workspace or its build inputs change.
   shm-gate:
     name: fusion-shm G1 gate
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.shm == 'true'
     runs-on: macos-15
     defaults:
       run:

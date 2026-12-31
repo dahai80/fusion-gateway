@@ -1684,6 +1684,8 @@ Apple M5 Max 典型结果:
 
 ## 开发
 
+修改 `fusion-shm/`、仓库根目录的 Cargo 或 Rust 工具链配置，或 `.github/workflows/ci.yml` 时，CI 会在 macOS ARM64 上执行 G1 测试。仅修改 Go 代码的 PR 仍执行构建、Go 测试和漏洞检查，不再单独申请 Rust 测试机。竞态测试每晚运行，也可手动触发。
+
 ```bash
 # 运行全部测试
 go test ./... -v
