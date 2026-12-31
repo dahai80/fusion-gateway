@@ -617,12 +617,19 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
         s.writeMessagesError(ctx, w, &streamReq, err)
         return
     }
+    observeFairOutput(ctx, resp.Usage.OutputTokens)
     if !resp.UpstreamMessageStop {
-        s.recordCanaryAnthropicTerminal(ctx, req, true, errors.New("upstream closed without message_stop"), "incomplete")
+        err := errors.New("upstream closed without message_stop")
+        s.recordCanaryAnthropicTerminal(ctx, req, true, err, "incomplete")
+        if task := taskContextFromCtx(ctx); task.accepted && task.versioned {
+            settleFairOutput(ctx, false)
+            s.releaseHarnessReservation(ctx)
+            s.writeMessagesError(ctx, w, req, err)
+            return
+        }
     } else {
         s.recordCanaryAnthropicTerminal(ctx, req, true, nil, "")
     }
-    observeFairOutput(ctx, resp.Usage.OutputTokens)
     settleFairOutput(ctx, true)
     w.Header().Set("Content-Type", "application/json")
     // #log-tokens: the aggregate response carries final usage — stamp it so
@@ -652,10 +659,10 @@ func (s *Server) handleNonStreamAnthropicMessages(ctx context.Context, w http.Re
     // branch delegates to handleNonStreamChat which already charges).
     nativeBackend := ""
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
-        nativeBackend = logEntry.ChannelType
+        nativeBackend = taskSettlementProvider(ctx, logEntry.ChannelType, logEntry.ChannelName)
     }
-    s.recordAndCharge(ctx, nativeBackend, req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens)
-    s.emitHarnessPost(ctx, "", req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens, false, "")
+    settlementCtx := deferIncompleteTaskSettlement(ctx, resp.UpstreamMessageStop)
+    s.recordLLMAndCharge(settlementCtx, nativeBackend, req.Model, resp.Usage.InputTokens+resp.Usage.CacheCreationInputTokens+resp.Usage.CacheReadInputTokens, resp.Usage.OutputTokens)
     _ = json.NewEncoder(w).Encode(resp)
 }
 
@@ -697,6 +704,7 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
     }
     usageInput, usageOutput, usageCached, usageCacheCreation := 0, 0, 0, 0
     endReason := "upstream_error"
+    nativeStreamCharged, settlementAccepted := false, false
     defer func() {
         logEntry := middleware.GetRequestLog(ctx)
         if logEntry != nil {
@@ -719,7 +727,13 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
         if abort {
             errorClass = "client_canceled"
         }
-        s.emitHarnessPost(ctx, "", req.Model, usageInput+usageCacheCreation+usageCached, usageOutput, abort, errorClass)
+        if settlementAccepted {
+            s.publishHarnessSettlement(ctx, "", req.Model, usageInput+usageCacheCreation+usageCached, usageOutput, abort, errorClass)
+        } else if nativeStreamCharged {
+            s.releaseHarnessReservation(ctx)
+        } else {
+            s.emitHarnessPost(ctx, "", req.Model, usageInput+usageCacheCreation+usageCached, usageOutput, abort, errorClass)
+        }
     }()
 
     w.Header().Set("Content-Type", "text/event-stream")
@@ -827,7 +841,6 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
             usageCacheCreation = u.CacheCreationInputTokens
         }
     }
-    nativeStreamCharged := false
     stampStreamUsage := func() {
         observeFairOutput(ctx, usageOutput)
         settleFairOutput(ctx, sawMessageStop)
@@ -841,9 +854,11 @@ func (s *Server) handleStreamAnthropicMessages(ctx context.Context, w http.Respo
             nativeStreamCharged = true
             backend := ""
             if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
-                backend = logEntry.ChannelType
+                backend = taskSettlementProvider(ctx, logEntry.ChannelType, logEntry.ChannelName)
+                logEntry.CachedTokens = usageCached
             }
-            s.recordAndCharge(ctx, backend, req.Model, usageInput+usageCacheCreation+usageCached, usageOutput)
+            settlementCtx := deferIncompleteTaskSettlement(ctx, sawMessageStop && !writeFailed && endReason == "clean")
+            settlementAccepted = s.recordAndCharge(settlementCtx, backend, req.Model, usageInput+usageCacheCreation+usageCached, usageOutput)
         }
         logEntry := middleware.GetRequestLog(ctx)
         if logEntry == nil {

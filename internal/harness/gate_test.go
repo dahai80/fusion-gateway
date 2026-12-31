@@ -11,6 +11,8 @@ import (
     "sync"
     "testing"
     "time"
+
+    "github.com/fusion-gateway/fusion-gateway/internal/taskidentity"
 )
 
 type testRPC struct {
@@ -209,5 +211,53 @@ func TestPreLLMCancellation(t *testing.T) {
     _, err := gate.Check(ctx, PreLLMRequest{HighRisk: true})
     if !errors.Is(err, context.Canceled) {
         t.Fatalf("expected request cancellation, got %v", err)
+    }
+}
+
+func TestFP002LocalReservationsTrackOverlappingDeliveriesWithSameRequestID(t *testing.T) {
+    peer := newTestUDSPeer(t, func(call testRPC) any {
+        if call.Params["request_id"] != "same-id" || call.Params["reservation_id"] != nil {
+            t.Errorf("private reservation changed the legacy wire request: %+v", call.Params)
+        }
+        return "pass"
+    })
+    gate := NewGate(GateConfig{SocketPath: peer.path, LocalBudgetTokens: 10})
+    t.Cleanup(func() { _ = gate.Close() })
+    identity := &taskidentity.Identity{Schema: taskidentity.Schema, TaskID: "task-1", WorkItemID: "work-1"}
+    req := PreLLMRequest{RequestID: "same-id", TenantID: "org", TaskIdentity: identity, BudgetTokens: 4}
+    for _, reservationID := range []string{"delivery-1", "delivery-2"} {
+        req.LocalReservationID = reservationID
+        if decision, err := gate.Check(t.Context(), req); err != nil || !decision.Proceed {
+            t.Fatalf("both deliveries fit under the budget: %+v %v", decision, err)
+        }
+    }
+    gate.RecordUsage(Usage{RequestID: "same-id", LocalReservationID: "delivery-2", TenantID: "org", TaskIdentity: identity, MeteredTokens: 1})
+    gate.RecordUsage(Usage{RequestID: "same-id", LocalReservationID: "delivery-1", TenantID: "org", TaskIdentity: identity})
+    req.LocalReservationID = "delivery-3"
+    req.BudgetTokens = 9
+    if decision, err := gate.Check(t.Context(), req); err != nil || !decision.Proceed {
+        t.Fatalf("released deliveries still consume local capacity: %+v %v", decision, err)
+    }
+}
+
+func TestFP002SessionDoesNotShareTaskPolicyApproval(t *testing.T) {
+    peer := newTestUDSPeer(t, func(call testRPC) any {
+        if call.Params["request_id"] == "request-1" {
+            return "pass"
+        }
+        return "block"
+    })
+    gate := NewGate(GateConfig{SocketPath: peer.path, Timeout: 50*time.Millisecond})
+    t.Cleanup(func() { _ = gate.Close() })
+    req := PreLLMRequest{RequestID: "request-1", TenantID: "org", SessionID: "session", HighRisk: true, BudgetTokens: 1,
+        TaskIdentity: &taskidentity.Identity{Schema: taskidentity.Schema, TaskID: "task-1", WorkItemID: "work-1"},
+    }
+    if decision, err := gate.Check(context.Background(), req); err != nil || !decision.Proceed {
+        t.Fatalf("first task should pass: %+v %v", decision, err)
+    }
+    req.RequestID = "request-2"
+    req.TaskIdentity = &taskidentity.Identity{Schema: taskidentity.Schema, TaskID: "task-2", WorkItemID: "work-2"}
+    if decision, err := gate.Check(context.Background(), req); err == nil || decision.Proceed {
+        t.Fatalf("second task reused approval from the first: %+v %v", decision, err)
     }
 }

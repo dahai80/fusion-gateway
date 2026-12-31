@@ -204,7 +204,7 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     var firstChunkAt time.Time
     var lastChunkAt time.Time
     chunkCount := 0
-    outputTokens := 0
+    outputTokens, reportedPromptTokens, cachedTokens := 0, 0, 0
     var terminalUsage streamTerminalUsage
     // #915: local MLX delivers authoritative usage inline on the finish chunk.
     terminalUsage.allowInlineFinal = isInlineFinalUsageProvider(provider, decision.Backend == router.LocalBackend)
@@ -289,8 +289,10 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
             return false
         }
         lastChunkAt = time.Now()
-        if chunk.Usage != nil && chunk.Usage.CompletionTokens > outputTokens {
-            outputTokens = chunk.Usage.CompletionTokens
+        if chunk.Usage != nil {
+            outputTokens = max(outputTokens, chunk.Usage.CompletionTokens)
+            reportedPromptTokens = max(reportedPromptTokens, chunk.Usage.PromptTokens)
+            cachedTokens = max(cachedTokens, chunk.Usage.CachedTokenCount())
         }
         if !sawFinishReason {
             for _, c := range chunk.Choices {
@@ -427,11 +429,15 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     observability.RecordDuration(string(decision.Backend), req.Model, duration)
     observability.RecordTokens("input", string(decision.Backend), budget.InputTokens)
     observability.RecordGenAITokens(observability.GenAISystemForBackend(string(decision.Backend)), req.Model, "input", budget.InputTokens)
+    promptTokens := taskStreamPromptTokens(ctx, budget.InputTokens, reportedPromptTokens)
     if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
         s.stampRouteInfo(ctx, req, decision, provider.Name())
-        logEntry.InputTokens = budget.InputTokens
+        logEntry.InputTokens = promptTokens
         logEntry.OutputTokens = outputTokens
-        logEntry.TotalTokens = budget.InputTokens + outputTokens
+        logEntry.TotalTokens = promptTokens + outputTokens
+        if taskContextFromCtx(ctx).versioned {
+            logEntry.CachedTokens = cachedTokens
+        }
     }
     if s.latencyTracker != nil {
         s.latencyTracker.Record(provider.Name(), time.Duration(duration*float64(time.Second)))
@@ -443,17 +449,20 @@ func (s *Server) handleStreamChatResumable(ctx context.Context, w http.ResponseW
     complete := streamUsageComplete(sawFinishReason, endReason)
     observeFairOutput(ctx, outputTokens)
     settleFairOutput(ctx, complete)
+    // The resumable buffer owns delivery after a disconnect. Only the upstream
+    // terminal markers, not the synthesized buffer trailer, prove completion.
+    settlementBackend := taskSettlementProvider(ctx, string(decision.Backend), provider.Name())
+    ctx = deferIncompleteTaskSettlement(ctx, complete || endReason == "done")
     if endReason != "done" {
         if endReason == "ch_closed_no_done" {
             endReason = "incomplete"
         }
         errorClass := endReason
-        s.emitHarnessPost(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, false, errorClass)
-        s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+        s.recordLLMOutcome(ctx, settlementBackend, req.Model, promptTokens, outputTokens, false, errorClass)
         return
     }
     // Cost tracking (#159: record + charge quota in one sink)
-    s.recordLLMAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+    s.recordLLMAndCharge(ctx, settlementBackend, req.Model, promptTokens, outputTokens)
     // Buffer is retained for the TTL reconnect window — NOT released here.
     // reapExpiredStreamBuffers evicts past-TTL entries.
 }

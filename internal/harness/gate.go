@@ -15,6 +15,8 @@ import (
     "time"
 
     "github.com/fusion-gateway/fusion-gateway/internal/safego"
+
+    "github.com/fusion-gateway/fusion-gateway/internal/taskidentity"
 )
 
 var ErrFailClosed = errors.New("harness pre_llm unavailable; high-risk request denied")
@@ -38,6 +40,8 @@ type Message struct {
 }
 
 type PreLLMRequest struct {
+    TaskIdentity *taskidentity.Identity
+    LocalReservationID string
     RequestID string
     TenantID  string
     TraceID   string
@@ -92,6 +96,8 @@ type Gate struct {
 }
 
 type Usage struct {
+    TaskIdentity *taskidentity.Identity
+    LocalReservationID string
     RequestID    string
     TenantID     string
     SessionID    string
@@ -177,19 +183,23 @@ func (g *Gate) Check(ctx context.Context, req PreLLMRequest) (PreLLMDecision, er
         }
     }
     bucket, cached, denied := g.reserveLocked(req)
+    var spent, limit int64
+    if bucket != nil {
+        spent, limit = bucket.spent+bucket.reserved, bucket.limit
+    }
     g.mu.Unlock()
+    if denied != nil {
+        return PreLLMDecision{Proceed: false, SpentTokens: spent, LimitTokens: limit}, denied
+    }
     release := true
     defer func() {
         if release {
             g.releaseReservation(req)
         }
     }()
-    if denied != nil {
-        return PreLLMDecision{Proceed: false, SpentTokens: bucket.spent + bucket.reserved, LimitTokens: bucket.limit}, denied
-    }
-    if cached {
+    if cached && (req.TaskIdentity == nil || !req.HighRisk) {
         release = false
-        return PreLLMDecision{Proceed: true, SpentTokens: bucket.spent + bucket.reserved, LimitTokens: bucket.limit}, nil
+        return PreLLMDecision{Proceed: true, SpentTokens: spent, LimitTokens: limit}, nil
     }
     if ctx.Err() != nil {
         return g.deadlineDecision(parentCtx, req, ctx.Err())
@@ -299,6 +309,7 @@ func (g *Gate) check(ctx context.Context, req PreLLMRequest) (PreLLMDecision, er
         "cache_miss_ratio": req.CacheMissRatio,
         "messages": req.Messages,
     }
+    // This socket has no authenticated producer ingress; keep task identity local.
     var result struct {
         Verdict string `json:"verdict"`
     }

@@ -34,6 +34,10 @@ Base URL `http://127.0.0.1:11432`。鉴权：`Authorization: Bearer <key>` 或 `
 | `POST /v1/images/generations` / `audio/transcriptions` / `audio/speech` / `moderations` | 多模态与审核 |
 | `/v1/batches*` | 批处理 |
 
+### 可信任务调用（FP-002）
+
+`POST /v1/chat/completions`、`POST /v1/messages` 和 `POST /v1/responses` 接受 `X-Fusion-Task-Identity: task.identity.v1`。调用方需受信且认证主体必须绑定组织；请求头不能指定组织。缺失或无效的必需标识返回 `400 invalid_input`，不可信的任务声明在模型分发前返回 `403 denied`。普通非任务请求保持兼容。请求头、旧别名、用量去重和迁移约束见[任务身份与用量结算契约](task-settlement.md)。
+
 ## 模型与运维
 
 | 端点 | 鉴权 | 说明 |
