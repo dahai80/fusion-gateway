@@ -2721,6 +2721,8 @@ Typical results on Apple M5 Max:
 
 The macOS ARM64 G1 job runs for changes to `fusion-shm/`, root Cargo or Rust toolchain inputs, or `.github/workflows/ci.yml`. Go-only PRs still run the build, Go tests and vulnerability checks without requesting a separate Rust runner. The race suite runs nightly or on manual dispatch.
 
+The macOS Go build runs `govulncheck -mode=source ./...` before tests. The required `govulncheck (SCA)` check verifies both the scan outcome and the build result on Ubuntu. For code changes, a missing or unsuccessful result blocks merging. This saves one macOS allocation but runs the scan and build in sequence.
+
 ```bash
 # Run all tests
 go test ./... -v

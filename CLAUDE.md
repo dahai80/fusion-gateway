@@ -78,10 +78,10 @@ The binary embeds the admin dashboard frontend via `go:embed` (`internal/admin/u
 
 ## CI (`.github/workflows/`)
 
-CI is **macOS-only** (`runs-on: macos-latest`) because `internal/hardware` uses darwin-only IOKit (purego) and sysctl swap-page counters with no cross-platform stubs. Two jobs run in parallel:
+The Go build and source scan share one macOS runner to cover the Darwin-specific hardware code.
 
-- **`ci.yml` → build-test**: `go vet` → **bare-goroutine gate** (`scripts/check_bare_goroutines.sh`, runs *before* Build) → `go build ./...` → `go test ./... -count=1 -race`.
-- **`ci.yml` → vuln-scan**: `govulncheck -mode=source ./...` — scans the call graph (not just `go.mod`), fails only on *reachable* known vulns.
+- **`ci.yml` → build-test**: `govulncheck -mode=source ./...` → `go vet` → **bare-goroutine gate** (`scripts/check_bare_goroutines.sh`) → `go build ./...` → `go test ./... -count=1`. The race suite runs in `nightly.yml`.
+- **`ci.yml` → vuln-scan**: Ubuntu verifies the macOS scan outcome and build result. Missing or unsuccessful results block code changes.
 - **`release.yml`**: builds binaries for all three platforms (`darwin/arm64` tar.gz, `windows/amd64` zip, `linux/amd64` tar.gz — cross-compiled from the macOS runner), generates a **CycloneDX SBOM** (`cyclonedx-gomod`), `sha256` checksums, and publishes a GitHub Release. Prerelease gating: tags containing `-rc` publish as prerelease (not `latest`).
 
 **Bare-goroutine gate** (CI red on violation): no bare `go func()` / `go call()` outside `safeGo`. `lifecycle.Worker` is allowlisted. Adding a *new* panic-safe concurrency primitive requires adding it to the ALLOW list in `scripts/check_bare_goroutines.sh` or CI fails.
