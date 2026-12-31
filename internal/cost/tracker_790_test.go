@@ -50,9 +50,51 @@ func TestTaskAttributionCounts(t *testing.T) {
     }
 }
 
-// gateway#790: an untrusted caller's idempotency key must never enter the
-// dedup window — but that gate lives in the server layer; here we pin that
-// an empty idem key never dedups (two identical no-key calls both account).
+func TestFP002TaskIdempotencyScopesWorkItemsAndDetectsBackendConflicts(t *testing.T) {
+    tr := NewTracker(100)
+    first := &TaskContext{WorkItemID: "work-1", AttemptID: "attempt-1"}
+    second := &TaskContext{WorkItemID: "work-2", AttemptID: "attempt-1"}
+    tr.RecordWithTask("worker", "backend-a", "m", 8, 3, nil, first, "same")
+    tr.RecordWithTask("worker", "backend-a", "m", 8, 3, nil, second, "same")
+    tr.RecordWithTask("worker", "backend-b", "m", 8, 3, nil, first, "same")
+    if s := tr.Summary(); s.TotalRequests != 2 || s.TaskQuarantined != 1 {
+        t.Fatalf("want 2 independent settlements and 1 conflicting backend, got %+v", s)
+    }
+}
+
+func TestFP002SettlementNamespaceAndReplayPayload(t *testing.T) {
+    tr := NewTracker(100)
+    base := TaskContext{Schema: "task.identity.v1", OrganizationID: "org-1", TaskID: "task-1", WorkItemID: "work-1", AttemptID: "attempt-1", RequestID: "transport-1", TraceID: "trace-1"}
+    settle := func(key string, task TaskContext, cached int) SettlementOutcome {
+        return tr.AdmitTaskSettlement(key, "local", "m", 10, 2, cached, &task, "same-key")
+    }
+    otherOrg := base
+    otherOrg.OrganizationID = "org-2"
+    otherTask := base
+    otherTask.TaskID = "task-2"
+    replay := base
+    replay.RequestID = "transport-2"
+    for _, tc := range []struct {
+        name, key string
+        task TaskContext
+        cached int
+        want SettlementOutcome
+    }{
+        {"first", "service", base, 2, SettlementAccepted},
+        {"different tenant", "service", otherOrg, 2, SettlementAccepted},
+        {"different task", "service", otherTask, 2, SettlementAccepted},
+        {"same tenant and key after rotation", "rotated-service", replay, 2, SettlementDuplicate},
+        {"conflicting cached split", "service", replay, 3, SettlementConflict},
+    } {
+        t.Run(tc.name, func(t *testing.T) {
+            if got := settle(tc.key, tc.task, tc.cached); got != tc.want {
+                t.Fatalf("outcome = %s, want %s", got, tc.want)
+            }
+        })
+    }
+}
+
+// An empty logical key never deduplicates unattributed usage.
 func TestNoIdemKeyNeverDedups(t *testing.T) {
     tr := NewTracker(100)
     tr.RecordWithTask("k", "local", "m", 10, 5, nil, nil, "")

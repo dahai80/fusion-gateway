@@ -378,7 +378,7 @@ func (s *Server) registerShellRoutes(mux *http.ServeMux) {
 	// #267: session-gated chat completions for the shell Home delegation
 	// entry — same LLM router as /v1/chat/completions, but the credential
 	// is the shell session JWT (the shell must not hold a gateway API key).
-	mux.HandleFunc("POST /api/v1/shell/chat/completions", s.withShellSession(s.handleChatCompletions))
+	mux.HandleFunc("POST /api/v1/shell/chat/completions", s.withShellSession(s.handleShellTaskAwareChat))
 	// #443: session-gated models catalog for the shell Home model picker —
 	// same handler as /v1/models (local loaded-first + cloud backends +
 	// models.aliases), but the credential is the shell session JWT. The
