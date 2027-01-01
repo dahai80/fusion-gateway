@@ -321,7 +321,11 @@ func (p *FusionMLXProvider) RefreshModelSet(ctx context.Context) bool {
 
 // registerListingAliases (#761) adds the terminal segment after the last "--"
 // of every listing id as an alias key when it is not already present.
-// Returns the number of aliases added.
+// #1028: it also registers the slash-form twin ("/" for "--") — fusion-mlx
+// serves HF-style slash ids natively, so the router's servable set must
+// accept the spelling clients naturally use; the MLX adapter's
+// canonicalizeModelID rewrites the slash form to the engine-canonical dash
+// id before the upstream call. Returns the number of aliases added.
 func registerListingAliases(m map[string]bool) int {
     keys := make([]string, 0, len(m))
     for k := range m {
@@ -335,11 +339,19 @@ func registerListingAliases(m map[string]bool) int {
             continue
         }
         alias := id[i+2:]
-        if alias == "" || m[alias] {
-            continue
+        if alias != "" && !m[alias] {
+            m[alias] = true
+            added++
         }
-        m[alias] = true
-        added++
+        // #1028: slash-form twin, independent of the terminal alias above
+        // (a terminal-alias collision must not suppress it). Skip
+        // trailing-separator residue ("x--" would map to "x/") — same
+        // reason the empty terminal segment is skipped.
+        slash := strings.ReplaceAll(id, "--", "/")
+        if !strings.HasSuffix(slash, "/") && !m[slash] {
+            m[slash] = true
+            added++
+        }
     }
     return added
 }
