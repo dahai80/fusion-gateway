@@ -23,6 +23,12 @@ export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 PID_FILE="$SCRIPT_DIR/.fusion-gateway.pid"
 LOG_DIR="$SCRIPT_DIR/logs"
 STDOUT_LOG="$LOG_DIR/gateway.stdout.log"
+# stdout log rotation: the gateway is appended to indefinitely (fd 1+2 both
+# O_APPEND the same file), so an unattended instance grew the log to 1.6GB
+# over ~2 months. Rotate past ROTATE_MAX_BYTES, keep the newest ROTATE_KEEP
+# gzipped archives. Both overridable via env for testing.
+ROTATE_MAX_BYTES="${FUSION_GW_LOG_MAX_BYTES:-104857600}"
+ROTATE_KEEP="${FUSION_GW_LOG_KEEP:-5}"
 BINARY="$SCRIPT_DIR/fusion-gateway"
 CONFIG="${FUSION_GW_CONFIG:-$SCRIPT_DIR/config.yaml}"
 HEALTH_URL="${FUSION_GW_HEALTH_URL:-http://127.0.0.1:11432/healthz}"
@@ -197,7 +203,41 @@ check_port_registry() {
     fi
 }
 
+# Rotate stdout log when it exceeds ROTATE_MAX_BYTES. Archives are
+# gzipped and pruned to the newest ROTATE_KEEP. Safe to call any time:
+# with a live gateway the child holds an O_APPEND fd, so mv would only
+# rename the inode it keeps writing to — copytruncate instead (lines
+# written between cp and truncate are lost; acceptable for stdout logs).
+rotate_log() {
+    local size stamp
+    size="$(stat -f %z "$STDOUT_LOG" 2>/dev/null)" || size=0
+    size="${size:-0}"
+    if [ "$size" -lt "$ROTATE_MAX_BYTES" ]; then
+        return 0
+    fi
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    if get_pid > /dev/null 2>&1; then
+        echo "Rotating stdout log (live, copytruncate): $size bytes"
+        cp -p "$STDOUT_LOG" "$STDOUT_LOG.$stamp" || return 1
+        : > "$STDOUT_LOG"
+    else
+        echo "Rotating stdout log: $size bytes"
+        mv "$STDOUT_LOG" "$STDOUT_LOG.$stamp" || return 1
+        touch "$STDOUT_LOG"
+    fi
+    # Gzip in the background — a multi-GB archive takes a while and must
+    # not block start()/rotate. Prune runs inside the same subshell AFTER
+    # gzip finishes, so the archive count always includes the new one
+    # (pruning before it renames to .gz leaves ROTATE_KEEP+1 behind).
+    (
+        gzip -f "$STDOUT_LOG.$stamp"
+        ls -t "$STDOUT_LOG".*.gz 2>/dev/null | tail -n +$((ROTATE_KEEP + 1)) | xargs rm -f
+    ) &
+    return 0
+}
+
 start() {
+    rotate_log
     if pid="$(get_pid)"; then
         if curl -sf -m 2 "$HEALTH_URL" > /dev/null 2>&1; then
             echo "Fusion-Gateway already running (PID $pid)"
@@ -450,8 +490,9 @@ case "${1:-start}" in
         ;;
     status)  status ;;
     log)     shift; log "$@" ;;
+    rotate)  rotate_log ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|log [N]}" >&2
+        echo "Usage: $0 {start|stop|restart|status|log [N]|rotate}" >&2
         exit 1
         ;;
 esac
