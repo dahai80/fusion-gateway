@@ -521,10 +521,13 @@ func (p *AnthropicProvider) parseAnthropicSSE(ctx context.Context, body io.Reade
             if line == "" || strings.HasPrefix(line, ":") {
                 continue
             }
-            if !strings.HasPrefix(line, "data: ") {
+            // SSE spec: the field value follows the colon, with one
+            // optional leading space. Some providers (atlaswork) emit
+            // "data:{...}" with no space and were silently dropped here.
+            if !strings.HasPrefix(line, "data:") {
                 continue
             }
-            data := strings.TrimPrefix(line, "data: ")
+            data := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
             if data == "[DONE]" {
                 return
             }
@@ -741,8 +744,8 @@ func parseAnthropicStreamEvents(ctx context.Context, body io.Reader, ch chan<- A
             line := string(bytes.TrimSpace(lineBuf[:idx]))
             lineBuf = lineBuf[idx+1:]
             if line == "" || strings.HasPrefix(line, ":") { continue }
-            if !strings.HasPrefix(line, "data: ") { continue }
-            data := strings.TrimPrefix(line, "data: ")
+            if !strings.HasPrefix(line, "data:") { continue }
+            data := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
             if data == "[DONE]" { return }
             var event AnthropicStreamEvent
             if err := json.Unmarshal([]byte(data), &event); err != nil {
