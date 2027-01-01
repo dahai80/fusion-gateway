@@ -12,7 +12,7 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+cd "$SCRIPT_DIR" || exit 1
 
 # fusion-supervisor invokes this script from launchd, whose PATH has no
 # homebrew — `go build` in ensure_binary died with "go: command not found"
@@ -122,7 +122,11 @@ ensure_binary() {
 # Exit 78 (EX_CONFIG) lets fusion-supervisor distinguish config-fatal from a
 # crash and avoids launching a blue-green handover from a discarded edit.
 check_config() {
-    if ! "$BINARY" --check-config "$CONFIG"; then
+    # #1030: pass the selected file via --config, not positionally — the
+    # boolean --check-config flag ignores positional args and would
+    # validate the default config.yaml instead of the FUSION_GW_CONFIG
+    # override (normal launch and blue-green handover both use --config).
+    if ! "$BINARY" --check-config --config "$CONFIG"; then
         echo "ERROR: config check failed for $CONFIG" >&2
         echo "       Fix the active file; preflight does not restore or quarantine it." >&2
         echo "       Inspect existing config.yaml.corrupt-* copies for earlier recovery events." >&2
@@ -229,9 +233,24 @@ rotate_log() {
     # not block start()/rotate. Prune runs inside the same subshell AFTER
     # gzip finishes, so the archive count always includes the new one
     # (pruning before it renames to .gz leaves ROTATE_KEEP+1 behind).
+    # #1031: prune via glob, not `ls | xargs rm` — each expanded name is a
+    # separate quoted word, so spaces in paths cannot split arguments. The
+    # zero-padded stamp makes lexical glob order equal chronological order
+    # (oldest first), so the first count-ROTATE_KEEP entries are the ones
+    # to drop.
     (
-        gzip -f "$STDOUT_LOG.$stamp"
-        ls -t "$STDOUT_LOG".*.gz 2>/dev/null | tail -n +$((ROTATE_KEEP + 1)) | xargs rm -f
+        gzip -f "$STDOUT_LOG.$stamp" || exit 1
+        set -- "$STDOUT_LOG".*.gz
+        [ -e "$1" ] || exit 0
+        count=$#
+        keep=$((count - ROTATE_KEEP))
+        [ "$keep" -le 0 ] && exit 0
+        i=0
+        for f in "$@"; do
+            i=$((i + 1))
+            [ "$i" -le "$keep" ] || continue
+            rm -f -- "$f"
+        done
     ) &
     return 0
 }
@@ -437,7 +456,7 @@ restart_bluegreen() {
     # Wait for the new process to bind (lsof lists it alongside the old one)
     # and for the health endpoint to answer. 120s covers persistence-sink
     # init + discovery register on a cold boot.
-    for i in $(seq 1 120); do
+    for _ in $(seq 1 120); do
         if ! kill -0 "$new_pid" 2>/dev/null; then
             echo "WARNING: handover instance died during boot (PID $new_pid); falling back to stop;start" >&2
             stop
@@ -461,7 +480,7 @@ restart_bluegreen() {
     kill -TERM "$old_pid" 2>/dev/null || true
     local wait_s
     wait_s="$(stop_wait_seconds)"
-    for i in $(seq 1 "$wait_s"); do
+    for _ in $(seq 1 "$wait_s"); do
         kill -0 "$old_pid" 2>/dev/null || break
         sleep 1
     done
