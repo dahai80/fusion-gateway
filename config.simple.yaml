@@ -24,8 +24,12 @@ backends:
     # FUSION_CLIENT_KEY is the ecosystem CLIENT credential for calling the
     # gateway, not the gateway->mlx key (#412). Set api_key: or
     # api_key_env: <NAME> here to use an explicit source instead.
+    # #1029: type must be a registered provider type ("openai" is not one —
+    # use "fusion-mlx" for the local engine); enabled is not implicit, a
+    # backend without enabled: true is skipped at startup.
     fusion-mlx:
-        type: openai
+        type: fusion-mlx
+        enabled: true
         base_url: http://127.0.0.1:11434
     # Cloud example: base_url + timeout come from the vendor table.
     deepseek:
