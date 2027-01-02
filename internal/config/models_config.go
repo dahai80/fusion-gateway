@@ -254,6 +254,9 @@ func normalizeBackends(cfg *Config) {
 			}
 			if v != "" {
 				be.APIKey = v
+				// #1038: mark the credential as env-resolved so the
+				// placeholder guard treats it as operator-provided.
+				be.apiKeyFromEnv = true
 				if resolvedEnv != be.APIKeyEnv {
 					slog.Info("backend api_key resolved via legacy env alias",
 						"backend", name, "canonical_env", be.APIKeyEnv, "legacy_env", resolvedEnv,
