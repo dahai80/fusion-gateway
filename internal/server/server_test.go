@@ -167,6 +167,7 @@ func newTestServer() *Server {
         connectorRegistry: newConnectorRegistry(cfg),
         oidcAuth:          oidcAuth,
         rateLimiter:       middleware.NewRateLimiter(),
+        modelsCatalog:    newModelsCatalogStore(),
         shutdownCtx:       shutdownCtx,
         shutdownCancel:    shutdownCancel,
     }

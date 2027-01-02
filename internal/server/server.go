@@ -131,6 +131,13 @@ type Server struct {
 	// hot reload without a restart — same boot-state rule as the try-quota
 	// meter (#619).
 	billingLedger *billing.Ledger
+	// #1037: per-provider last-known /v1/models catalog. A marginal cloud
+	// backend that intermittently fails its live listing (1s cloud timeout,
+	// connection refused) otherwise flaps its ids in and out of the merged
+	// catalog on every request. On listing failure the last known catalog is
+	// served (stale but stable); a provider with no prior success stays
+	// skipped (#29). Built unconditionally — idle cost is one map.
+	modelsCatalog *modelsCatalogStore
 	// #301: runtime cloud-overflow state (cooldown window + daily cost
 	// counter). Policy knobs live in routing.fallback.overflow config.
 	overflow       overflowState
@@ -1097,6 +1104,7 @@ func New(
 		fetchCoalescer:  newCoalescer(),
 		costTracker:     cost.NewTracker(10000),
 		trafficSessions: traffic.NewStore(),
+		modelsCatalog:  newModelsCatalogStore(),
 		piiMiddleware:   middleware.NewPIIMiddleware(cfg.Config.PII),
 		// G4: the guardrail chain activates only when guardrails: is
 		// configured; nil keeps the legacy single-point PII behavior.
