@@ -1050,6 +1050,12 @@ type BackendConfig struct {
 	// Takes precedence over an empty api_key; a set api_key with an empty
 	// api_key_env logs a deprecation WARN.
 	APIKeyEnv           string        `mapstructure:"api_key_env"`
+	// apiKeyFromEnv records that APIKey was resolved from api_key_env (or
+	// the service-key overlay) rather than a config literal. #1038: the
+	// placeholder guard exempts env-resolved credentials — operator-provided
+	// at runtime, not shipped template stubs — while config-literal keys
+	// stay strictly checked. Unexported: runtime state, never serialized.
+	apiKeyFromEnv bool
 	Timeout             time.Duration `mapstructure:"timeout"`
 	HealthCheckInterval time.Duration `mapstructure:"health_check_interval"`
 	Priority            int           `mapstructure:"priority"`
@@ -3844,7 +3850,12 @@ func validate(cfg *Config) error {
 			if envKey == "" {
 				envKey, envName = clientEnv, "FUSION_CLIENT_KEY"
 			}
-			if backend.APIKey != "" && isKnownInsecureSecret(backend.APIKey) {
+			// #1038: a credential resolved from api_key_env is
+			// operator-provided at runtime (same class as the
+			// FUSION_MLX_API_KEY escape hatch below), not a shipped
+			// template stub — the placeholder guard applies to
+			// config-literal keys only.
+			if backend.APIKey != "" && !backend.apiKeyFromEnv && isKnownInsecureSecret(backend.APIKey) {
 				if name == "fusion-mlx" && backend.APIKey == envKey && envKey != "" {
 					slog.Info("fusion-mlx api_key injected via env, skipping C1 placeholder check",
 						"env", envName,
