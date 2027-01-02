@@ -6,6 +6,7 @@ import (
 )
 
 type RequestLog struct {
+    SettlementSkipped bool `json:"-"`
     ID           string    `json:"id"`
     RequestID    string    `json:"request_id"`
     Timestamp    time.Time `json:"timestamp"`

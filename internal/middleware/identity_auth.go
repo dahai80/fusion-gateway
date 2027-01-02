@@ -32,8 +32,19 @@ import (
 // stream-end path (server) to call ReleaseLease + ReportUsage.
 
 type identityLeaseKeyType struct{}
+type identityTenantKey struct{}
 
 var identityLeaseKey identityLeaseKeyType
+
+func AuthenticatedOrganizationID(ctx context.Context) string {
+    if tenant, ok := ctx.Value(identityTenantKey{}).(string); ok {
+        return tenant
+    }
+    if key := GetAuthKeyConfig(ctx); key != nil {
+        return key.TeamID
+    }
+    return ""
+}
 
 // IdentityLease holds the per-request identity lease metadata, threaded from
 // this middleware to the stream-end path.
@@ -135,6 +146,7 @@ func IdentityAuth(client *identity.Client, cfg *config.IdentityConfig) func(http
                     }
                 }
                 ctx = adapter.WithTenant(ctx, ar.TenantID)
+                ctx = context.WithValue(ctx, identityTenantKey{}, ar.TenantID)
             }
             if ar.LeaseID != "" {
                 ctx = context.WithValue(ctx, identityLeaseKey, &IdentityLease{

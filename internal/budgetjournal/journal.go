@@ -60,6 +60,11 @@ func (e *Entry) reservedTokens() int64 {
 // ReservedTokens is the sum of open reservation estimates for the task.
 func (e *Entry) ReservedTokens() int64 { return e.reservedTokens() }
 
+type settlementKey struct {
+    taskID    string
+    attemptID string
+}
+
 // Journal is an append-only JSONL file with per-record fsync and an in-memory
 // replay state. The file is compacted (rewritten from live state) when it
 // grows beyond maxBytes.
@@ -70,7 +75,7 @@ type Journal struct {
     file     *os.File
     size     int64
     state    map[string]*Entry
-    seen     map[string]struct{}
+    seen     map[settlementKey]struct{}
 }
 
 // Open loads (or creates) the journal at path, replaying all valid records.
@@ -98,7 +103,7 @@ func Open(path string, maxBytes int64) (*Journal, error) {
         path:     path,
         maxBytes: maxBytes,
         state:    make(map[string]*Entry),
-        seen:     make(map[string]struct{}),
+        seen:     make(map[settlementKey]struct{}),
     }
     valid, corrupt := parseLines(blob)
     if len(corrupt) > 0 {
@@ -170,17 +175,15 @@ func (j *Journal) entry(taskID string) *Entry {
 
 // apply folds one record into the in-memory state (also the replay rule).
 func (j *Journal) apply(rec Record) {
-    dedupKey := rec.AttemptID + "\x00" + rec.Kind
     switch rec.Kind {
     case KindReserve:
         // Re-reserve of the same attempt overwrites — never double-counts.
         j.entry(rec.TaskID).Reservations[rec.AttemptID] = Reservation{
             Tokens: rec.Tokens, CostUSD: rec.CostUSD, At: rec.Timestamp,
         }
-        j.seen[dedupKey] = struct{}{}
     case KindSettle:
-        // Idempotent: a retried settle (crash between append and apply, or
-        // replay after partial compaction) lands exactly once.
+        // Attempt IDs are task-scoped.
+        dedupKey := settlementKey{taskID: rec.TaskID, attemptID: rec.AttemptID}
         if _, dup := j.seen[dedupKey]; dup {
             return
         }
@@ -255,10 +258,9 @@ func (j *Journal) rewriteLocked() error {
     var size int64
     for taskID, e := range j.state {
         if e.SettledTokens != 0 || e.SettledCost != 0 {
-            rec := Record{TaskID: taskID, AttemptID: "compact", Kind: KindSettle, Tokens: e.SettledTokens, CostUSD: e.SettledCost, Timestamp: now}
-            // "compact" attempt ids settle idempotently; a later real settle
-            // for the same attempt id cannot collide (attempt ids are request
-            // ids / uuids, never the literal "compact").
+            // HTTP attempt IDs cannot contain NUL. A distinct key per task
+            // also preserves totals for older readers with global deduplication.
+            rec := Record{TaskID: taskID, AttemptID: "\x00compact:" + taskID, Kind: KindSettle, Tokens: e.SettledTokens, CostUSD: e.SettledCost, Timestamp: now}
             size += writeRecord(w, rec)
         }
         for attemptID, r := range e.Reservations {

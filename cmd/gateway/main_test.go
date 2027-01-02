@@ -1438,18 +1438,32 @@ func TestAutoStartLocal_RunsCommandAndWaitURL(t *testing.T) {
 // TestAutoStartLocal_TimeoutStillReturnsStarted: when WaitURL never becomes
 // healthy, autoStartLocal logs a warning but still returns started=true —
 // the process WAS launched, so autoStopLocal owns its teardown (#174).
+// #1033: the launch command must be bounded and the listener private — the
+// old fixture launched "sleep 30" inheriting the test's stdout/stderr, which
+// kept go test -json output pipes open after the package finished
+// ("Test I/O incomplete 18s after exiting"). The marker file proves launch;
+// the dedicated always-unhealthy listener proves polling; the command exits
+// on its own and no fixture process outlives the test.
 func TestAutoStartLocal_TimeoutStillReturnsStarted(t *testing.T) {
 	t.Setenv("FUSION_SV_ACTIVE", "")
 	supervisorSocketPath = filepath.Join(t.TempDir(), "no-such-sock")
+	marker := filepath.Join(t.TempDir(), "launched")
+	unhealthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unhealthy.Close()
 	cfg := &config.AutoStartConfig{
 		Enabled:  true,
-		Command:  "sleep 30",
-		WaitURL:  "http://127.0.0.1:1/no-such-endpoint",
+		Command:  "touch " + marker,
+		WaitURL:  unhealthy.URL,
 		WaitSecs: 1,
 	}
 	started := autoStartLocal(cfg)
 	if !started {
 		t.Fatal("autoStartLocal returned false on wait timeout, want true (process was launched)")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("autoStartLocal did not run the launch command: %v", err)
 	}
 }
 

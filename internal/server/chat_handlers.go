@@ -1210,7 +1210,7 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     w.Header().Set("X-Fusion-Degraded", "false")
 
     flusher, canFlush := w.(http.Flusher)
-    var outputTokens int
+    var outputTokens, reportedPromptTokens int
     // #421: max upstream prompt-cache hit tokens seen in any usage chunk —
     // providers report cached_tokens cumulatively per chunk, so max (not sum).
     var cachedTokens int
@@ -1307,8 +1307,9 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                 terminalUsage.ambiguous = terminalUsage.ambiguous || chunk.UsageUnreliable
                 goto streamDone
             }
-            if chunk.Usage != nil && chunk.Usage.CompletionTokens > outputTokens {
-                outputTokens = chunk.Usage.CompletionTokens
+            if chunk.Usage != nil {
+                outputTokens = max(outputTokens, chunk.Usage.CompletionTokens)
+                reportedPromptTokens = max(reportedPromptTokens, chunk.Usage.PromptTokens)
             }
             if c := chunk.Usage.CachedTokenCount(); c > cachedTokens {
                 cachedTokens = c
@@ -1364,8 +1365,9 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
                     terminalUsage.ambiguous = terminalUsage.ambiguous || chunk.UsageUnreliable
                     goto streamDone
                 }
-                if chunk.Usage != nil && chunk.Usage.CompletionTokens > outputTokens {
-                    outputTokens = chunk.Usage.CompletionTokens
+                if chunk.Usage != nil {
+                    outputTokens = max(outputTokens, chunk.Usage.CompletionTokens)
+                    reportedPromptTokens = max(reportedPromptTokens, chunk.Usage.PromptTokens)
                 }
                 if c := chunk.Usage.CachedTokenCount(); c > cachedTokens {
                     cachedTokens = c
@@ -1434,6 +1436,9 @@ func (s *Server) handleStreamChat(ctx context.Context, w http.ResponseWriter, pr
     }
 
 streamDone:
+    promptTokens := taskStreamPromptTokens(ctx, budget.InputTokens, reportedPromptTokens)
+    settlementBackend := taskSettlementProvider(ctx, string(decision.Backend), provider.Name())
+    ctx = deferIncompleteTaskSettlement(ctx, ctx.Err() == nil && (upstreamDone || streamUsageComplete(sawFinishReason, endReason)))
     if ctx.Err() != nil || endReason == "write_failed" {
         s.recordCanaryTerminal(decision, req, false, nil, "")
     } else if endReason == "watchdog_tripped" {
@@ -1511,7 +1516,6 @@ streamDone:
         if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
             logEntry.TerminalOutcome = errorClass
         }
-        s.emitHarnessPost(ctx, provider.Name(), req.Model, budget.InputTokens, outputTokens, true, errorClass)
         // GW-002: the client is gone but the upstream work happened — meter
         // the observed usage (exact when a usage frame arrived, estimated
         // from observed deltas otherwise) so partial generation still counts
@@ -1520,9 +1524,9 @@ streamDone:
         if logEntry := middleware.GetRequestLog(ctx); logEntry != nil {
             logEntry.Model = req.Model
             logEntry.OutputTokens = outputTokens
-            logEntry.TotalTokens = budget.InputTokens + outputTokens
+            logEntry.TotalTokens = promptTokens + outputTokens
         }
-        s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+        s.recordLLMOutcome(ctx, settlementBackend, req.Model, promptTokens, outputTokens, true, errorClass)
         // #568: client gone mid-stream — no Record* will pair with the probe
         // reservation taken at dispatch; release it so recovery is not starved.
         if decision.Backend == router.LocalBackend {
@@ -1569,7 +1573,7 @@ streamDone:
         // settle estimated truncation as exact usage. The journal record
         // stays incomplete until an authoritative reconciliation replaces
         // its usage (upstream blocker: fusion-mlx#1985 exact aborted usage).
-        s.commitIncompleteAttempt(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, "incomplete")
+        s.commitIncompleteAttempt(ctx, settlementBackend, req.Model, budget.InputTokens, outputTokens, "incomplete")
         ctx = context.WithValue(ctx, attemptJournalIncompleteKey{}, true)
     } else {
         observability.RecordRequest(string(decision.Backend), req.Model, "success")
@@ -1584,9 +1588,9 @@ streamDone:
         logEntry.Model = req.Model
         logEntry.ChannelName = cmp.Or(req.LocalPin, provider.Name())
         logEntry.ChannelType = string(decision.Backend)
-        logEntry.InputTokens = budget.InputTokens
+        logEntry.InputTokens = promptTokens
         logEntry.OutputTokens = outputTokens
-        logEntry.TotalTokens = budget.InputTokens + outputTokens
+        logEntry.TotalTokens = promptTokens + outputTokens
         logEntry.CachedTokens = cachedTokens
         // GW-003: watchdog stalls and upstream truncations reach this block
         // with HTTP 200 committed — stamp the outcome so finalize marks the
@@ -1606,8 +1610,7 @@ streamDone:
     if errorClass == "done" {
         errorClass = ""
     }
-    s.emitHarnessPost(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens, false, errorClass)
-    s.recordAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, outputTokens)
+    s.recordLLMOutcome(ctx, settlementBackend, req.Model, promptTokens, outputTokens, false, errorClass)
     // #805 stage 2: feed the warm-prefix table from the stream's cache hits.
     s.recordWarmPrefix(ctx, req.Model, cachedTokens)
 }
@@ -1633,6 +1636,15 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     if multiChoice {
         slog.Info("forwarding multi-choice request without caching", "model", req.Model, "n", *req.N)
     }
+    cacheProvider, cacheModel := provider.Name(), req.Model
+    semanticModel, taskCacheScope := req.Model, ""
+    if task := taskContextFromCtx(ctx); task.versioned {
+        // V1 cache entries must have known provider provenance. Do not reuse
+        // legacy cache entries, or usage produced by another provider or org.
+        taskCacheScope = cache.ComputeCacheKey(cacheModel, nil, nil, nil, nil,
+            "settlement", "task-v1", "org", task.OrganizationID, "provider", cacheProvider)
+        semanticModel = taskCacheScope
+    }
     var cacheKey string
     if s.cache != nil && !bypass && !multiChoice && len(structuredSchema) == 0 && s.cacheModelCacheable(req.Model) {
         // Plain decisions keep the pre-#843 key byte-identical (external
@@ -1644,6 +1656,9 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         } else {
             cacheKey = cache.ComputeCacheKey(req.Model, req.Messages, req.Temperature, req.MaxTokens, req.TopP,
                 "tenant", tenantName, "tools", req.Tools, "tool_choice", req.ToolChoice, "stop", req.Stop)
+        }
+        if taskCacheScope != "" {
+            cacheKey = taskCacheScope + ":" + cacheKey
         }
         if cached, ok := s.cache.Get(cacheKey); ok {
             slog.Debug("cache hit for non-stream chat", "model", req.Model)
@@ -1660,7 +1675,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                 stampTimingMetrics(logEntry, nil, logEntry.OutputTokens,
                     float64(time.Since(start))/float64(time.Millisecond))
             }
-            s.meterCachedServed(ctx, cached, string(decision.Backend), req.Model)
+            s.meterCachedServed(ctx, cached, taskSettlementProvider(ctx, string(decision.Backend), cacheProvider), cacheModel)
             w.Header().Set("Content-Type", "application/json")
             w.Header().Set("X-Cache", "HIT")
             w.Header().Set("X-Route-Decision", fmt.Sprintf("%s:%s", decision.Backend, decision.Reason))
@@ -1705,7 +1720,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
         slog.Debug("semantic cache bypassed: opted-out or explicit temperature > 0", "model", req.Model)
     }
     if semanticKey.Payload != "" {
-        if cached, ok := s.semanticCache.Search(semanticKey.Payload, semanticKey.SystemHash, req.Model); ok {
+        if cached, ok := s.semanticCache.Search(semanticKey.Payload, semanticKey.SystemHash, semanticModel); ok {
             slog.Info("semantic cache hit", "model", req.Model)
             s.stampRouteInfo(ctx, req, decision, provider.Name())
             stampCachedUsage(ctx, cached)
@@ -1713,7 +1728,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                 stampTimingMetrics(logEntry, nil, logEntry.OutputTokens,
                     float64(time.Since(start))/float64(time.Millisecond))
             }
-            s.meterCachedServed(ctx, cached, string(decision.Backend), req.Model)
+            s.meterCachedServed(ctx, cached, taskSettlementProvider(ctx, string(decision.Backend), cacheProvider), cacheModel)
             w.Header().Set("Content-Type", "application/json")
             w.Header().Set("X-Semantic-Cache", "HIT")
             w.Header().Set("X-Route-Decision", fmt.Sprintf("%s:%s", decision.Backend, decision.Reason))
@@ -1760,7 +1775,8 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // SUCCESS path, which is now coalesced. Streaming is NOT coalesced (each
     // stream is unique); non-stream only.
     led := false
-    if s.fetchCoalescer != nil && cacheKey != "" {
+    _, canFailOver := provider.(*roleFailoverProvider)
+    if s.fetchCoalescer != nil && cacheKey != "" && !(taskCacheScope != "" && canFailOver) {
         led = s.fetchCoalescer.Do(cacheKey, func() {
             r, e := chatFn(ctx, req)
             if e != nil {
@@ -1790,7 +1806,7 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
             // prompt (the Search above already cached it).
             if s.semanticCache != nil && semanticKey.Payload != "" {
                 if respData, marshalErr := json.Marshal(r); marshalErr == nil {
-                    s.semanticCache.Store(semanticKey.Payload, semanticKey.SystemHash, req.Model, respData)
+                    s.semanticCache.Store(semanticKey.Payload, semanticKey.SystemHash, semanticModel, respData)
                 }
             }
         })
@@ -1816,7 +1832,11 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                 stampTimingMetrics(logEntry, nil, logEntry.OutputTokens,
                     float64(time.Since(start))/float64(time.Millisecond))
             }
-            s.meterCachedServed(ctx, cached, string(decision.Backend), req.Model)
+            settledModel := req.Model
+            if taskCacheScope != "" {
+                settledModel = cacheModel
+            }
+            s.meterCachedServed(ctx, cached, taskSettlementProvider(ctx, string(decision.Backend), cacheProvider), settledModel)
             w.Header().Set("Content-Type", "application/json")
             // #737: coalescer LEADER = fresh upstream generation, label MISS
             // (was HIT — over-counted cache hits per cold key); waiter = HIT.
@@ -1998,8 +2018,8 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
                             if s.latencyTracker != nil {
                                 s.latencyTracker.Record(fallbackProvider.Name(), duration)
                             }
-                            s.recordLLMAndCharge(ctx, "cloud", req.Model, budget.InputTokens, fallbackResp.Usage.CompletionTokens)
-                            if s.cache != nil && cacheKey != "" && cacheWorthyChatResponse(fallbackResp) {
+                            s.meterChatResponse(ctx, taskSettlementProvider(ctx, "cloud", fallbackProvider.Name()), req.Model, budget.InputTokens, fallbackResp)
+                            if s.cache != nil && cacheKey != "" && taskCacheScope == "" && cacheWorthyChatResponse(fallbackResp) {
                                 if respData, marshalErr := json.Marshal(fallbackResp); marshalErr == nil {
                                     s.cache.Set(cacheKey, respData)
                                 }
@@ -2100,19 +2120,24 @@ func (s *Server) handleNonStreamChat(ctx context.Context, w http.ResponseWriter,
     // Cost tracking (#159: record + charge quota in one sink)
     observeFairOutput(ctx, resp.Usage.CompletionTokens)
     settleFairOutput(ctx, true)
-    s.recordLLMAndCharge(ctx, string(decision.Backend), req.Model, budget.InputTokens, resp.Usage.CompletionTokens)
+    effectiveProvider := provider.Name()
+    settledModel := req.Model
+    if taskCacheScope != "" && effectiveProvider == cacheProvider {
+        settledModel = cacheModel
+    }
+    s.meterChatResponse(ctx, taskSettlementProvider(ctx, string(decision.Backend), effectiveProvider), settledModel, budget.InputTokens, resp)
 
     // Cache store. #400: the successful response also lands in the semantic
     // cache keyed by prompt embedding (miss path already embedded the prompt;
     // the cache's embed cache dedupes the second lookup). #510: empty-content
     // responses are never stored in either cache.
-    if cacheWorthyChatResponse(resp) {
+    if (taskCacheScope == "" || effectiveProvider == cacheProvider) && cacheWorthyChatResponse(resp) {
         respData, marshalErr := json.Marshal(resp)
         if s.cache != nil && cacheKey != "" && marshalErr == nil {
             s.cache.Set(cacheKey, respData)
         }
         if s.semanticCache != nil && semanticKey.Payload != "" && marshalErr == nil {
-            s.semanticCache.Store(semanticKey.Payload, semanticKey.SystemHash, req.Model, respData)
+            s.semanticCache.Store(semanticKey.Payload, semanticKey.SystemHash, semanticModel, respData)
         }
     }
 
@@ -2396,7 +2421,19 @@ func (s *Server) meterCachedServed(ctx context.Context, cached []byte, backend, 
     if err := json.Unmarshal(cached, &resp); err != nil {
         return
     }
-    s.recordLLMAndCharge(ctx, backend, model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+    s.meterChatResponse(ctx, backend, model, resp.Usage.PromptTokens, &resp)
+}
+
+func (s *Server) meterChatResponse(ctx context.Context, backend, model string, promptTokens int, resp *adapter.ChatResponse) {
+    if taskContextFromCtx(ctx).versioned {
+        promptTokens = resp.Usage.PromptTokens
+        model = cmp.Or(resp.Model, model)
+        if entry := middleware.GetRequestLog(ctx); entry != nil {
+            entry.InputTokens = promptTokens
+            entry.TotalTokens = promptTokens + resp.Usage.CompletionTokens
+        }
+    }
+    s.recordLLMAndCharge(ctx, backend, model, promptTokens, resp.Usage.CompletionTokens)
 }
 
 // cacheWorthyChatResponse reports whether a successful response carries

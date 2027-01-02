@@ -63,7 +63,7 @@ func startHarnessPrePeer863(t *testing.T, handler func(harnessRPC863) any) strin
                         _ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "ok": true, "protocol": "fusion-telemetry", "version": "1.0"})
                         continue
                     }
-                    _ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "ok": true, "verdict": handler(call)})
+                    _ = json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": call.ID, "ok": true, "verdict": handler(call), "event_id": call.Params["request_id"]})
                 }
             }()
         }

@@ -12,7 +12,7 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+cd "$SCRIPT_DIR" || exit 1
 
 # fusion-supervisor invokes this script from launchd, whose PATH has no
 # homebrew — `go build` in ensure_binary died with "go: command not found"
@@ -23,6 +23,12 @@ export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 PID_FILE="$SCRIPT_DIR/.fusion-gateway.pid"
 LOG_DIR="$SCRIPT_DIR/logs"
 STDOUT_LOG="$LOG_DIR/gateway.stdout.log"
+# stdout log rotation: the gateway is appended to indefinitely (fd 1+2 both
+# O_APPEND the same file), so an unattended instance grew the log to 1.6GB
+# over ~2 months. Rotate past ROTATE_MAX_BYTES, keep the newest ROTATE_KEEP
+# gzipped archives. Both overridable via env for testing.
+ROTATE_MAX_BYTES="${FUSION_GW_LOG_MAX_BYTES:-104857600}"
+ROTATE_KEEP="${FUSION_GW_LOG_KEEP:-5}"
 BINARY="$SCRIPT_DIR/fusion-gateway"
 CONFIG="${FUSION_GW_CONFIG:-$SCRIPT_DIR/config.yaml}"
 HEALTH_URL="${FUSION_GW_HEALTH_URL:-http://127.0.0.1:11432/healthz}"
@@ -116,7 +122,11 @@ ensure_binary() {
 # Exit 78 (EX_CONFIG) lets fusion-supervisor distinguish config-fatal from a
 # crash and avoids launching a blue-green handover from a discarded edit.
 check_config() {
-    if ! "$BINARY" --check-config "$CONFIG"; then
+    # #1030: pass the selected file via --config, not positionally — the
+    # boolean --check-config flag ignores positional args and would
+    # validate the default config.yaml instead of the FUSION_GW_CONFIG
+    # override (normal launch and blue-green handover both use --config).
+    if ! "$BINARY" --check-config --config "$CONFIG"; then
         echo "ERROR: config check failed for $CONFIG" >&2
         echo "       Fix the active file; preflight does not restore or quarantine it." >&2
         echo "       Inspect existing config.yaml.corrupt-* copies for earlier recovery events." >&2
@@ -197,7 +207,56 @@ check_port_registry() {
     fi
 }
 
+# Rotate stdout log when it exceeds ROTATE_MAX_BYTES. Archives are
+# gzipped and pruned to the newest ROTATE_KEEP. Safe to call any time:
+# with a live gateway the child holds an O_APPEND fd, so mv would only
+# rename the inode it keeps writing to — copytruncate instead (lines
+# written between cp and truncate are lost; acceptable for stdout logs).
+rotate_log() {
+    local size stamp
+    size="$(stat -f %z "$STDOUT_LOG" 2>/dev/null)" || size=0
+    size="${size:-0}"
+    if [ "$size" -lt "$ROTATE_MAX_BYTES" ]; then
+        return 0
+    fi
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    if get_pid > /dev/null 2>&1; then
+        echo "Rotating stdout log (live, copytruncate): $size bytes"
+        cp -p "$STDOUT_LOG" "$STDOUT_LOG.$stamp" || return 1
+        : > "$STDOUT_LOG"
+    else
+        echo "Rotating stdout log: $size bytes"
+        mv "$STDOUT_LOG" "$STDOUT_LOG.$stamp" || return 1
+        touch "$STDOUT_LOG"
+    fi
+    # Gzip in the background — a multi-GB archive takes a while and must
+    # not block start()/rotate. Prune runs inside the same subshell AFTER
+    # gzip finishes, so the archive count always includes the new one
+    # (pruning before it renames to .gz leaves ROTATE_KEEP+1 behind).
+    # #1031: prune via glob, not `ls | xargs rm` — each expanded name is a
+    # separate quoted word, so spaces in paths cannot split arguments. The
+    # zero-padded stamp makes lexical glob order equal chronological order
+    # (oldest first), so the first count-ROTATE_KEEP entries are the ones
+    # to drop.
+    (
+        gzip -f "$STDOUT_LOG.$stamp" || exit 1
+        set -- "$STDOUT_LOG".*.gz
+        [ -e "$1" ] || exit 0
+        count=$#
+        keep=$((count - ROTATE_KEEP))
+        [ "$keep" -le 0 ] && exit 0
+        i=0
+        for f in "$@"; do
+            i=$((i + 1))
+            [ "$i" -le "$keep" ] || continue
+            rm -f -- "$f"
+        done
+    ) &
+    return 0
+}
+
 start() {
+    rotate_log
     if pid="$(get_pid)"; then
         if curl -sf -m 2 "$HEALTH_URL" > /dev/null 2>&1; then
             echo "Fusion-Gateway already running (PID $pid)"
@@ -397,7 +456,7 @@ restart_bluegreen() {
     # Wait for the new process to bind (lsof lists it alongside the old one)
     # and for the health endpoint to answer. 120s covers persistence-sink
     # init + discovery register on a cold boot.
-    for i in $(seq 1 120); do
+    for _ in $(seq 1 120); do
         if ! kill -0 "$new_pid" 2>/dev/null; then
             echo "WARNING: handover instance died during boot (PID $new_pid); falling back to stop;start" >&2
             stop
@@ -421,7 +480,7 @@ restart_bluegreen() {
     kill -TERM "$old_pid" 2>/dev/null || true
     local wait_s
     wait_s="$(stop_wait_seconds)"
-    for i in $(seq 1 "$wait_s"); do
+    for _ in $(seq 1 "$wait_s"); do
         kill -0 "$old_pid" 2>/dev/null || break
         sleep 1
     done
@@ -450,8 +509,9 @@ case "${1:-start}" in
         ;;
     status)  status ;;
     log)     shift; log "$@" ;;
+    rotate)  rotate_log ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|log [N]}" >&2
+        echo "Usage: $0 {start|stop|restart|status|log [N]|rotate}" >&2
         exit 1
         ;;
 esac

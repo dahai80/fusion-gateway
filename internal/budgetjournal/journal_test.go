@@ -188,6 +188,74 @@ func Test950_CompactionRewritesState(t *testing.T) {
     }
 }
 
+func Test950_CompactionDoesNotAliasLegacyAttempt(t *testing.T) {
+    path := filepath.Join(t.TempDir(), "budget.jsonl")
+    open := func() *Journal {
+        t.Helper()
+        j, err := Open(path, 1<<20)
+        if err != nil {
+            t.Fatal(err)
+        }
+        t.Cleanup(func() { _ = j.Close() })
+        return j
+    }
+    appendRecord := func(j *Journal, rec Record) {
+        t.Helper()
+        if err := j.Append(rec); err != nil {
+            t.Fatal(err)
+        }
+    }
+    j := open()
+    appendRecord(j, Record{TaskID: "t1", AttemptID: "first", Kind: KindSettle, Tokens: 10, CostUSD: 1})
+    appendRecord(j, Record{TaskID: "t2", AttemptID: "second", Kind: KindSettle, Tokens: 7, CostUSD: 1})
+    if err := j.compactIfNeeded(); err != nil {
+        t.Fatal(err)
+    }
+    if err := j.Close(); err != nil {
+        t.Fatal(err)
+    }
+    j = open()
+    appendRecord(j, Record{TaskID: "t1", AttemptID: "compact", Kind: KindReserve, Tokens: 20})
+    settle := Record{TaskID: "t1", AttemptID: "compact", Kind: KindSettle, Tokens: 15, CostUSD: 2}
+    appendRecord(j, settle)
+    appendRecord(j, settle)
+    assertBalance := func(j *Journal) {
+        t.Helper()
+        if e, ok := j.Entry("t1"); !ok || e.SettledTokens != 25 || e.SettledCost != 3 || len(e.Reservations) != 0 {
+            t.Errorf("the new legacy attempt did not settle exactly once: %+v", e)
+        }
+        if e, ok := j.Entry("t2"); !ok || e.SettledTokens != 7 || e.SettledCost != 1 {
+            t.Errorf("the other task's compacted balance was lost: %+v", e)
+        }
+    }
+    assertBalance(j)
+    if err := j.Close(); err != nil {
+        t.Fatal(err)
+    }
+    assertBalance(open())
+
+    // Before task-scoping, the reader deduplicated settlements by attempt ID alone.
+    blob, err := os.ReadFile(path)
+    if err != nil {
+        t.Fatal(err)
+    }
+    records, tail := parseLines(blob)
+    if len(tail) > 0 {
+        t.Fatal("expected valid journal records")
+    }
+    rolledBack := make(map[string]int64)
+    seen := make(map[string]bool)
+    for _, rec := range records {
+        if rec.Kind == KindSettle && !seen[rec.AttemptID] {
+            rolledBack[rec.TaskID] += rec.Tokens
+            seen[rec.AttemptID] = true
+        }
+    }
+    if rolledBack["t1"] != 25 || rolledBack["t2"] != 7 {
+        t.Errorf("rollback reader would lose compacted balances: %+v", rolledBack)
+    }
+}
+
 func Test950_TildePathExpanded(t *testing.T) {
     home := t.TempDir()
     t.Setenv("HOME", home)

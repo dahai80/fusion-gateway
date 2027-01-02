@@ -302,6 +302,38 @@ func modelListLess(a, b adapter.ModelInfo) bool {
     return a.ID < b.ID
 }
 
+// modelsCatalogStore (#1037): per-provider last-known model listing. On a
+// failed live listing the store serves the last successful one so a
+// marginal backend cannot churn the merged catalog. Providers with no
+// prior successful listing stay skipped (#29 behavior unchanged).
+type modelsCatalogStore struct {
+	mu         sync.RWMutex
+	byProvider map[string][]adapter.ModelInfo
+}
+
+func newModelsCatalogStore() *modelsCatalogStore {
+	return &modelsCatalogStore{byProvider: make(map[string][]adapter.ModelInfo)}
+}
+
+func (m *modelsCatalogStore) set(provider string, models []adapter.ModelInfo) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.byProvider[provider] = models
+}
+
+func (m *modelsCatalogStore) get(provider string) ([]adapter.ModelInfo, bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	models, ok := m.byProvider[provider]
+	return models, ok
+}
+
 // listModelsConcurrent fans out ListModels across providers with a per-provider
 // timeout. Failed or timed-out providers are skipped (logged at Warn) so the
 // fast local models are never blocked by a slow/unreachable cloud backend, but
@@ -358,9 +390,21 @@ func (s *Server) listModelsConcurrent(ctx context.Context, names []string) []ada
     models := make([]adapter.ModelInfo, 0)
     for res := range results {
         if res.err != nil {
-            slog.Warn("list models failed for provider, skipping", "provider", res.name, "error", res.err)
-            continue
+            // #1037: serve the last known catalog for a provider whose
+            // live listing just failed, so the merged catalog does not
+            // flap when a marginal backend oscillates around the
+            // per-provider timeout. Refreshed on the next success.
+            if cached, ok := s.modelsCatalog.get(res.name); ok && len(cached) > 0 {
+                slog.Warn("list models failed for provider, serving last known catalog",
+                    "provider", res.name, "error", res.err, "cached_count", len(cached))
+                res.models = cached
+                res.err = nil
+            } else {
+                slog.Warn("list models failed for provider, skipping", "provider", res.name, "error", res.err)
+                continue
+            }
         }
+        s.modelsCatalog.set(res.name, res.models)
         for _, m := range res.models {
             m.AvailableBackends = []string{res.name}
             // §13.2: explicit provider attribution — the qualified form is

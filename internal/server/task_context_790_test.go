@@ -13,8 +13,8 @@ import (
 // unattributed (headers ignored, idempotency never enters the ledger).
 func TestTaskContextTrustGate(t *testing.T) {
     keys := []string{"cowork-svc", "console-svc"}
-    if !taskTrusted("master", false, nil) {
-        t.Fatal("master key must always be trusted")
+    if !taskTrusted("master", true, nil) || taskTrusted("master", false, nil) {
+        t.Fatal("only an authenticated master gets implicit trust")
     }
     if !taskTrusted("cowork-svc", false, keys) {
         t.Fatal("whitelisted key must be trusted")
